@@ -6130,4 +6130,303 @@ describe("Slack Phase 1 — Unified Minimal-Setup Integration", () => {
       );
     });
   });
+
+  describe("Pass 9 — A61@8 Millisecond Cutover Ceiling, In-Flight Live Wait & bindExistingThread Validation", () => {
+    it("1. CUTOVER_LIVE: ms-accurate ceiling keeps cutoverAfterTs=20.100000 and holds post-confirm live root (20.400000) + live reply (21.400000) until cutover commits", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-cl",
+        appToken: "xapp-1-hub-cl",
+      });
+
+      let historyStarted!: () => void;
+      let releaseHistory!: () => void;
+      const historyStartedP = new Promise<void>((r) => {
+        historyStarted = r;
+      });
+      const historyGate = new Promise<void>((r) => {
+        releaseHistory = r;
+      });
+      let holdFirstHistory = true;
+
+      const api = new SlackApiClient({
+        fetchImpl: (async (input: string | URL) => {
+          const method = String(input).split("/").pop() ?? "";
+          if (method === "conversations.history") {
+            if (holdFirstHistory) {
+              holdFirstHistory = false;
+              historyStarted();
+              await historyGate;
+            }
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                messages: [
+                  { ts: "20.400000", user: "U_OP", text: "Same-second post-confirm root" },
+                  { ts: "10.000001", user: "U_OP", text: "Pre-cutover cloud root" },
+                ],
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/cl", messages: [] }), {
+            status: 200,
+          });
+        }) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP",
+            workspaceTeamId: "T_CL",
+            connector: "slack/acme",
+            channelMappings: [
+              { slackChannel: "#cl", boardChannel: "hq/cl", transport: "cloud_sync" },
+            ],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              "t-cl": {
+                teamId: "t-cl",
+                teamName: "cl",
+                boardChannel: "hq/cl",
+                slackChannelId: "C_CL",
+                linkedAt: "2026-12-09T09:00:00.000Z",
+                transport: "local_socket",
+                pausedAwaitingCloudDisable: true,
+              },
+            },
+          },
+        },
+      });
+
+      let ws: FakeWebSocket | null = null;
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        now: () => 20_100, // 20.100000 -> confirmMsCeilingTs = 20.100999 (excludes 20.400000!)
+        webSocketFactory: (url) => {
+          ws = new FakeWebSocket(url);
+          return ws;
+        },
+      });
+      await runtime.activate();
+      cleanups.push(() => runtime.dispose());
+      await flush();
+
+      // Start cutover confirmation at now=20_100 -> history fetch hangs in flight
+      const confirmPromise = runtime.bridge.setChannelTransport("hq/cl", "local_socket", {
+        confirmCloudDisabled: true,
+      });
+      await historyStartedP;
+
+      // Live events arrive WHILE cutover history is still pending:
+      // A) Pre-cutover 19.000001 -> dropped immediately without blocking
+      ws!.receiveFrame({
+        envelope_id: "env-cl-pre",
+        type: "events_api",
+        payload: {
+          team_id: "T_CL",
+          event_id: "EvClPre19",
+          event: { type: "message", channel: "C_CL", user: "U_OP", ts: "19.000001", text: "Pre-cutover 19" },
+        },
+      });
+      // B) Post-confirmation root 20.400000 -> MUST wait for cutover (NOT prematurely ACKed/dropped!)
+      ws!.receiveFrame({
+        envelope_id: "env-cl-root",
+        type: "events_api",
+        payload: {
+          team_id: "T_CL",
+          event_id: "EvClRoot204",
+          event: {
+            type: "message",
+            channel: "C_CL",
+            user: "U_OP",
+            ts: "20.400000",
+            text: "Same-second post-confirm root",
+          },
+        },
+      });
+      // C) Post-confirmation reply 21.400000 on unbound pre-cutover root 10.000001 -> MUST wait & persist awaiting_parent!
+      ws!.receiveFrame({
+        envelope_id: "env-cl-reply",
+        type: "events_api",
+        payload: {
+          team_id: "T_CL",
+          event_id: "EvClReply214",
+          event: {
+            type: "message",
+            channel: "C_CL",
+            user: "U_OP",
+            ts: "21.400000",
+            thread_ts: "10.000001",
+            text: "Live reply during cutover on unbound cloud root",
+          },
+        },
+      });
+
+      await flush(30);
+      // Pre-cutover 19.000001 dropped; post-confirm root & reply are WAITING (not prematurely ACKed!)
+      expect(ws!.sent).toContain(JSON.stringify({ envelope_id: "env-cl-pre" }));
+      expect(ws!.sent).not.toContain(JSON.stringify({ envelope_id: "env-cl-root" }));
+      expect(ws!.sent).not.toContain(JSON.stringify({ envelope_id: "env-cl-reply" }));
+      expect(host.boardPosts).toHaveLength(0);
+
+      // Now release history -> cutoverAfterTs MUST stay 20.100000 (excluding 20.400000 > 20.100999)!
+      releaseHistory();
+      await confirmPromise;
+      await flush(30);
+
+      expect(runtime.getConfig().teamLinks?.["t-cl"]?.cutoverAfterTs).toBe("20.100000");
+      expect(runtime.getConfig().teamLinks?.["t-cl"]?.pausedAwaitingCloudDisable).toBe(false);
+
+      // Post-confirm root 20.400000 delivered ONCE & ACKed!
+      expect(host.boardPosts).toHaveLength(1);
+      expect(host.boardPosts[0]?.text).toBe("Same-second post-confirm root");
+      expect(ws!.sent).toContain(JSON.stringify({ envelope_id: "env-cl-root" }));
+
+      // Post-confirm reply 21.400000 persisted as awaiting_parent with actionable lastCoverageGap & ACKed!
+      expect(ws!.sent).toContain(JSON.stringify({ envelope_id: "env-cl-reply" }));
+      expect(runtime.getConfig().inboundDeliveries?.["C_CL:21.400000"]).toMatchObject({
+        status: "awaiting_parent",
+        text: "Live reply during cutover on unbound cloud root",
+        threadTs: "10.000001",
+      });
+      expect(runtime.getConfig().teamLinks?.["t-cl"]?.lastCoverageGap).toContain("C_CL:10.000001");
+    });
+
+    it("2. bindExistingThread rejects cross-channel Board roots and refuses to overwrite conflicting existing bindings", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-bv",
+        appToken: "xapp-1-hub-bv",
+      });
+      const api = new SlackApiClient({
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/bv", messages: [] }), {
+            status: 200,
+          })) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP",
+            workspaceTeamId: "T_BV",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              "t-bv": {
+                teamId: "t-bv",
+                teamName: "bv",
+                boardChannel: "hq/bv",
+                slackChannelId: "C_BV",
+                linkedAt: "2026-12-09T09:00:00.000Z",
+                transport: "local_socket",
+                cutoverAfterTs: "20.000000",
+              },
+            },
+            threadBindings: {
+              "C_BV:10.000001": {
+                slackChannelId: "C_BV",
+                rootThreadTs: "10.000001",
+                hq2ThreadId: "msg_existing_bv_1",
+                teamId: "t-bv",
+                boardChannel: "hq/bv",
+                lastSeenReplyTs: "10.000001",
+                updatedAt: "2026-12-09T09:00:00.000Z",
+              },
+            },
+          },
+        },
+        threadsById: {
+          msg_wrong_channel: {
+            root: {
+              id: "msg_wrong_channel",
+              channel: "hq/other-team",
+              text: "Wrong channel root",
+              createdAt: "2026-12-09T08:00:00.000Z",
+            },
+            replies: [],
+          },
+          msg_existing_bv_1: {
+            root: {
+              id: "msg_existing_bv_1",
+              channel: "hq/bv",
+              text: "Original bound root",
+              createdAt: "2026-12-09T08:00:00.000Z",
+            },
+            replies: [],
+          },
+          msg_conflict_bv_2: {
+            root: {
+              id: "msg_conflict_bv_2",
+              channel: "hq/bv",
+              text: "Different root in same channel",
+              createdAt: "2026-12-09T08:05:00.000Z",
+            },
+            replies: [],
+          },
+          msg_mismatched_reply_id: {
+            root: {
+              id: "msg_existing_bv_1",
+              channel: "hq/bv",
+              text: "Resolved to parent root instead of reply ID",
+              createdAt: "2026-12-09T08:00:00.000Z",
+            },
+            replies: [],
+          },
+        },
+      });
+
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await runtime.activate();
+      cleanups.push(() => runtime.dispose());
+
+      // A. Reject Board root belonging to a different channel ("hq/other-team" != "hq/bv")
+      await expect(
+        runtime.bridge.bindExistingThread({
+          slackChannelId: "C_BV",
+          rootThreadTs: "11.000001",
+          hq2ThreadId: "msg_wrong_channel",
+        }),
+      ).rejects.toThrow(/does not match linked channel/i);
+      expect(runtime.getConfig().threadBindings?.["C_BV:11.000001"]).toBeUndefined();
+
+      // B. Reject mismatched root ID (e.g., passing a reply ID instead of root thread ID)
+      await expect(
+        runtime.bridge.bindExistingThread({
+          slackChannelId: "C_BV",
+          rootThreadTs: "11.000001",
+          hq2ThreadId: "msg_mismatched_reply_id",
+        }),
+      ).rejects.toThrow(/mismatched root ID/i);
+      expect(runtime.getConfig().threadBindings?.["C_BV:11.000001"]).toBeUndefined();
+
+      // C. Refuse to overwrite existing binding with a conflicting Board thread ID (preserves original!)
+      await expect(
+        runtime.bridge.bindExistingThread({
+          slackChannelId: "C_BV",
+          rootThreadTs: "10.000001",
+          hq2ThreadId: "msg_conflict_bv_2",
+        }),
+      ).rejects.toThrow(/already bound/i);
+      expect(runtime.getConfig().threadBindings?.["C_BV:10.000001"]?.hq2ThreadId).toBe(
+        "msg_existing_bv_1",
+      );
+
+      // D. Idempotent when re-binding the exact same hq2ThreadId
+      const sameRes = await runtime.bridge.bindExistingThread({
+        slackChannelId: "C_BV",
+        rootThreadTs: "10.000001",
+        hq2ThreadId: "msg_existing_bv_1",
+      });
+      expect(sameRes.binding.hq2ThreadId).toBe("msg_existing_bv_1");
+      expect(sameRes.drainedCount).toBe(0);
+    });
+  });
 });

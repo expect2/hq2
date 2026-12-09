@@ -267,6 +267,7 @@ export class SlackChannelBridge {
   private readonly inFlightDrainItems = new Map<string, Promise<boolean>>();
   private readonly inFlightInboundEvents = new Map<string, Promise<boolean>>();
   private readonly inFlightSlackThreads = new Map<string, Promise<void>>();
+  private readonly inFlightCutovers = new Map<string, Promise<void>>();
   private readonly inFlightOutboundMessages = new Map<string, Promise<boolean>>();
   private readonly inFlightOutboundThreads = new Map<string, Promise<void>>();
   private catchUpPromise: Promise<void> | null = null;
@@ -540,6 +541,10 @@ export class SlackChannelBridge {
     }
 
     // 2. Linked team channel message:
+    //    If cutover confirmation is in flight: drop strictly pre-cutover events immediately,
+    //    but AWAIT post-confirmation live events until cutover commits so they are never silently dropped!
+    await this.awaitInFlightCutoverIfNeeded(channelId, ts);
+
     //    Step A: Durably persist full replayable event into inbox BEFORE Socket Mode ACK!
     const persisted = await this.persistInboundEvent({
       channelId,
@@ -640,6 +645,17 @@ export class SlackChannelBridge {
       }
       return;
     }
+  }
+
+  private async awaitInFlightCutoverIfNeeded(channelId: string, ts: string): Promise<void> {
+    const link = this.findTeamLinkBySlackChannel(channelId);
+    if (!link) return;
+    const inFlight = this.inFlightCutovers.get(link.teamId);
+    if (!inFlight) return;
+    if (link.cutoverAfterTs && compareSlackTs(ts, link.cutoverAfterTs) <= 0) {
+      return;
+    }
+    await inFlight.catch(() => {});
   }
 
   private validateInboundChannelAuthorization(params: {
@@ -1134,34 +1150,11 @@ export class SlackChannelBridge {
 
       if (isPreCutoverParent) {
         // 1. Try authoritative automatic recovery FIRST if boardListThreads matches exact slack_source
-        if (this.ctx.boardListThreads) {
-          try {
-            const threads = await this.ctx.boardListThreads(link.boardChannel);
-            const exact = threads.find(
-              (m) =>
-                (!m.threadId || m.threadId === m.id) &&
-                m.labels?.slack_source === parentKey,
-            );
-            if (exact?.id) {
-              const nowIso = new Date(this.now()).toISOString();
-              threadBindings[bindingKey] = {
-                slackChannelId: item.slackChannelId,
-                rootThreadTs: item.threadTs!,
-                hq2ThreadId: exact.id,
-                teamId: link.teamId,
-                boardChannel: exact.channel || link.boardChannel,
-                lastSeenReplyTs: item.threadTs!,
-                updatedAt: nowIso,
-              };
-              cfg.threadBindings = trimBoundedRecord(threadBindings, MAX_THREAD_BINDINGS);
-              existingBinding = threadBindings[bindingKey];
-              this.refreshUnboundPreCutoverCoverageGap(link);
-              await this.saveConfig();
-            }
-          } catch {
-            // Fall through to actionable operator coverage-gap notice below
-          }
-        }
+        existingBinding = await this.tryAutoRecoverPreCutoverParent(
+          link,
+          item.slackChannelId,
+          item.threadTs!,
+        );
       } else if (!parentInbound) {
         await this.tryFetchAndDrainParentRoot(link, item.slackChannelId, item.threadTs!);
         existingBinding = threadBindings[bindingKey];
@@ -1337,6 +1330,52 @@ export class SlackChannelBridge {
     }
   }
 
+  private async tryAutoRecoverPreCutoverParent(
+    link: SlackTeamLink,
+    slackChannelId: string,
+    rootThreadTs: string,
+  ): Promise<SlackThreadBinding | undefined> {
+    if (!this.ctx.boardListThreads) return undefined;
+    const parentKey = `${slackChannelId}:${rootThreadTs}`;
+    const bindingKey = makeThreadBindingKey(slackChannelId, rootThreadTs);
+    const normLinkChan = link.boardChannel.trim().replace(/^#+/, "").toLowerCase();
+    const normLocalTeam = `team:${link.teamId.trim().toLowerCase()}`;
+    try {
+      const threads = await this.ctx.boardListThreads(link.boardChannel);
+      const exact = threads.find((m) => {
+        if (!m?.id) return false;
+        if (m.threadId && m.threadId !== m.id) return false;
+        if (m.labels?.slack_source !== parentKey) return false;
+        if (m.channel) {
+          const normChan = m.channel.trim().replace(/^#+/, "").toLowerCase();
+          if (normChan !== normLinkChan && normChan !== normLocalTeam) return false;
+        }
+        return true;
+      });
+      if (!exact?.id) return undefined;
+
+      const cfg = this.getConfig();
+      const { threadBindings } = this.ensureMaps();
+      const nowIso = new Date(this.now()).toISOString();
+      const binding: SlackThreadBinding = {
+        slackChannelId,
+        rootThreadTs,
+        hq2ThreadId: exact.id,
+        teamId: link.teamId,
+        boardChannel: exact.channel || link.boardChannel,
+        lastSeenReplyTs: rootThreadTs,
+        updatedAt: nowIso,
+      };
+      threadBindings[bindingKey] = binding;
+      cfg.threadBindings = trimBoundedRecord(threadBindings, MAX_THREAD_BINDINGS);
+      this.refreshUnboundPreCutoverCoverageGap(link);
+      await this.saveConfig();
+      return binding;
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
    * Direct channel message handler (used by catch-up and direct callers like `LOST_BOARD_RESPONSE` & `PARALLEL_THREAD`).
    * - Enforces authorization, pause state, and `cutoverAfterTs` (never filtering live messages by `lastHistoryTs`).
@@ -1354,6 +1393,7 @@ export class SlackChannelBridge {
     text: string;
     eventId?: string;
   }): Promise<boolean> {
+    await this.awaitInFlightCutoverIfNeeded(params.channelId, params.ts);
     const link = this.validateInboundChannelAuthorization(params);
     if (!link) return false;
 
@@ -2170,7 +2210,9 @@ export class SlackChannelBridge {
   ): Promise<void> {
     const cleanMs = Math.max(0, Math.floor(confirmNowMs));
     const confirmTs = formatSlackTsFromMs(cleanMs);
-    const confirmSecondCeilingTs = `${Math.floor(cleanMs / 1000)}.999999`;
+    // Exact millisecond-accurate ceiling matching Date.now() precision so messages in the
+    // same second AFTER confirmation (e.g. 20.400000 when confirmed at 20.100000) are NEVER swallowed!
+    const confirmMsCeilingTs = `${Math.floor(cleanMs / 1000)}.${String((cleanMs % 1000) * 1000 + 999).padStart(6, "0")}`;
     const candidates: string[] = [confirmTs];
     if (link.lastHistoryTs) candidates.push(link.lastHistoryTs);
     if (link.cutoverAfterTs) candidates.push(link.cutoverAfterTs);
@@ -2182,19 +2224,19 @@ export class SlackChannelBridge {
           limit: 10,
         });
         for (const m of latest.messages) {
-          // Only fold timestamps within or before the confirmation second so post-confirmation
+          // Only fold timestamps within or before the confirmation millisecond so post-confirmation
           // messages arriving while history is in flight NEVER advance cutoverAfterTs past cutover!
           if (
             typeof m.ts === "string" &&
             m.ts.trim() &&
-            compareSlackTs(m.ts.trim(), confirmSecondCeilingTs) <= 0
+            compareSlackTs(m.ts.trim(), confirmMsCeilingTs) <= 0
           ) {
             candidates.push(m.ts.trim());
           }
           if (
             typeof m.latest_reply === "string" &&
             m.latest_reply.trim() &&
-            compareSlackTs(m.latest_reply.trim(), confirmSecondCeilingTs) <= 0
+            compareSlackTs(m.latest_reply.trim(), confirmMsCeilingTs) <= 0
           ) {
             candidates.push(m.latest_reply.trim());
           }
@@ -2246,13 +2288,31 @@ export class SlackChannelBridge {
         if (transport === "local_socket") {
           if (options?.confirmCloudDisabled === true) {
             if (wasPaused || hadDeployedCloud) {
-              // Keep paused & enforce confirmTs boundary synchronously WHILE history fetch is in flight,
-              // flipping pausedAwaitingCloudDisable = false ONLY after cutover cursor is finalized!
+              // Keep paused, enforce confirmTs boundary, AND register inFlightCutovers synchronously
+              // BEFORE awaiting history so post-confirmation live events wait instead of being dropped!
               link.pausedAwaitingCloudDisable = true;
               link.cutoverAfterTs = maxSlackTs(link.cutoverAfterTs, confirmTs);
-              await this.advanceCutoverHistoryCursor(link, confirmNowMs);
+              const cutoverPromise = (async () => {
+                await this.advanceCutoverHistoryCursor(link, confirmNowMs);
+                link.pausedAwaitingCloudDisable = false;
+                for (const mapping of cfg.channelMappings) {
+                  if (mapping.boardChannel.trim().replace(/^#+/, "").toLowerCase() === normalized) {
+                    mapping.transport = transport;
+                  }
+                }
+                await this.saveConfig();
+              })();
+              this.inFlightCutovers.set(link.teamId, cutoverPromise);
+              try {
+                await cutoverPromise;
+              } finally {
+                if (this.inFlightCutovers.get(link.teamId) === cutoverPromise) {
+                  this.inFlightCutovers.delete(link.teamId);
+                }
+              }
+            } else {
+              link.pausedAwaitingCloudDisable = false;
             }
-            link.pausedAwaitingCloudDisable = false;
           } else if (hadDeployedCloud || link.pausedAwaitingCloudDisable) {
             link.pausedAwaitingCloudDisable = true;
           } else {
@@ -2332,8 +2392,24 @@ export class SlackChannelBridge {
     teamLinks[link.teamId] = link;
 
     if (needsCutoverBoundary) {
-      await this.advanceCutoverHistoryCursor(link, confirmNowMs);
-      link.pausedAwaitingCloudDisable = false;
+      const cutoverPromise = (async () => {
+        await this.advanceCutoverHistoryCursor(link, confirmNowMs);
+        link.pausedAwaitingCloudDisable = false;
+        for (const mapping of cfg.channelMappings) {
+          if (mapping.boardChannel.trim().replace(/^#+/, "").toLowerCase() === cleanBoardChannel.toLowerCase()) {
+            mapping.transport = transport;
+          }
+        }
+        await this.saveConfig();
+      })();
+      this.inFlightCutovers.set(link.teamId, cutoverPromise);
+      try {
+        await cutoverPromise;
+      } finally {
+        if (this.inFlightCutovers.get(link.teamId) === cutoverPromise) {
+          this.inFlightCutovers.delete(link.teamId);
+        }
+      }
     }
 
     // Mutual exclusion: if local_socket takes ownership of this boardChannel, disable cloud_sync on matching legacy mappings
@@ -2417,21 +2493,41 @@ export class SlackChannelBridge {
       );
     }
 
+    const cfg = this.getConfig();
+    const { threadBindings, inboundDeliveries } = this.ensureMaps();
+    const bindingKey = makeThreadBindingKey(slackChannelId, rootThreadTs);
+    const existing = threadBindings[bindingKey];
+    if (existing && existing.hq2ThreadId !== hq2ThreadId) {
+      throw new Error(
+        `Slack thread ${slackChannelId}:${rootThreadTs} is already bound to Board thread "${existing.hq2ThreadId}" (refusing to overwrite with "${hq2ThreadId}").`,
+      );
+    }
+
     let validatedBoardChannel = link.boardChannel;
     if (this.ctx.boardReadThread) {
       const thread = await this.ctx.boardReadThread(hq2ThreadId);
       if (!thread?.root?.id) {
         throw new Error(`Board thread "${hq2ThreadId}" was not found.`);
       }
-      if (thread.root.channel) {
-        validatedBoardChannel = thread.root.channel;
+      if (thread.root.id !== hq2ThreadId) {
+        throw new Error(
+          `Board thread "${hq2ThreadId}" resolved to mismatched root ID "${thread.root.id}".`,
+        );
+      }
+      const rootChannel = thread.root.channel?.trim();
+      if (rootChannel) {
+        const normRoot = rootChannel.replace(/^#+/, "").toLowerCase();
+        const normLink = link.boardChannel.trim().replace(/^#+/, "").toLowerCase();
+        const normLocalTeam = `team:${link.teamId.trim().toLowerCase()}`;
+        if (normRoot !== normLink && normRoot !== normLocalTeam) {
+          throw new Error(
+            `Board thread "${hq2ThreadId}" belongs to channel "${rootChannel}", which does not match linked channel "${link.boardChannel}".`,
+          );
+        }
+        validatedBoardChannel = rootChannel;
       }
     }
 
-    const cfg = this.getConfig();
-    const { threadBindings, inboundDeliveries } = this.ensureMaps();
-    const bindingKey = makeThreadBindingKey(slackChannelId, rootThreadTs);
-    const existing = threadBindings[bindingKey];
     const nowIso = new Date(this.now()).toISOString();
 
     const binding: SlackThreadBinding = {

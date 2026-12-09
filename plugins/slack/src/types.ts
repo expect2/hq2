@@ -391,7 +391,14 @@ export interface SlackPluginHostContext {
     threadId: string,
     options?: { tail?: number; after?: string },
   ): Promise<SlackBoardThread | null>;
-  boardListThreads?(channel: string): Promise<SlackBoardMessage[]>;
+  boardListThreads?(channel?: string): Promise<
+    Array<{
+      id: string;
+      channel?: string;
+      threadId?: string;
+      labels?: Record<string, string>;
+    }>
+  >;
   boardPost?(params: {
     channel: string;
     text: string;
