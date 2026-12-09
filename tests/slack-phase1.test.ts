@@ -19,6 +19,7 @@ import { OPERATOR_ONLY_PLUGIN_CLI_ERROR } from "../src/shared/plugin-protocol.js
 import type { AgentSession, BoardMessage, DaemonEvent, DaemonSnapshot, Team } from "../src/shared/protocol.js";
 import {
   BOUNDED_CATCHUP_COVERAGE_GAP_NOTICE,
+  MAX_INBOUND_DELIVERIES,
   SAFE_DM_PAIRING_HINT,
 } from "../plugins/slack/src/bridge.js";
 import {
@@ -3729,11 +3730,12 @@ describe("Slack Phase 1 — Unified Minimal-Setup Integration", () => {
       expect(historyCalls).toBe(0);
       expect(host.boardPosts).toHaveLength(0);
 
-      // Operator disables cloud sync & confirms cutover -> unpauses AND advances cutover cursor to latest ts!
+      // Operator disables cloud sync & confirms cutover -> unpauses AND advances cutover cursor to max(nowTs, latestHistoryTs)!
       const unpause = await runtime.handleCli(["transport", "hq/mig", "local", "--confirm-cloud-disabled"]);
       expect(unpause.exitCode).toBe(0);
       expect(runtime.getConfig().teamLinks?.["t-mig"]?.pausedAwaitingCloudDisable).toBe(false);
-      expect(runtime.getConfig().teamLinks?.["t-mig"]?.lastHistoryTs).toBe("1700010002.000001");
+      expect(runtime.getConfig().teamLinks?.["t-mig"]?.lastHistoryTs).toBe("1700010005.000000");
+      expect(runtime.getConfig().teamLinks?.["t-mig"]?.cutoverAfterTs).toBe("1700010005.000000");
 
       // Catch-up right after cutover MUST NOT re-import pre-cutover cloud-synced messages!
       await runtime.bridge.catchUpLinkedChannels();
@@ -4688,6 +4690,7 @@ describe("Slack Phase 1 — Unified Minimal-Setup Integration", () => {
       const runtime = createSlackPluginRuntime(host.ctx, {
         secretStore,
         api,
+        now: () => 10_000,
         webSocketFactory: (url) => new FakeWebSocket(url),
       });
       await runtime.activate();
@@ -5066,6 +5069,393 @@ describe("Slack Phase 1 — Unified Minimal-Setup Integration", () => {
       expect(synced2).toEqual(["neon"]);
       expect(runtime.getConfig().agentIdentities?.["t-sec:neon"]?.appId).toBe("A_EXISTING_99");
       expect(runtime.getConfig().agentIdentities?.["t-sec:neon"]?.status).toBe("active");
+    });
+  });
+
+  describe("Pass 6 — A61@5 Inbox Boundary Cases (STORAGE_RETRY, INBOX_LIMIT, CUTOVER_CHILD)", () => {
+    it("1. STORAGE_RETRY: rolls back uncommitted in-memory inbox entry when saveConfig fails and sends 0 ACKs across redeliveries until storage recovers", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-sr",
+        appToken: "xapp-1-hub-sr",
+      });
+
+      let storageDown = false;
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP",
+            workspaceTeamId: "T_SR",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              "t-sr": {
+                teamId: "t-sr",
+                teamName: "sr",
+                boardChannel: "hq/sr",
+                slackChannelId: "C_SR",
+                linkedAt: "2026-12-09T09:00:00.000Z",
+                transport: "local_socket",
+              },
+            },
+          },
+        },
+        onStorageSet: async () => {
+          if (storageDown) {
+            throw new Error("ENOSPC: disk full while saving slack config");
+          }
+        },
+      });
+
+      const api = new SlackApiClient({
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/sr", messages: [] }), {
+            status: 200,
+          })) as unknown as typeof fetch,
+      });
+
+      let ws: FakeWebSocket | null = null;
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        webSocketFactory: (url) => {
+          ws = new FakeWebSocket(url);
+          return ws;
+        },
+      });
+      await runtime.activate();
+      cleanups.push(() => runtime.dispose());
+      await flush();
+
+      const payload = {
+        team_id: "T_SR",
+        event_id: "EvStorageFail1",
+        event: {
+          type: "message",
+          channel: "C_SR",
+          channel_type: "channel",
+          user: "U_OP",
+          ts: "1700090001.000001",
+          text: "Must not ACK while storage fails",
+        },
+      };
+
+      // Storage rejects writes -> first envelope AND redelivered envelope MUST send 0 ACKs and leave ZERO uncommitted entry in memory!
+      storageDown = true;
+      ws!.receiveFrame({ envelope_id: "env-sr-1", type: "events_api", payload });
+      await flush();
+      expect(ws!.sent).toEqual([]);
+      expect(runtime.getConfig().inboundDeliveries?.["C_SR:1700090001.000001"]).toBeUndefined();
+      expect(host.boardPosts).toHaveLength(0);
+
+      // Redeliver while storage is STILL down -> must STILL fail & send 0 ACKs (never fooled by stale in-memory entry!)
+      ws!.receiveFrame({ envelope_id: "env-sr-2", type: "events_api", payload });
+      await flush();
+      expect(ws!.sent).toEqual([]);
+      expect(runtime.getConfig().inboundDeliveries?.["C_SR:1700090001.000001"]).toBeUndefined();
+      expect(host.boardPosts).toHaveLength(0);
+
+      // Storage recovers -> third redelivery persists cleanly, posts ONCE to Board, and ACKs!
+      storageDown = false;
+      ws!.receiveFrame({ envelope_id: "env-sr-3", type: "events_api", payload });
+      await flush();
+      expect(ws!.sent).toEqual([JSON.stringify({ envelope_id: "env-sr-3" })]);
+      expect(host.boardPosts).toHaveLength(1);
+      expect(runtime.getConfig().inboundDeliveries?.["C_SR:1700090001.000001"]?.status).toBe("delivered");
+    });
+
+    it("2. INBOX_LIMIT: preserves pending awaiting_parent child across compaction of 999 settled entries + restart, and applies backpressure (0 ACKs) when all slots are pending", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-lim",
+        appToken: "xapp-1-hub-lim",
+      });
+
+      // Seed inbox with 1 oldest pending child + 999 settled delivered entries (= MAX_INBOUND_DELIVERIES)
+      const initialInbound: Record<string, import("../plugins/slack/src/types.js").SlackInboundDelivery> = {
+        "C_LIM:1700000002.000001": {
+          slackChannelId: "C_LIM",
+          ts: "1700000002.000001",
+          threadTs: "1700000001.000001",
+          userId: "U_OP",
+          teamId: "T_LIM",
+          text: "Oldest pending child waiting for parent",
+          boardChannel: "hq/lim",
+          teamIdRef: "t-lim",
+          idempotencyKey: "slack:C_LIM:1700000002.000001",
+          status: "awaiting_parent",
+          createdAt: "2026-12-09T09:00:00.000Z",
+          updatedAt: "2026-12-09T09:00:00.000Z",
+        },
+      };
+      for (let i = 0; i < MAX_INBOUND_DELIVERIES - 1; i++) {
+        const ts = `1700001000.${String(i + 1).padStart(6, "0")}`;
+        initialInbound[`C_LIM:${ts}`] = {
+          slackChannelId: "C_LIM",
+          ts,
+          userId: "U_OP",
+          teamId: "T_LIM",
+          text: `Settled ${i}`,
+          boardChannel: "hq/lim",
+          teamIdRef: "t-lim",
+          idempotencyKey: `slack:C_LIM:${ts}`,
+          status: "delivered",
+          hq2MessageId: `msg_settled_${i}`,
+          hq2ThreadId: `msg_settled_${i}`,
+          createdAt: "2026-12-09T09:01:00.000Z",
+          updatedAt: "2026-12-09T09:01:00.000Z",
+        };
+      }
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP",
+            workspaceTeamId: "T_LIM",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              "t-lim": {
+                teamId: "t-lim",
+                teamName: "lim",
+                boardChannel: "hq/lim",
+                slackChannelId: "C_LIM",
+                linkedAt: "2026-12-09T09:00:00.000Z",
+                transport: "local_socket",
+              },
+            },
+            inboundDeliveries: initialInbound,
+          },
+        },
+      });
+
+      const api = new SlackApiClient({
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/lim", messages: [] }), {
+            status: 200,
+          })) as unknown as typeof fetch,
+      });
+
+      const run1 = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await run1.activate();
+
+      // Add a new live message hitting MAX_INBOUND_DELIVERIES + 1 -> MUST evict oldest settled entry, NEVER the pending child!
+      await run1.handleEventsApi({
+        team_id: "T_LIM",
+        event_id: "EvLimNew",
+        event: {
+          type: "message",
+          channel: "C_LIM",
+          user: "U_OP",
+          ts: "1700002000.000001",
+          text: "New message triggering compaction",
+        },
+      });
+
+      expect(Object.keys(run1.getConfig().inboundDeliveries ?? {})).toHaveLength(MAX_INBOUND_DELIVERIES);
+      expect(run1.getConfig().inboundDeliveries?.["C_LIM:1700000002.000001"]?.status).toBe("awaiting_parent");
+      // Oldest settled entry was evicted to make room
+      expect(run1.getConfig().inboundDeliveries?.["C_LIM:1700001000.000001"]).toBeUndefined();
+      await run1.dispose();
+
+      // Restart (runs normalizeConfig -> trimInboundDeliveries) -> pending child MUST still survive!
+      const run2 = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await run2.activate();
+      cleanups.push(() => run2.dispose());
+      expect(run2.getConfig().inboundDeliveries?.["C_LIM:1700000002.000001"]?.status).toBe("awaiting_parent");
+
+      // Part B: Backpressure when ALL MAX_INBOUND_DELIVERIES slots are occupied by pending entries -> throws & sends 0 ACKs!
+      const allPending: Record<string, import("../plugins/slack/src/types.js").SlackInboundDelivery> = {};
+      for (let i = 0; i < MAX_INBOUND_DELIVERIES; i++) {
+        const ts = `1700003000.${String(i + 1).padStart(6, "0")}`;
+        allPending[`C_BP:${ts}`] = {
+          slackChannelId: "C_BP",
+          ts,
+          threadTs: "1700002999.000001",
+          userId: "U_OP",
+          teamId: "T_BP",
+          text: `Pending ${i}`,
+          boardChannel: "hq/bp",
+          teamIdRef: "t-bp",
+          idempotencyKey: `slack:C_BP:${ts}`,
+          status: "awaiting_parent",
+          createdAt: "2026-12-09T09:00:00.000Z",
+          updatedAt: "2026-12-09T09:00:00.000Z",
+        };
+      }
+      const bpHost = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP",
+            workspaceTeamId: "T_BP",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              "t-bp": {
+                teamId: "t-bp",
+                teamName: "bp",
+                boardChannel: "hq/bp",
+                slackChannelId: "C_BP",
+                linkedAt: "2026-12-09T09:00:00.000Z",
+                transport: "local_socket",
+              },
+            },
+            inboundDeliveries: allPending,
+          },
+        },
+      });
+      let wsBp: FakeWebSocket | null = null;
+      const bpRuntime = createSlackPluginRuntime(bpHost.ctx, {
+        secretStore,
+        api,
+        webSocketFactory: (url) => {
+          wsBp = new FakeWebSocket(url);
+          return wsBp;
+        },
+      });
+      await bpRuntime.activate();
+      cleanups.push(() => bpRuntime.dispose());
+      await flush();
+
+      wsBp!.receiveFrame({
+        envelope_id: "env-bp-1",
+        type: "events_api",
+        payload: {
+          team_id: "T_BP",
+          event_id: "EvBpOverflow",
+          event: {
+            type: "message",
+            channel: "C_BP",
+            channel_type: "channel",
+            user: "U_OP",
+            ts: "1700004000.000001",
+            text: "Overflow message when all 1000 slots pending",
+          },
+        },
+      });
+      await flush();
+
+      // Backpressure MUST reject without mutating config or sending ACK!
+      expect(wsBp!.sent).toEqual([]);
+      expect(bpRuntime.getConfig().inboundDeliveries?.["C_BP:1700004000.000001"]).toBeUndefined();
+      expect(bpHost.boardPosts).toHaveLength(0);
+    });
+
+    it("3. CUTOVER_CHILD: cutover at now=20_000 with older root 10.000001 sets cutoverAfterTs=20.000000, excludes delayed reply 19.000001, and delivers 21.000001", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-cc",
+        appToken: "xapp-1-hub-cc",
+      });
+
+      const api = new SlackApiClient({
+        fetchImpl: (async (input: string | URL) => {
+          const method = String(input).split("/").pop() ?? "";
+          if (method === "conversations.history") {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                messages: [
+                  {
+                    ts: "10.000001",
+                    user: "U_OP",
+                    text: "Old cloud-synced root",
+                    reply_count: 1,
+                    latest_reply: "18.000001",
+                  },
+                ],
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/cc", messages: [] }), {
+            status: 200,
+          });
+        }) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP",
+            workspaceTeamId: "T_CC",
+            connector: "slack/acme",
+            channelMappings: [
+              { slackChannel: "#cc", boardChannel: "hq/cc", transport: "cloud_sync" },
+            ],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              "t-cc": {
+                teamId: "t-cc",
+                teamName: "cc",
+                boardChannel: "hq/cc",
+                slackChannelId: "C_CC",
+                linkedAt: "2026-12-09T09:00:00.000Z",
+                transport: "local_socket",
+                pausedAwaitingCloudDisable: true,
+              },
+            },
+          },
+        },
+      });
+
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        now: () => 20_000,
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await runtime.activate();
+      cleanups.push(() => runtime.dispose());
+
+      // Confirm cutover at now=20_000 while latest history root is 10.000001 (latest_reply 18.000001)
+      // -> cutoverAfterTs MUST be max(20.000000, 10.000001, 18.000001) = "20.000000"!
+      await runtime.bridge.setChannelTransport("hq/cc", "local_socket", {
+        confirmCloudDisabled: true,
+      });
+      expect(runtime.getConfig().teamLinks?.["t-cc"]?.cutoverAfterTs).toBe("20.000000");
+      expect(runtime.getConfig().teamLinks?.["t-cc"]?.lastHistoryTs).toBe("20.000000");
+
+      // Delayed reply at 19.000001 on old root 10.000001 MUST be dropped (<= 20.000000)!
+      await runtime.handleEventsApi({
+        team_id: "T_CC",
+        event_id: "EvDelayedReply19",
+        event: {
+          type: "message",
+          channel: "C_CC",
+          user: "U_OP",
+          ts: "19.000001",
+          thread_ts: "10.000001",
+          text: "Pre-cutover delayed reply",
+        },
+      });
+      expect(host.boardPosts).toHaveLength(0);
+      expect(host.boardReplies).toHaveLength(0);
+      expect(runtime.getConfig().inboundDeliveries?.["C_CC:19.000001"]).toBeUndefined();
+
+      // Post-cutover message at 21.000001 (> 20.000000) MUST be delivered cleanly!
+      await runtime.handleEventsApi({
+        team_id: "T_CC",
+        event_id: "EvPostCut21",
+        event: {
+          type: "message",
+          channel: "C_CC",
+          user: "U_OP",
+          ts: "21.000001",
+          text: "Post-cutover message at 21s",
+        },
+      });
+      expect(host.boardPosts).toHaveLength(1);
+      expect(host.boardPosts[0]?.text).toBe("Post-cutover message at 21s");
     });
   });
 });

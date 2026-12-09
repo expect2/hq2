@@ -19,6 +19,7 @@ import {
   MAX_THREAD_BINDINGS,
   SlackChannelBridge,
   trimBoundedRecord,
+  trimInboundDeliveries,
 } from "./bridge.js";
 import { buildSlackAppManifest, buildSlackManifestInstallUrl } from "./manifest.js";
 import {
@@ -338,7 +339,7 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
       }
     }
   }
-  const inboundDeliveries = trimBoundedRecord(rawInbound, MAX_INBOUND_DELIVERIES);
+  const inboundDeliveries = trimInboundDeliveries(rawInbound, MAX_INBOUND_DELIVERIES);
 
   const rawOutbound: Record<string, SlackOutboundDelivery> = {};
   if (

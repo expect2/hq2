@@ -116,6 +116,40 @@ export function trimBoundedRecord<T>(map: Record<string, T>, maxEntries: number)
 }
 
 /**
+ * Compacts `inboundDeliveries` while ALWAYS preserving every pending (`status !== "delivered"`)
+ * record first, evicting only the oldest settled (`status === "delivered"`) entries.
+ */
+export function trimInboundDeliveries(
+  map: Record<string, SlackInboundDelivery>,
+  maxEntries: number = MAX_INBOUND_DELIVERIES,
+): Record<string, SlackInboundDelivery> {
+  const entries = Object.entries(map);
+  if (entries.length <= maxEntries) return map;
+
+  const pending: Array<[string, SlackInboundDelivery]> = [];
+  const settled: Array<[string, SlackInboundDelivery]> = [];
+  for (const entry of entries) {
+    if (entry[1].status === "delivered") {
+      settled.push(entry);
+    } else {
+      pending.push(entry);
+    }
+  }
+
+  const maxSettled = Math.max(0, maxEntries - pending.length);
+  const keptSettled = maxSettled > 0 ? settled.slice(settled.length - maxSettled) : [];
+
+  const trimmed: Record<string, SlackInboundDelivery> = {};
+  for (const [k, v] of pending) {
+    trimmed[k] = v;
+  }
+  for (const [k, v] of keptSettled) {
+    trimmed[k] = v;
+  }
+  return trimmed;
+}
+
+/**
  * Translates Slack `<@U...>` user mentions into hq2 Board mentions (`@hq2/<profile>`)
  * using registered Identity Apps, strips `<@U_HUB>`, and leaves untagged messages untagged
  * so `hq2d` routes them to the active point person with automatic quota failover.
@@ -660,6 +694,8 @@ export class SlackChannelBridge {
         if (existing.status === "delivered") {
           return existing;
         }
+        // Snapshot previous record so we can roll back cleanly if saveConfig() fails
+        const snapshot: SlackInboundDelivery = { ...existing };
         // Backfill any missing replayable payload fields if an older record lacked them
         let dirty = false;
         if (existing.text === undefined) {
@@ -696,7 +732,12 @@ export class SlackChannelBridge {
         }
         if (dirty) {
           existing.updatedAt = new Date(this.now()).toISOString();
-          await this.saveConfig();
+          try {
+            await this.saveConfig();
+          } catch (err) {
+            inboundDeliveries[msgKey] = snapshot;
+            throw err;
+          }
         }
         return existing;
       }
@@ -708,9 +749,24 @@ export class SlackChannelBridge {
         agentIdentities,
       });
       if (!translatedText) {
+        const prevProcessed = { ...(cfg.processedSlackEvents ?? {}) };
         this.markProcessedSlackEvent(msgKey, params.eventId);
-        await this.saveConfig();
+        try {
+          await this.saveConfig();
+        } catch (err) {
+          cfg.processedSlackEvents = prevProcessed;
+          throw err;
+        }
         return null;
+      }
+
+      // Backpressure: when all MAX_INBOUND_DELIVERIES slots are occupied by pending items,
+      // reject BEFORE mutating config or ACKing so Slack retains/retries until backlog drains!
+      const pendingCount = Object.values(inboundDeliveries).filter(
+        (entry) => entry && entry.status !== "delivered",
+      ).length;
+      if (pendingCount >= MAX_INBOUND_DELIVERIES) {
+        throw new Error("Slack inbound inbox full; deferring ACK until pending backlog drains");
       }
 
       const isChild = Boolean(params.threadTs && params.threadTs !== params.ts);
@@ -737,9 +793,23 @@ export class SlackChannelBridge {
         createdAt: nowIso,
         updatedAt: nowIso,
       };
+
+      const prevInboundMap = cfg.inboundDeliveries;
+      const hadPrev = Object.prototype.hasOwnProperty.call(inboundDeliveries, msgKey);
+      const prevEntry = inboundDeliveries[msgKey];
       inboundDeliveries[msgKey] = record;
-      cfg.inboundDeliveries = trimBoundedRecord(inboundDeliveries, MAX_INBOUND_DELIVERIES);
-      await this.saveConfig();
+      cfg.inboundDeliveries = trimInboundDeliveries(inboundDeliveries, MAX_INBOUND_DELIVERIES);
+      try {
+        await this.saveConfig();
+      } catch (err) {
+        if (hadPrev && prevEntry !== undefined) {
+          inboundDeliveries[msgKey] = prevEntry;
+        } else {
+          delete inboundDeliveries[msgKey];
+        }
+        cfg.inboundDeliveries = prevInboundMap;
+        throw err;
+      }
       return record;
     })();
 
@@ -905,7 +975,7 @@ export class SlackChannelBridge {
         createdAt: nowIso,
         updatedAt: nowIso,
       };
-      cfg.inboundDeliveries = trimBoundedRecord(inboundDeliveries, MAX_INBOUND_DELIVERIES);
+      cfg.inboundDeliveries = trimInboundDeliveries(inboundDeliveries, MAX_INBOUND_DELIVERIES);
       await this.saveConfig();
     }
 
@@ -1329,7 +1399,7 @@ export class SlackChannelBridge {
                 hq2ThreadId: message.id,
                 updatedAt: nowIso,
               };
-              cfg.inboundDeliveries = trimBoundedRecord(inboundDeliveries, MAX_INBOUND_DELIVERIES);
+              cfg.inboundDeliveries = trimInboundDeliveries(inboundDeliveries, MAX_INBOUND_DELIVERIES);
               this.markProcessedSlackEvent(slackSource, prevInbound?.eventId);
               dirty = true;
             }
@@ -1343,7 +1413,7 @@ export class SlackChannelBridge {
                 hq2ThreadId: message.threadId || threadId,
                 updatedAt: nowIso,
               };
-              cfg.inboundDeliveries = trimBoundedRecord(inboundDeliveries, MAX_INBOUND_DELIVERIES);
+              cfg.inboundDeliveries = trimInboundDeliveries(inboundDeliveries, MAX_INBOUND_DELIVERIES);
               this.markProcessedSlackEvent(slackSource, prevInbound.eventId);
               dirty = true;
             }
@@ -1975,34 +2045,34 @@ export class SlackChannelBridge {
   }
 
   private async advanceCutoverHistoryCursor(link: SlackTeamLink): Promise<void> {
-    let cutoverTs: string | undefined;
+    const nowMs = Math.max(0, Math.floor(this.now()));
+    const nowTs = `${Math.floor(nowMs / 1000)}.${String((nowMs % 1000) * 1000).padStart(6, "0")}`;
+    const candidates: string[] = [nowTs];
+    if (link.lastHistoryTs) candidates.push(link.lastHistoryTs);
+    if (link.cutoverAfterTs) candidates.push(link.cutoverAfterTs);
+
     try {
       const tokens = await this.secretStore.load();
       if (tokens.botToken) {
         const latest = await this.api.getChannelHistory(tokens.botToken, link.slackChannelId, {
-          limit: 1,
+          limit: 10,
         });
-        const newestTs = latest.messages
-          .map((m) => m.ts)
-          .filter((ts): ts is string => typeof ts === "string" && ts.trim().length > 0)
-          .sort(compareSlackTs)
-          .at(-1);
-        if (newestTs) {
-          cutoverTs = newestTs;
+        for (const m of latest.messages) {
+          if (typeof m.ts === "string" && m.ts.trim()) {
+            candidates.push(m.ts.trim());
+          }
+          if (typeof m.latest_reply === "string" && m.latest_reply.trim()) {
+            candidates.push(m.latest_reply.trim());
+          }
         }
       }
     } catch {
-      // Fall back to current epoch timestamp below
+      // Fall back to max of nowTs and existing cursors
     }
-    if (!cutoverTs) {
-      cutoverTs = `${Math.floor(this.now() / 1000)}.000000`;
-    }
-    if (compareSlackTs(cutoverTs, link.cutoverAfterTs) > 0) {
-      link.cutoverAfterTs = cutoverTs;
-    }
-    if (compareSlackTs(cutoverTs, link.lastHistoryTs) > 0) {
-      link.lastHistoryTs = cutoverTs;
-    }
+
+    const cutoverTs = candidates.sort(compareSlackTs).at(-1) ?? nowTs;
+    link.cutoverAfterTs = cutoverTs;
+    link.lastHistoryTs = cutoverTs;
   }
 
   async setTeamLinkTransport(
