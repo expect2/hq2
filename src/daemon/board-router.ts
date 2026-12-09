@@ -912,8 +912,11 @@ export class BoardRouter {
     for (const file of existingAttachFiles) {
       args.push("--attach", file);
     }
-    if (params.labels) {
-      for (const [k, v] of Object.entries(params.labels)) {
+    const effectiveLabels = params.noSync
+      ? { ...(params.labels ?? {}), hq2_no_sync: "true" }
+      : params.labels;
+    if (effectiveLabels) {
+      for (const [k, v] of Object.entries(effectiveLabels)) {
         args.push("--label", `${k}=${v}`);
       }
     }
@@ -934,7 +937,16 @@ export class BoardRouter {
     const parsed = parseBoardMessagesJson(stdout);
     const raw = parsed[0] ?? null;
     const msg: BoardMessage | null = raw
-      ? { ...raw, channel: normalizeChannel(raw.channel || channel) }
+      ? {
+          ...raw,
+          channel: normalizeChannel(raw.channel || channel),
+          ...(params.noSync
+            ? {
+                noSync: true,
+                labels: { ...(raw.labels ?? {}), hq2_no_sync: "true" },
+              }
+            : {}),
+        }
       : null;
     if (msg) {
       this.seenMessageIds.add(msg.id);
@@ -1036,8 +1048,11 @@ export class BoardRouter {
     if (params.idempotencyKey?.trim()) {
       args.push("--idempotency-key", params.idempotencyKey.trim());
     }
-    if (params.labels) {
-      for (const [k, v] of Object.entries(params.labels)) {
+    const effectiveLabels = params.noSync
+      ? { ...(params.labels ?? {}), hq2_no_sync: "true" }
+      : params.labels;
+    if (effectiveLabels) {
+      for (const [k, v] of Object.entries(effectiveLabels)) {
         args.push("--label", `${k}=${v}`);
       }
     }
@@ -1067,6 +1082,12 @@ export class BoardRouter {
           ),
           threadId: raw.threadId ?? threadId,
           parentId: raw.parentId ?? threadId,
+          ...(params.noSync
+            ? {
+                noSync: true,
+                labels: { ...(raw.labels ?? {}), hq2_no_sync: "true" },
+              }
+            : {}),
         }
       : null;
     if (msg) {
@@ -2005,6 +2026,12 @@ function normalizeRawMessage(
         ? m.replyCount
         : undefined;
 
+  const noSync =
+    m.noSync === true ||
+    m.no_sync === true ||
+    labels?.hq2_no_sync === "true" ||
+    labels?.no_sync === "true";
+
   return {
     id,
     channel: normalizeChannel(String(m.channel ?? "general")),
@@ -2027,6 +2054,7 @@ function normalizeRawMessage(
           }
         : undefined,
     labels,
+    ...(noSync ? { noSync: true } : {}),
     replyCount,
   };
 }

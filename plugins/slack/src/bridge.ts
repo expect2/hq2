@@ -9,8 +9,10 @@ import {
 } from "./socket-mode.js";
 import type {
   SlackAgentIdentity,
+  SlackAgentIdentityStatus,
   SlackAgentSessionInfo,
   SlackBoardMessage,
+  SlackBridgeTransport,
   SlackOutboundDelivery,
   SlackPluginConfig,
   SlackPluginHostContext,
@@ -23,6 +25,28 @@ export const MAX_THREAD_BINDINGS = 500;
 export const MAX_PROCESSED_SLACK_EVENTS = 1_000;
 export const MAX_OUTBOUND_DELIVERIES = 1_000;
 export const PAIRING_CHALLENGE_TTL_MS = 5 * 60 * 1000;
+export const MAX_CATCHUP_PAGES = 25;
+
+export const BOUNDED_CATCHUP_COVERAGE_GAP_NOTICE =
+  "Bounded reconnect catch-up recovers all unseen channel messages and replies in tracked threads, but cannot discover a brand-new first mention inside a previously untracked older thread. Re-mention @agent in that thread if a reply was missed.";
+
+export const SAFE_DM_PAIRING_HINT =
+  "To pair this Slack account with hq2, run `hq2 slack setup` in your terminal and DM your single-use pairing code here.";
+
+export function isMessageNonExportable(
+  message: SlackBoardMessage,
+  exportable?: boolean,
+): boolean {
+  if (exportable === false || message.noSync === true) return true;
+  if (message.labels?.no_sync === "true" || message.labels?.hq2_no_sync === "true") {
+    return true;
+  }
+  const profile = message.by?.profile?.trim().toLowerCase();
+  if (profile === "hq2" && /^\[quota(?:\s+warning)?\]/i.test(message.text.trim())) {
+    return true;
+  }
+  return false;
+}
 
 const DEFINITE_DELIVERY_UNAVAILABLE_ERRORS = new Set([
   "channel_not_found",
@@ -392,10 +416,16 @@ export class SlackChannelBridge {
     eventId?: string;
   }): Promise<void> {
     const cfg = this.getConfig();
+    const msgKey = `${params.channelId}:${params.ts}`;
+    if (this.hasProcessedSlackEvent(msgKey, params.eventId)) {
+      return;
+    }
+
     const challenge = cfg.pairingChallenge;
     if (challenge) {
       if (this.now() > challenge.expiresAt) {
         cfg.pairingChallenge = undefined;
+        this.markProcessedSlackEvent(msgKey, params.eventId);
         await this.saveConfig();
         this.ctx.log("Ignored DM against expired Slack pairing challenge.");
         return;
@@ -406,15 +436,32 @@ export class SlackChannelBridge {
           userId: params.userId,
           teamId: params.teamId,
         };
+        this.markProcessedSlackEvent(msgKey, params.eventId);
         await this.saveConfig();
         this.ctx.log(`Recorded Slack pairing candidate ${params.userId} (awaiting local operator confirmation).`);
         return;
       }
     }
 
-    // Unpaired or unauthenticated random DM -> strictly ignore (never auto-pair, never send approval cards)
+    // Unpaired or unauthenticated random DM -> NEVER auto-pair, NEVER send or answer approval cards!
     if (!cfg.slackUserId || cfg.slackUserId !== params.userId) {
+      this.markProcessedSlackEvent(msgKey, params.eventId);
+      await this.saveConfig();
       this.ctx.log("Ignored unauthenticated Slack DM (never auto-pairing).");
+      // Optionally reply with a safe plain-text onboarding hint (no buttons/cards) on plain greetings
+      const tokens = await this.secretStore.load().catch(() => ({} as SlackTokens));
+      if (tokens.botToken && /^(?:hi|hello|hey|help|start|ping)[!.?]*$/i.test(params.text.trim())) {
+        try {
+          const posted = await this.api.postMessage(tokens.botToken, {
+            channel: params.channelId,
+            text: SAFE_DM_PAIRING_HINT,
+          });
+          this.markProcessedSlackEvent(`${params.channelId}:${posted.ts}`);
+          await this.saveConfig();
+        } catch {
+          // Best-effort onboarding hint only
+        }
+      }
       return;
     }
   }
@@ -435,6 +482,10 @@ export class SlackChannelBridge {
     const cfg = this.getConfig();
     const link = this.findTeamLinkBySlackChannel(params.channelId);
     if (!link) return false;
+    if (link.transport === "cloud_sync") {
+      // Cloud sync owns this channel; local Socket Mode stays mutually exclusive
+      return false;
+    }
 
     // Workspace & operator authorization (fail-closed)
     if (cfg.workspaceTeamId && params.teamId && params.teamId !== cfg.workspaceTeamId) {
@@ -549,10 +600,14 @@ export class SlackChannelBridge {
   }
 
   /**
-   * Delivers an hq2 Board/local message back to its bound Slack thread with write-ahead durability
-   * and real per-agent Identity App posting (zero echo loop!).
+   * Delivers an hq2 Board/local message back to its bound Slack thread with write-ahead durability,
+   * strict `noSync` privacy enforcement, and real per-agent Identity App posting (zero echo loop!).
    */
-  async handleOutboundBoardMessage(threadId: string, message: SlackBoardMessage): Promise<boolean> {
+  async handleOutboundBoardMessage(
+    threadId: string,
+    message: SlackBoardMessage,
+    options?: { exportable?: boolean },
+  ): Promise<boolean> {
     if (!message?.id || !message.text?.trim()) return false;
 
     // 1. Echo suppression: never mirror messages that originated from Slack!
@@ -560,31 +615,48 @@ export class SlackChannelBridge {
       return false;
     }
 
-    // 2. Skip non-agent messages (human posts already originated from Slack or TUI)
-    const authorProfile = message.by?.profile?.trim();
-    if (!authorProfile) {
-      return false;
-    }
-
     const binding = this.findBindingByHq2ThreadId(threadId);
     if (!binding) return false;
 
     const cfg = this.getConfig();
+    const teamLink = cfg.teamLinks?.[binding.teamId];
+    if (teamLink?.transport === "cloud_sync") {
+      return false;
+    }
+
     const { agentIdentities, outboundDeliveries } = this.ensureMaps();
 
-    // 3. Write-ahead idempotency check: never double-post delivered, submitting, uncertain, or unavailable items
+    // 2. Write-ahead idempotency check: never double-post delivered, skipped_no_sync, submitting, uncertain, or unavailable items
     if (this.inFlightOutboundIds.has(message.id)) return false;
     const existing = outboundDeliveries[message.id];
     if (existing) {
       return false;
     }
 
+    // 3. Strict noSync / internal quota privacy rule: durably record skipped_no_sync and NEVER export!
+    if (isMessageNonExportable(message, options?.exportable)) {
+      const nowIso = new Date(this.now()).toISOString();
+      outboundDeliveries[message.id] = {
+        hq2MessageId: message.id,
+        slackChannelId: binding.slackChannelId,
+        rootThreadTs: binding.rootThreadTs,
+        status: "skipped_no_sync",
+        updatedAt: nowIso,
+      };
+      cfg.outboundDeliveries = trimBoundedRecord(outboundDeliveries, MAX_OUTBOUND_DELIVERIES);
+      await this.saveConfig();
+      return false;
+    }
+
+    const authorProfile = message.by?.profile?.trim();
     const tokens = await this.secretStore.load();
-    const matchedIdentity = findAgentIdentityForMessage({
-      message,
-      teamId: binding.teamId,
-      agentIdentities,
-    });
+    const matchedIdentity = authorProfile
+      ? findAgentIdentityForMessage({
+          message,
+          teamId: binding.teamId,
+          agentIdentities,
+        })
+      : undefined;
     const agentBotToken =
       matchedIdentity && matchedIdentity.status === "active"
         ? tokens.agentTokens?.[matchedIdentity.agentKey]?.botToken
@@ -594,7 +666,11 @@ export class SlackChannelBridge {
     if (!senderToken) return false;
 
     const useCustomizeFallback = !agentBotToken;
-    const fallbackUsername = matchedIdentity?.agentName ?? message.by?.name ?? authorProfile;
+    const fallbackUsername = authorProfile
+      ? matchedIdentity?.agentName ?? message.by?.name ?? authorProfile
+      : message.by?.name && message.by.name.toLowerCase() !== "you"
+        ? message.by.name
+        : "hq2 (operator)";
 
     this.inFlightOutboundIds.add(message.id);
     try {
@@ -674,6 +750,39 @@ export class SlackChannelBridge {
     return this.catchUpPromise;
   }
 
+  /**
+   * Replays bound hq2 threads on startup/reconnect so any unexported shareable messages
+   * (human questions + agent replies) are delivered to Slack while `noSync` quota/internal
+   * notices are durably marked `skipped_no_sync` and never exported.
+   */
+  async replayOutboundBoundThreads(): Promise<void> {
+    if (!this.ctx.boardReadThread) return;
+    const cfg = this.getConfig();
+    const bindings = Object.values(cfg.threadBindings ?? {});
+    if (bindings.length === 0) return;
+
+    const tokens = await this.secretStore.load();
+    if (!tokens.botToken) return;
+
+    for (const binding of bindings) {
+      const link = cfg.teamLinks?.[binding.teamId];
+      if (link?.transport === "cloud_sync") continue;
+      try {
+        const thread = await this.ctx.boardReadThread(binding.hq2ThreadId);
+        if (!thread) continue;
+        const allMsgs: SlackBoardMessage[] = [thread.root, ...(thread.replies ?? [])];
+        for (const msg of allMsgs) {
+          await this.handleOutboundBoardMessage(binding.hq2ThreadId, msg);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.ctx.log(
+          `Slack outbound replay failed for thread ${binding.hq2ThreadId}: ${redactSecretsInText(msg)}`,
+        );
+      }
+    }
+  }
+
   private async runCatchUpInternal(): Promise<void> {
     const cfg = this.getConfig();
     const links = Object.values(cfg.teamLinks ?? {});
@@ -683,6 +792,7 @@ export class SlackChannelBridge {
     if (!tokens.botToken) return;
 
     for (const link of links) {
+      if (link.transport === "cloud_sync") continue;
       try {
         const threadRootsToCheck = new Set<string>();
 
@@ -693,12 +803,26 @@ export class SlackChannelBridge {
           }
         }
 
-        // 2. Unseen top-level channel history
-        const history = await this.api.getChannelHistory(tokens.botToken, link.slackChannelId, {
-          oldest: link.lastHistoryTs,
-          inclusive: false,
-        });
-        const sortedHistory = [...history.messages].sort((a, b) => compareSlackTs(a.ts, b.ts));
+        // 2. Paginated unseen top-level channel history (`response_metadata.next_cursor`)
+        const allHistoryMessages: SlackHistoryMessage[] = [];
+        let historyCursor: string | undefined;
+        const hadBoundedOldest = Boolean(link.lastHistoryTs);
+        for (let page = 0; page < MAX_CATCHUP_PAGES; page++) {
+          const history = await this.api.getChannelHistory(tokens.botToken, link.slackChannelId, {
+            oldest: link.lastHistoryTs,
+            inclusive: false,
+            cursor: historyCursor,
+          });
+          allHistoryMessages.push(...history.messages);
+          if (!history.nextCursor) break;
+          historyCursor = history.nextCursor;
+        }
+
+        if (hadBoundedOldest) {
+          link.lastCoverageGap = BOUNDED_CATCHUP_COVERAGE_GAP_NOTICE;
+        }
+
+        const sortedHistory = [...allHistoryMessages].sort((a, b) => compareSlackTs(a.ts, b.ts));
         for (const msg of sortedHistory) {
           if (!msg.ts) continue;
           const isRoot = !msg.thread_ts || msg.thread_ts === msg.ts;
@@ -725,20 +849,29 @@ export class SlackChannelBridge {
           }
         }
 
-        // 3. Thread replies for every active/tracked root
+        // 3. Paginated thread replies for every active/tracked root (`response_metadata.next_cursor`)
         for (const rootTs of threadRootsToCheck) {
           const bindingKey = makeThreadBindingKey(link.slackChannelId, rootTs);
           const binding = cfg.threadBindings?.[bindingKey];
-          const repliesRes = await this.api.getThreadReplies(
-            tokens.botToken,
-            link.slackChannelId,
-            rootTs,
-            {
-              oldest: binding?.lastSeenReplyTs,
-              inclusive: false,
-            },
-          );
-          const sortedReplies = [...repliesRes.messages].sort((a, b) => compareSlackTs(a.ts, b.ts));
+          const allReplies: SlackHistoryMessage[] = [];
+          let repliesCursor: string | undefined;
+          for (let page = 0; page < MAX_CATCHUP_PAGES; page++) {
+            const repliesRes = await this.api.getThreadReplies(
+              tokens.botToken,
+              link.slackChannelId,
+              rootTs,
+              {
+                oldest: binding?.lastSeenReplyTs,
+                inclusive: false,
+                cursor: repliesCursor,
+              },
+            );
+            allReplies.push(...repliesRes.messages);
+            if (!repliesRes.nextCursor) break;
+            repliesCursor = repliesRes.nextCursor;
+          }
+
+          const sortedReplies = [...allReplies].sort((a, b) => compareSlackTs(a.ts, b.ts));
           for (const reply of sortedReplies) {
             if (!reply.ts) continue;
             // Skip the root message itself if we already have a binding (conversations.replies often includes root)
@@ -768,6 +901,9 @@ export class SlackChannelBridge {
         );
       }
     }
+
+    // 4. Replay any unexported shareable outbound messages in bound threads
+    await this.replayOutboundBoundThreads();
   }
 
   /**
@@ -970,26 +1106,93 @@ export class SlackChannelBridge {
     }
   }
 
+  computeTeamReadiness(teamId: string): {
+    readiness: "ready" | "partial";
+    readyAgents: string[];
+    pendingAgents: string[];
+  } {
+    const { teamLinks, agentIdentities } = this.ensureMaps();
+    const link = teamLinks[teamId];
+    const teamMembers = Object.values(agentIdentities).filter(
+      (a) => a.teamId === teamId && a.status !== "deleting",
+    );
+    const readyAgents: string[] = [];
+    const pendingAgents: string[] = [];
+
+    for (const member of teamMembers) {
+      const joined = link ? (member.joinedChannelIds ?? []).includes(link.slackChannelId) : true;
+      if (member.status === "active" && joined) {
+        readyAgents.push(member.agentName);
+      } else {
+        pendingAgents.push(member.agentName);
+      }
+    }
+
+    const readiness: "ready" | "partial" = pendingAgents.length === 0 ? "ready" : "partial";
+    if (link) {
+      link.readiness = readiness;
+      link.pendingAgentNames = pendingAgents;
+    }
+    return { readiness, readyAgents, pendingAgents };
+  }
+
+  async setChannelTransport(
+    boardChannel: string,
+    transport: SlackBridgeTransport,
+  ): Promise<{ boardChannel: string; transport: SlackBridgeTransport }> {
+    const cfg = this.getConfig();
+    const normalized = boardChannel.trim().replace(/^#+/, "").toLowerCase();
+    const { teamLinks } = this.ensureMaps();
+    for (const link of Object.values(teamLinks)) {
+      if (link.boardChannel.trim().replace(/^#+/, "").toLowerCase() === normalized) {
+        link.transport = transport;
+      }
+    }
+    for (const mapping of cfg.channelMappings) {
+      if (mapping.boardChannel.trim().replace(/^#+/, "").toLowerCase() === normalized) {
+        mapping.transport = transport;
+      }
+    }
+    await this.saveConfig();
+    return { boardChannel: normalized, transport };
+  }
+
   async linkTeam(params: {
     teamId: string;
     teamName: string;
     boardChannel: string;
     slackChannelId: string;
     slackChannelName?: string;
+    transport?: SlackBridgeTransport;
   }): Promise<SlackTeamLink> {
+    const cfg = this.getConfig();
     const { teamLinks } = this.ensureMaps();
     const nowIso = new Date(this.now()).toISOString();
     const existing = teamLinks[params.teamId];
+    const transport: SlackBridgeTransport = params.transport ?? existing?.transport ?? "local_socket";
+    const cleanBoardChannel = params.boardChannel.trim().replace(/^#+/, "");
     const link: SlackTeamLink = {
       teamId: params.teamId.trim(),
       teamName: params.teamName.trim(),
-      boardChannel: params.boardChannel.trim().replace(/^#+/, ""),
+      boardChannel: cleanBoardChannel,
       slackChannelId: params.slackChannelId.trim(),
       slackChannelName: params.slackChannelName?.trim() || existing?.slackChannelName,
       linkedAt: existing?.linkedAt ?? nowIso,
       lastHistoryTs: existing?.lastHistoryTs,
+      transport,
+      readiness: existing?.readiness,
+      pendingAgentNames: existing?.pendingAgentNames,
+      lastCoverageGap: existing?.lastCoverageGap,
     };
     teamLinks[link.teamId] = link;
+
+    // Mutual exclusion: if local_socket takes ownership of this boardChannel, disable cloud_sync on matching legacy mappings
+    for (const mapping of cfg.channelMappings) {
+      if (mapping.boardChannel.trim().replace(/^#+/, "").toLowerCase() === cleanBoardChannel.toLowerCase()) {
+        mapping.transport = transport;
+      }
+    }
+
     await this.saveConfig();
 
     // Queue any existing team members as pending_oauth if not already tracked
@@ -1001,6 +1204,8 @@ export class SlackChannelBridge {
         }
       }
     }
+    this.computeTeamReadiness(link.teamId);
+    await this.saveConfig();
     return link;
   }
 
@@ -1038,6 +1243,8 @@ export class SlackChannelBridge {
     botId?: string;
     botToken: string;
     appToken?: string;
+    status?: Extract<SlackAgentIdentityStatus, "installed_needs_invite" | "active">;
+    joinedChannelIds?: string[];
   }): Promise<SlackAgentIdentity> {
     const { agentIdentities } = this.ensureMaps();
     const agentKey = params.agentKey?.trim() || makeAgentIdentityKey(params.teamId, params.agentName);
@@ -1053,6 +1260,11 @@ export class SlackChannelBridge {
       },
     });
 
+    const joinedSet = new Set<string>([
+      ...(existing?.joinedChannelIds ?? []),
+      ...(params.joinedChannelIds ?? []),
+    ]);
+
     const record: SlackAgentIdentity = {
       agentKey,
       sessionId: params.sessionId ?? existing?.sessionId,
@@ -1064,11 +1276,69 @@ export class SlackChannelBridge {
       clientId: params.clientId?.trim() ?? existing?.clientId,
       botUserId: params.botUserId?.trim() ?? existing?.botUserId,
       botId: params.botId?.trim() ?? existing?.botId,
-      status: "active",
+      status: params.status ?? "active",
+      joinedChannelIds: [...joinedSet],
+      lastError: undefined,
       createdAt: existing?.createdAt ?? nowIso,
       updatedAt: nowIso,
     };
     agentIdentities[agentKey] = record;
+    this.computeTeamReadiness(record.teamId);
+    await this.saveConfig();
+    return record;
+  }
+
+  async markAgentIdentityJoined(
+    agentKey: string,
+    channelId: string,
+  ): Promise<SlackAgentIdentity | null> {
+    const { agentIdentities } = this.ensureMaps();
+    const identity = agentIdentities[agentKey];
+    if (!identity) return null;
+    const joined = new Set<string>(identity.joinedChannelIds ?? []);
+    if (channelId.trim()) joined.add(channelId.trim());
+    identity.joinedChannelIds = [...joined];
+    identity.status = "active";
+    identity.lastError = undefined;
+    identity.updatedAt = new Date(this.now()).toISOString();
+    this.computeTeamReadiness(identity.teamId);
+    await this.saveConfig();
+    return identity;
+  }
+
+  async markAgentIdentityBlocked(params: {
+    agentKey?: string;
+    sessionId?: string;
+    teamId: string;
+    teamName: string;
+    agentName: string;
+    boardProfile?: string;
+    status: "app_limit_reached" | "admin_approval_required";
+    error?: string;
+  }): Promise<SlackAgentIdentity> {
+    const { agentIdentities } = this.ensureMaps();
+    const agentKey = params.agentKey?.trim() || makeAgentIdentityKey(params.teamId, params.agentName);
+    const nowIso = new Date(this.now()).toISOString();
+    const existing = agentIdentities[agentKey];
+    const record: SlackAgentIdentity = {
+      agentKey,
+      sessionId: params.sessionId ?? existing?.sessionId,
+      teamId: params.teamId.trim(),
+      teamName: params.teamName.trim(),
+      agentName: params.agentName.trim(),
+      boardProfile: params.boardProfile?.trim() ?? existing?.boardProfile,
+      appId: existing?.appId,
+      clientId: existing?.clientId,
+      botUserId: existing?.botUserId,
+      botId: existing?.botId,
+      status: params.status,
+      joinedChannelIds: existing?.joinedChannelIds ?? [],
+      lastError: params.error ? redactSecretsInText(params.error) : undefined,
+      createdAt: existing?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+    };
+    agentIdentities[agentKey] = record;
+    this.computeTeamReadiness(record.teamId);
     await this.saveConfig();
     return record;
   }

@@ -1974,6 +1974,7 @@ export class Hq2Daemon {
         channel: helperChannel,
         threadId: rootThreadId,
         message: msg,
+        exportable: this.isBoardMessageExportable(msg),
       });
       await this.handleSingleHelperThreadMessage(msg);
       this.broadcastSnapshot();
@@ -2140,6 +2141,7 @@ export class Hq2Daemon {
       channel,
       threadId: rootThreadId,
       message: msg,
+      exportable: this.isBoardMessageExportable(msg),
     });
     this.broadcastSnapshot();
     const hq2Delivery = {
@@ -6226,6 +6228,7 @@ export class Hq2Daemon {
         channel: msg.channel,
         threadId: tid,
         message: msg,
+        exportable: this.isBoardMessageExportable(msg),
       });
     }
     if (res.candidateMessages?.length) {
@@ -9669,9 +9672,22 @@ export class Hq2Daemon {
           text,
           asProfile: "hq2",
           noSync: true,
+          labels: { hq2_no_sync: "true" },
         });
         if (posted) {
+          const stamped: BoardMessage = {
+            ...posted,
+            noSync: true,
+            labels: { ...(posted.labels ?? {}), hq2_no_sync: "true" },
+          };
           this.broadcast({ type: "board.activity", channel: team.boardChannel, threadId: targetThread });
+          this.broadcast({
+            type: "board.message_posted",
+            channel: team.boardChannel,
+            threadId: targetThread,
+            message: stamped,
+            exportable: false,
+          });
         }
       } else {
         const posted = await this.boardRouter.postMessage({
@@ -9679,9 +9695,22 @@ export class Hq2Daemon {
           text,
           asProfile: "hq2",
           noSync: true,
+          labels: { hq2_no_sync: "true" },
         });
         if (posted) {
+          const stamped: BoardMessage = {
+            ...posted,
+            noSync: true,
+            labels: { ...(posted.labels ?? {}), hq2_no_sync: "true" },
+          };
           this.broadcast({ type: "board.activity", channel: team.boardChannel, threadId: posted.id });
+          this.broadcast({
+            type: "board.message_posted",
+            channel: team.boardChannel,
+            threadId: posted.id,
+            message: stamped,
+            exportable: false,
+          });
         }
       }
     } catch {
@@ -9775,8 +9804,20 @@ export class Hq2Daemon {
         try {
           const targetThread = this.resolveTeamThreadForNotice(team, opts.originThreadId);
           const posted = targetThread
-            ? await this.boardRouter.replyToThread({ threadId: targetThread, text, asProfile: "hq2", noSync: true })
-            : await this.boardRouter.postMessage({ channel: team.boardChannel, text, asProfile: "hq2", noSync: true });
+            ? await this.boardRouter.replyToThread({
+                threadId: targetThread,
+                text,
+                asProfile: "hq2",
+                noSync: true,
+                labels: { hq2_no_sync: "true" },
+              })
+            : await this.boardRouter.postMessage({
+                channel: team.boardChannel,
+                text,
+                asProfile: "hq2",
+                noSync: true,
+                labels: { hq2_no_sync: "true" },
+              });
           const threadId = targetThread ?? posted?.id;
           if (threadId) {
             this.quotaManager.saveDeferred(session.id, {
@@ -9786,6 +9827,19 @@ export class Hq2Daemon {
               handoffThreadId: threadId,
             });
             this.broadcast({ type: "board.activity", channel: team.boardChannel, threadId });
+            if (posted) {
+              this.broadcast({
+                type: "board.message_posted",
+                channel: team.boardChannel,
+                threadId,
+                message: {
+                  ...posted,
+                  noSync: true,
+                  labels: { ...(posted.labels ?? {}), hq2_no_sync: "true" },
+                },
+                exportable: false,
+              });
+            }
           }
         } catch {
           // Non-fatal
@@ -9865,12 +9919,14 @@ export class Hq2Daemon {
               text: noticeText,
               asProfile: "hq2",
               noSync: true,
+              labels: { hq2_no_sync: "true" },
             })
           : await this.boardRouter.postMessage({
               channel: team.boardChannel,
               text: noticeText,
               asProfile: "hq2",
               noSync: true,
+              labels: { hq2_no_sync: "true" },
             });
         handoffThreadId = targetThread ?? posted?.id;
         if (handoffThreadId) {
@@ -9885,6 +9941,19 @@ export class Hq2Daemon {
             channel: team.boardChannel,
             threadId: handoffThreadId,
           });
+          if (posted) {
+            this.broadcast({
+              type: "board.message_posted",
+              channel: team.boardChannel,
+              threadId: handoffThreadId,
+              message: {
+                ...posted,
+                noSync: true,
+                labels: { ...(posted.labels ?? {}), hq2_no_sync: "true" },
+              },
+              exportable: false,
+            });
+          }
         }
       } catch (err) {
         this.log(
@@ -10663,6 +10732,7 @@ export class Hq2Daemon {
         channel: resolvedChannel,
         threadId,
         message: localReply,
+        exportable: this.isBoardMessageExportable(localReply),
       });
       this.broadcastSnapshot();
     } else {
@@ -10697,6 +10767,7 @@ export class Hq2Daemon {
         channel: resolvedChannel,
         threadId,
         message: posted,
+        exportable: this.isBoardMessageExportable(posted),
       });
     }
 
@@ -11780,6 +11851,16 @@ export class Hq2Daemon {
     });
   }
 
+  private isBoardMessageExportable(msg: BoardMessage, explicitNoSync?: boolean): boolean {
+    if (explicitNoSync === true || msg.noSync === true) return false;
+    if (msg.labels?.no_sync === "true" || msg.labels?.hq2_no_sync === "true") return false;
+    const profile = msg.by?.profile?.trim().toLowerCase();
+    if (profile === "hq2" && /^\[quota(?:\s+warning)?\]/i.test(msg.text.trim())) {
+      return false;
+    }
+    return true;
+  }
+
   readBoardThread(
     threadId: string,
     options?: { tail?: number; after?: string },
@@ -11845,6 +11926,7 @@ export class Hq2Daemon {
         channel: msg.channel,
         threadId,
         message: msg,
+        exportable: this.isBoardMessageExportable(msg),
       });
       this.broadcastSnapshot();
       return hq2Delivery ? { ...msg, hq2Delivery } : msg;
@@ -11880,6 +11962,7 @@ export class Hq2Daemon {
         channel: msg.channel,
         threadId,
         message: msg,
+        exportable: this.isBoardMessageExportable(msg),
       });
       return hq2Delivery ? { ...msg, hq2Delivery } : msg;
     } else {
@@ -11929,6 +12012,7 @@ export class Hq2Daemon {
         channel,
         threadId: msg.id,
         message: msg,
+        exportable: this.isBoardMessageExportable(msg),
       });
       this.broadcastSnapshot();
       return hq2Delivery ? { ...msg, hq2Delivery } : msg;
@@ -11959,6 +12043,7 @@ export class Hq2Daemon {
         channel: msg.channel,
         threadId: msg.id,
         message: msg,
+        exportable: this.isBoardMessageExportable(msg),
       });
       return hq2Delivery ? { ...msg, hq2Delivery } : msg;
     }

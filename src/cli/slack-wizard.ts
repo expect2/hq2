@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { makeAgentIdentityKey } from "../../plugins/slack/src/bridge.js";
 import {
   buildIdentityAppManifest,
   buildSlackAppManifest,
@@ -22,7 +23,11 @@ import {
   SlackApiClient,
   type SlackChannelSummary,
 } from "../../plugins/slack/src/socket-mode.js";
-import type { SlackAgentIdentity, SlackTeamLink } from "../../plugins/slack/src/types.js";
+import type {
+  SlackAgentIdentity,
+  SlackChannelMapping,
+  SlackTeamLink,
+} from "../../plugins/slack/src/types.js";
 import type { DaemonSnapshot, Team } from "../shared/protocol.js";
 
 export interface SlackWizardDaemonClient {
@@ -54,7 +59,51 @@ export interface SlackWizardResult {
   pairedUserId?: string;
   linkedTeam?: SlackTeamLink;
   provisionedAgents: string[];
+  teamReadiness?: "ready" | "partial";
+  pendingAgents?: string[];
   testDmSent: boolean;
+}
+
+interface SlackPluginRpcState {
+  configured?: boolean;
+  slackUserId?: string | null;
+  workspaceTeamId?: string | null;
+  hubAppId?: string | null;
+  hubBotUserId?: string | null;
+  dmChannelId?: string | null;
+  hasBotToken?: boolean;
+  hasAppToken?: boolean;
+  hasConfigToken?: boolean;
+  channelMappings?: SlackChannelMapping[];
+  teamLinks?: SlackTeamLink[];
+  agentIdentities?: SlackAgentIdentity[];
+}
+
+export function classifySlackProvisioningError(
+  err: unknown,
+): "app_limit_reached" | "admin_approval_required" | null {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (
+    /app_limit|too_many_apps|max_apps|limit_exceeded|free_team_app_limit|plan_limit|10.?app/.test(msg)
+  ) {
+    return "app_limit_reached";
+  }
+  if (
+    /admin_approval|restricted_action|approval_required|app_approval|request_sent|org_admin|not_allowed_token_type/.test(
+      msg,
+    )
+  ) {
+    return "admin_approval_required";
+  }
+  return null;
+}
+
+function assertStrictLocalhostRedirectUri(redirectUri: string): void {
+  if (!/^http:\/\/localhost:\d+\/slack\/oauth\/callback$/.test(redirectUri)) {
+    throw new Error(
+      `Invalid OAuth redirect URI "${redirectUri}": must strictly use http://localhost:<port>/slack/oauth/callback.`,
+    );
+  }
 }
 
 export function resolveBundledSlackPluginDir(): string {
@@ -200,11 +249,22 @@ export async function ensureBundledSlackPluginInstalled(deps: {
   return true;
 }
 
+class CrossWorkspaceOAuthError extends Error {
+  constructor(expectedTeamId: string, actualTeamId: string) {
+    super(
+      `Slack OAuth workspace mismatch: expected workspace "${expectedTeamId}" but authorization returned workspace "${actualTeamId}". Aborted without modifying existing paired Slack recipient.`,
+    );
+    this.name = "CrossWorkspaceOAuthError";
+  }
+}
+
 /**
  * Interactive 1-command `hq2 slack setup` wizard.
  * Provisions Hub `@hq2`, pairs operator (verified OAuth or challenge code — never unauthenticated random DMs),
- * links a team channel, provisions per-agent Identity Apps (1 click each, `socket_mode_enabled: false`),
- * auto-invites teammates, enables phone approvals, and sends a live test DM.
+ * preserves existing paired approval recipient on any failed/cancelled/partial setup,
+ * links a team channel (disabling legacy cloud_sync mutual-exclusion conflict),
+ * provisions or resumes per-agent Identity Apps (`installed_needs_invite` -> invite-only retry,
+ * 10-app limit / admin approval graceful degradation), and reports explicit team readiness.
  */
 export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackWizardResult> {
   const api = deps.api ?? new SlackApiClient();
@@ -226,10 +286,20 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
     bundledPluginDir: deps.bundledPluginDir,
   });
 
+  // Read prior Slack plugin state so re-runs preserve existing paired recipient & resume installed identities
+  const priorState = await deps.client
+    .call<SlackPluginRpcState>("plugin.rpc", {
+      pluginId: "slack",
+      method: "slack.getState",
+      params: {},
+    })
+    .catch(() => ({} as SlackPluginRpcState));
+
   // Start ONE ephemeral localhost OAuth callback server BEFORE calling apps.manifest.create
   let oauthServer: LocalSlackOAuthServer | null = null;
   try {
     oauthServer = await (deps.startOAuthServer ?? startLocalSlackOAuthServer)();
+    assertStrictLocalhostRedirectUri(oauthServer.redirectUri);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     out(`Warning: could not bind localhost OAuth callback (${redactSecretsInText(msg)}); manual token setup remains available.`);
@@ -239,202 +309,252 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
   let configAccessToken: string | undefined;
   let configRefreshToken: string | undefined;
   let configTokenExpiresAt: number | undefined;
-  let hubAppId: string | undefined;
+  let hubAppId: string | undefined = priorState.hubAppId ?? undefined;
   let hubBotToken: string | undefined;
   let hubAppToken: string | undefined;
-  let hubBotUserId: string | undefined;
+  let hubBotUserId: string | undefined = priorState.hubBotUserId ?? undefined;
   let hubBotId: string | undefined;
-  let workspaceTeamId: string | undefined;
+  let workspaceTeamId: string | undefined = priorState.workspaceTeamId ?? undefined;
   let workspaceTeamName: string | undefined;
   let oauthAuthedUserId: string | undefined;
 
   const provisionedAgents: string[] = [];
   let linkedTeam: SlackTeamLink | undefined;
-  let pairedUserId: string | undefined;
+  let pairedUserId: string | undefined = priorState.slackUserId ?? undefined;
+  let teamReadiness: "ready" | "partial" | undefined;
+  let pendingAgents: string[] | undefined;
   let testDmSent = false;
 
   try {
+    const snapBefore = await deps.client.snapshot();
+    const totalPersistentAgents = (snapBefore.sessions ?? []).filter(
+      (s) => Boolean(s.teamId) && s.kind !== "assistant" && s.kind !== "work",
+    ).length;
     out("");
-    out("=== Step 1 of 3: Connect @hq2 Hub App ===");
-    out("For 1-click automated setup, open: https://api.slack.com/apps");
-    out("Scroll to 'Your App Configuration Tokens' -> 'Generate Token' and copy the Refresh Token (xoxe-...).");
-    out("Press Enter with a blank value to use manual token setup instead (e.g. if Admin Approval is required).");
+    out(
+      `Plan: 1 Hub app (@hq2) + up to ${totalPersistentAgents} teammate Identity App(s) (${1 + totalPersistentAgents} total). Note: Slack Free workspaces allow up to 10 installed apps.`,
+    );
 
-    const rawRefresh = (await promptSecret("App Configuration Refresh Token (xoxe-..., or Enter for manual): ")).trim();
-
-    if (rawRefresh && oauthServer) {
-      const validatedRefresh = validateConfigRefreshToken(rawRefresh);
-      const rotated = await api.rotateConfigToken(validatedRefresh);
-      configAccessToken = rotated.token;
-      configRefreshToken = rotated.refreshToken;
-      configTokenExpiresAt = rotated.expiresAt;
-      if (rotated.teamId) workspaceTeamId = rotated.teamId;
-
-      const hubManifest = buildSlackAppManifest({
-        redirectUrls: [oauthServer.redirectUri],
-      });
-      const created = await api.createAppFromManifest(configAccessToken, hubManifest);
-      hubAppId = created.appId;
-
-      const flow = oauthServer.createFlow();
-      const authorizeUrl = buildSlackOAuthAuthorizeUrl({
-        clientId: created.credentials.clientId,
-        scopes: hubManifest.oauth_config.scopes.bot,
-        redirectUri: oauthServer.redirectUri,
-        state: flow.state,
-      });
-
-      out("");
-      out(`Created @hq2 app (${hubAppId}). Click Allow in your browser to install it:`);
-      out(`  ${authorizeUrl}`);
-      await openUrl(authorizeUrl);
-
-      try {
-        const { code } = await flow.waitForCode(oauthTimeoutMs);
-        const exchanged = await api.exchangeOAuthCode({
-          clientId: created.credentials.clientId,
-          clientSecret: created.credentials.clientSecret,
-          code,
-          redirectUri: oauthServer.redirectUri,
-        });
-        hubBotToken = validateBotToken(exchanged.accessToken);
-        hubBotUserId = exchanged.botUserId;
-        workspaceTeamId = exchanged.teamId || workspaceTeamId;
-        workspaceTeamName = exchanged.teamName;
-        oauthAuthedUserId = exchanged.authedUserId;
-        mode = "oauth";
-        out(`Authorized @hq2 in workspace ${workspaceTeamName ?? workspaceTeamId ?? "(unknown)"}.`);
-      } catch (oauthErr) {
-        const msg = oauthErr instanceof Error ? oauthErr.message : String(oauthErr);
-        out(`Localhost OAuth did not complete (${redactSecretsInText(msg)}). Falling back to manual bot token paste.`);
-        const manualBot = await promptSecret("Paste @hq2 Bot User OAuth Token (xoxb-...): ");
-        hubBotToken = validateBotToken(manualBot);
-        mode = "manual";
-      }
-
-      out("");
-      out(`Now create @hq2's single Socket Mode App-Level Token (scope: connections:write):`);
-      out(`  https://api.slack.com/apps/${hubAppId}/general`);
-      out("  Basic Information -> App-Level Tokens -> Generate Token and Scopes -> connections:write");
-      const rawAppToken = await promptSecret("App-Level Token (xapp-...): ");
-      hubAppToken = validateAppToken(rawAppToken);
-    } else {
-      mode = "manual";
-      const manifest = buildSlackAppManifest(
-        oauthServer ? { redirectUrls: [oauthServer.redirectUri] } : undefined,
-      );
-      const installUrl = buildSlackManifestInstallUrl(manifest);
-      out("");
-      out("Manual Setup: Create & install @hq2 in 2 clicks:");
-      out(`  ${installUrl}`);
-      out("  1. Click Create -> Install to Workspace -> copy Bot User OAuth Token (xoxb-...).");
-      out("  2. Basic Information -> App-Level Tokens -> add scope `connections:write` -> copy xapp-....");
-
-      const rawBot = await promptSecret("Bot User OAuth Token (xoxb-...): ");
-      hubBotToken = validateBotToken(rawBot);
-      const rawApp = await promptSecret("App-Level Token (xapp-...): ");
-      hubAppToken = validateAppToken(rawApp);
-    }
-
-    // Verify hub bot token with auth.test
-    const auth = await api.authTest(hubBotToken);
-    hubBotUserId = hubBotUserId || auth.userId;
-    hubBotId = auth.botId;
-    workspaceTeamId = workspaceTeamId || auth.teamId;
-    workspaceTeamName = workspaceTeamName || auth.teamName;
-
-    // Persist Hub tokens & metadata into plugin secret store
-    await deps.client.call("plugin.rpc", {
-      pluginId: "slack",
-      method: "slack.saveHubSetup",
-      params: {
-        botToken: hubBotToken,
-        appToken: hubAppToken,
-        ...(configAccessToken ? { configAccessToken } : {}),
-        ...(configRefreshToken ? { configRefreshToken } : {}),
-        ...(configTokenExpiresAt ? { configTokenExpiresAt } : {}),
-        workspaceTeamId,
-        hubAppId,
-        hubBotUserId,
-        hubBotId,
-      },
-    });
-
-    // === Step 2: Verified Operator Pairing ===
-    out("");
-    out("=== Step 2 of 3: Verify Operator Pairing ===");
-    if (oauthAuthedUserId) {
-      const confirmed = await promptConfirm(
-        `Pair Slack user ${oauthAuthedUserId} in workspace ${workspaceTeamName ?? workspaceTeamId ?? "current"} as operator?`,
+    const alreadyHasHub = Boolean(priorState.hasBotToken && priorState.hasAppToken);
+    let skipHubSetup = false;
+    if (alreadyHasHub && priorState.slackUserId) {
+      const reuseHub = await promptConfirm(
+        `Existing @hq2 hub connection found (paired user: ${priorState.slackUserId}). Keep existing Hub & continue to team/teammate setup?`,
         true,
       );
-      if (confirmed) {
-        const res = await deps.client.call<{ slackUserId: string }>("plugin.rpc", {
-          pluginId: "slack",
-          method: "slack.confirmPairing",
-          params: {
-            mode: "oauth",
-            userId: oauthAuthedUserId,
-            teamId: workspaceTeamId,
-          },
-        });
-        pairedUserId = res.slackUserId;
-        out(`Verified operator pairing: ${pairedUserId}.`);
+      if (reuseHub) {
+        skipHubSetup = true;
+        mode = priorState.hasConfigToken ? "oauth" : "manual";
       }
     }
 
-    if (!pairedUserId) {
-      const challenge = await deps.client.call<{ code: string; expiresAt: number }>("plugin.rpc", {
-        pluginId: "slack",
-        method: "slack.startPairingChallenge",
-        params: {},
-      });
-      out(`To verify your Slack identity, DM this exact single-use code to @hq2 (expires in 5 minutes):`);
-      out(`  ${challenge.code}`);
-      out("Waiting for your DM...");
+    if (!skipHubSetup) {
+      out("");
+      out("=== Step 1 of 3: Connect @hq2 Hub App ===");
+      out("For 1-click automated setup, open: https://api.slack.com/apps");
+      out("Scroll to 'Your App Configuration Tokens' -> 'Generate Token' and copy the Refresh Token (xoxe-...).");
+      out("Press Enter with a blank value to use manual token setup instead (e.g. if Admin Approval is required).");
 
-      const deadline = Date.now() + pairingTimeoutMs;
-      let candidate: { userId: string; teamId: string; userName?: string } | null = null;
-      while (Date.now() < deadline) {
-        const status = await deps.client.call<{
-          code: string;
-          expiresAt: number;
-          expired: boolean;
-          candidate: { userId: string; teamId: string; userName?: string } | null;
-        } | null>("plugin.rpc", {
-          pluginId: "slack",
-          method: "slack.getPairingChallenge",
-          params: {},
+      const rawRefresh = (
+        await promptSecret("App Configuration Refresh Token (xoxe-..., or Enter for manual): ")
+      ).trim();
+
+      if (rawRefresh && oauthServer) {
+        const validatedRefresh = validateConfigRefreshToken(rawRefresh);
+        const rotated = await api.rotateConfigToken(validatedRefresh);
+        configAccessToken = rotated.token;
+        configRefreshToken = rotated.refreshToken;
+        configTokenExpiresAt = rotated.expiresAt;
+        const expectedHubTeamId = rotated.teamId || workspaceTeamId;
+        if (expectedHubTeamId) workspaceTeamId = expectedHubTeamId;
+
+        const hubManifest = buildSlackAppManifest({
+          redirectUrls: [oauthServer.redirectUri],
         });
-        if (!status || status.expired) break;
-        if (status.candidate?.userId) {
-          candidate = status.candidate;
-          break;
+        const created = await api.createAppFromManifest(configAccessToken, hubManifest);
+        hubAppId = created.appId;
+
+        const flow = oauthServer.createFlow({
+          expectedAppId: created.appId,
+          expectedWorkspaceTeamId: expectedHubTeamId,
+        });
+        const authorizeUrl = buildSlackOAuthAuthorizeUrl({
+          clientId: created.credentials.clientId,
+          scopes: hubManifest.oauth_config.scopes.bot,
+          redirectUri: oauthServer.redirectUri,
+          state: flow.state,
+        });
+
+        out("");
+        out(`Created @hq2 app (${hubAppId}). Click Allow in your browser to install it:`);
+        out(`  ${authorizeUrl}`);
+        await openUrl(authorizeUrl);
+
+        try {
+          const { code, metadata } = await flow.waitForCode(oauthTimeoutMs);
+          const exchanged = await api.exchangeOAuthCode({
+            clientId: created.credentials.clientId,
+            clientSecret: created.credentials.clientSecret,
+            code,
+            redirectUri: oauthServer.redirectUri,
+          });
+          if (
+            metadata.expectedWorkspaceTeamId &&
+            exchanged.teamId &&
+            exchanged.teamId !== metadata.expectedWorkspaceTeamId
+          ) {
+            throw new CrossWorkspaceOAuthError(metadata.expectedWorkspaceTeamId, exchanged.teamId);
+          }
+          hubBotToken = validateBotToken(exchanged.accessToken);
+          hubBotUserId = exchanged.botUserId;
+          workspaceTeamId = exchanged.teamId || workspaceTeamId;
+          workspaceTeamName = exchanged.teamName;
+          oauthAuthedUserId = exchanged.authedUserId;
+          mode = "oauth";
+          out(`Authorized @hq2 in workspace ${workspaceTeamName ?? workspaceTeamId ?? "(unknown)"}.`);
+        } catch (oauthErr) {
+          // Cross-workspace mismatch MUST abort fail-closed and preserve existing paired recipient!
+          if (oauthErr instanceof CrossWorkspaceOAuthError) {
+            throw oauthErr;
+          }
+          const msg = oauthErr instanceof Error ? oauthErr.message : String(oauthErr);
+          out(`Localhost OAuth did not complete (${redactSecretsInText(msg)}). Falling back to manual bot token paste.`);
+          const manualBot = await promptSecret("Paste @hq2 Bot User OAuth Token (xoxb-...): ");
+          hubBotToken = validateBotToken(manualBot);
+          mode = "manual";
         }
-        await sleep(250);
+
+        out("");
+        out(`Now create @hq2's single Socket Mode App-Level Token (scope: connections:write):`);
+        out(`  https://api.slack.com/apps/${hubAppId}/general`);
+        out("  Basic Information -> App-Level Tokens -> Generate Token and Scopes -> connections:write");
+        const rawAppToken = await promptSecret("App-Level Token (xapp-...): ");
+        hubAppToken = validateAppToken(rawAppToken);
+      } else {
+        mode = "manual";
+        const manifest = buildSlackAppManifest(
+          oauthServer ? { redirectUrls: [oauthServer.redirectUri] } : undefined,
+        );
+        const installUrl = buildSlackManifestInstallUrl(manifest);
+        out("");
+        out("Manual Setup: Create & install @hq2 in 2 clicks:");
+        out(`  ${installUrl}`);
+        out("  1. Click Create -> Install to Workspace -> copy Bot User OAuth Token (xoxb-...).");
+        out("  2. Basic Information -> App-Level Tokens -> add scope `connections:write` -> copy xapp-....");
+
+        const rawBot = await promptSecret("Bot User OAuth Token (xoxb-...): ");
+        hubBotToken = validateBotToken(rawBot);
+        const rawApp = await promptSecret("App-Level Token (xapp-...): ");
+        hubAppToken = validateAppToken(rawApp);
       }
 
-      if (candidate) {
+      // Verify hub bot token with auth.test (also check cross-workspace if prior workspace pinned)
+      const auth = await api.authTest(hubBotToken);
+      if (workspaceTeamId && auth.teamId && auth.teamId !== workspaceTeamId) {
+        throw new CrossWorkspaceOAuthError(workspaceTeamId, auth.teamId);
+      }
+      hubBotUserId = hubBotUserId || auth.userId;
+      hubBotId = auth.botId;
+      workspaceTeamId = workspaceTeamId || auth.teamId;
+      workspaceTeamName = workspaceTeamName || auth.teamName;
+
+      // Persist Hub tokens & metadata into plugin secret store WITHOUT touching existing paired slackUserId/dmChannelId
+      await deps.client.call("plugin.rpc", {
+        pluginId: "slack",
+        method: "slack.saveHubSetup",
+        params: {
+          botToken: hubBotToken,
+          appToken: hubAppToken,
+          ...(configAccessToken ? { configAccessToken } : {}),
+          ...(configRefreshToken ? { configRefreshToken } : {}),
+          ...(configTokenExpiresAt ? { configTokenExpiresAt } : {}),
+          workspaceTeamId,
+          hubAppId,
+          hubBotUserId,
+          hubBotId,
+        },
+      });
+
+      // === Step 2: Verified Operator Pairing ===
+      out("");
+      out("=== Step 2 of 3: Verify Operator Pairing ===");
+      let newlyPairedUserId: string | undefined;
+      if (oauthAuthedUserId) {
         const confirmed = await promptConfirm(
-          `Received pairing code from Slack user ${candidate.userId} (workspace ${candidate.teamId || workspaceTeamId || "unknown"}). Confirm pairing?`,
+          `Pair Slack user ${oauthAuthedUserId} in workspace ${workspaceTeamName ?? workspaceTeamId ?? "current"} as operator?`,
           true,
         );
-        if (!confirmed) {
-          throw new Error("Operator pairing declined.");
+        if (confirmed) {
+          const res = await deps.client.call<{ slackUserId: string }>("plugin.rpc", {
+            pluginId: "slack",
+            method: "slack.confirmPairing",
+            params: {
+              mode: "oauth",
+              userId: oauthAuthedUserId,
+              teamId: workspaceTeamId,
+            },
+          });
+          newlyPairedUserId = res.slackUserId;
+          out(`Verified operator pairing: ${newlyPairedUserId}.`);
         }
-        const res = await deps.client.call<{ slackUserId: string }>("plugin.rpc", {
-          pluginId: "slack",
-          method: "slack.confirmPairing",
-          params: { mode: "challenge" },
-        });
-        pairedUserId = res.slackUserId;
-        out(`Verified operator pairing via challenge code: ${pairedUserId}.`);
-      } else {
-        throw new Error("Timed out waiting for operator pairing challenge DM.");
       }
+
+      if (!newlyPairedUserId) {
+        const challenge = await deps.client.call<{ code: string; expiresAt: number }>("plugin.rpc", {
+          pluginId: "slack",
+          method: "slack.startPairingChallenge",
+          params: {},
+        });
+        out(`To verify your Slack identity, DM this exact single-use code to @hq2 (expires in 5 minutes):`);
+        out(`  ${challenge.code}`);
+        out("Waiting for your DM...");
+
+        const deadline = Date.now() + pairingTimeoutMs;
+        let candidate: { userId: string; teamId: string; userName?: string } | null = null;
+        while (Date.now() < deadline) {
+          const status = await deps.client.call<{
+            code: string;
+            expiresAt: number;
+            expired: boolean;
+            candidate: { userId: string; teamId: string; userName?: string } | null;
+          } | null>("plugin.rpc", {
+            pluginId: "slack",
+            method: "slack.getPairingChallenge",
+            params: {},
+          });
+          if (!status || status.expired) break;
+          if (status.candidate?.userId) {
+            candidate = status.candidate;
+            break;
+          }
+          await sleep(250);
+        }
+
+        if (candidate) {
+          const confirmed = await promptConfirm(
+            `Received pairing code from Slack user ${candidate.userId} (workspace ${candidate.teamId || workspaceTeamId || "unknown"}). Confirm pairing?`,
+            true,
+          );
+          if (!confirmed) {
+            throw new Error("Operator pairing declined. Existing paired recipient preserved.");
+          }
+          const res = await deps.client.call<{ slackUserId: string }>("plugin.rpc", {
+            pluginId: "slack",
+            method: "slack.confirmPairing",
+            params: { mode: "challenge" },
+          });
+          newlyPairedUserId = res.slackUserId;
+          out(`Verified operator pairing via challenge code: ${newlyPairedUserId}.`);
+        } else {
+          throw new Error(
+            "Timed out waiting for operator pairing challenge DM. Existing paired recipient preserved.",
+          );
+        }
+      }
+      pairedUserId = newlyPairedUserId;
     }
 
-    // === Step 3: Team <-> Channel Link, Teammate Identity Apps, Auto-Invite, Approvals & Test DM ===
+    // === Step 3: Team <-> Channel Link, Teammate Identity Apps (with resume), Auto-Invite & Readiness ===
     out("");
     out("=== Step 3 of 3: Link Team Channel & Teammate Identities ===");
     const snap = await deps.client.snapshot();
@@ -451,41 +571,78 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
       const teamIdx = teamChoiceRaw === "" ? 1 : Number.parseInt(teamChoiceRaw, 10);
       if (Number.isFinite(teamIdx) && teamIdx >= 1 && teamIdx <= teams.length) {
         const selectedTeam = teams[teamIdx - 1]!;
-        let slackChannels: SlackChannelSummary[] = [];
-        try {
-          slackChannels = await deps.client.call<SlackChannelSummary[]>("plugin.rpc", {
+        const teamSessions = (snap.sessions ?? []).filter(
+          (s) => s.teamId === selectedTeam.id && s.kind !== "assistant" && s.kind !== "work",
+        );
+        out(
+          `Team "${selectedTeam.name}" needs 1 Hub + ${teamSessions.length} teammate identity app(s) (${1 + teamSessions.length} total; Slack Free allows 10 apps).`,
+        );
+
+        const freshState = await deps.client
+          .call<SlackPluginRpcState>("plugin.rpc", {
             pluginId: "slack",
-            method: "slack.listChannels",
+            method: "slack.getState",
             params: {},
-          });
-        } catch {
-          slackChannels = [];
-        }
-
-        const suggestedName = selectedTeam.name
-          .toLowerCase()
-          .replace(/[^a-z0-9-_]+/g, "-")
-          .replace(/^-+|-+$/g, "");
-        out("");
-        out(`Choose a Slack channel for team "${selectedTeam.name}":`);
-        out(`  0. Create private #${suggestedName} channel`);
-        slackChannels.slice(0, 20).forEach((ch, idx) => {
-          out(`  ${idx + 1}. #${ch.name} (${ch.id}${ch.isPrivate ? ", private" : ""})`);
-        });
-
-        const chChoiceRaw = await promptLine(`Select Slack channel [0]: `);
-        const chIdx = chChoiceRaw === "" ? 0 : Number.parseInt(chChoiceRaw, 10);
+          })
+          .catch(() => priorState);
+        const existingLink = (freshState.teamLinks ?? []).find((l) => l.teamId === selectedTeam.id);
 
         let chosenChannel: SlackChannelSummary;
-        if (!Number.isFinite(chIdx) || chIdx <= 0 || chIdx > slackChannels.length) {
-          chosenChannel = await deps.client.call<SlackChannelSummary>("plugin.rpc", {
-            pluginId: "slack",
-            method: "slack.createChannel",
-            params: { name: suggestedName, isPrivate: true },
-          });
-          out(`Created private channel #${chosenChannel.name} (${chosenChannel.id}).`);
+        if (existingLink) {
+          chosenChannel = {
+            id: existingLink.slackChannelId,
+            name: existingLink.slackChannelName ?? selectedTeam.name,
+            isPrivate: true,
+          };
+          out(`Using existing linked Slack channel #${chosenChannel.name} (${chosenChannel.id}).`);
         } else {
-          chosenChannel = slackChannels[chIdx - 1]!;
+          let slackChannels: SlackChannelSummary[] = [];
+          try {
+            slackChannels = await deps.client.call<SlackChannelSummary[]>("plugin.rpc", {
+              pluginId: "slack",
+              method: "slack.listChannels",
+              params: {},
+            });
+          } catch {
+            slackChannels = [];
+          }
+
+          const suggestedName = selectedTeam.name
+            .toLowerCase()
+            .replace(/[^a-z0-9-_]+/g, "-")
+            .replace(/^-+|-+$/g, "");
+          out("");
+          out(`Choose a Slack channel for team "${selectedTeam.name}":`);
+          out(`  0. Create private #${suggestedName} channel`);
+          slackChannels.slice(0, 20).forEach((ch, idx) => {
+            out(`  ${idx + 1}. #${ch.name} (${ch.id}${ch.isPrivate ? ", private" : ""})`);
+          });
+
+          const chChoiceRaw = await promptLine(`Select Slack channel [0]: `);
+          const chIdx = chChoiceRaw === "" ? 0 : Number.parseInt(chChoiceRaw, 10);
+
+          if (!Number.isFinite(chIdx) || chIdx <= 0 || chIdx > slackChannels.length) {
+            chosenChannel = await deps.client.call<SlackChannelSummary>("plugin.rpc", {
+              pluginId: "slack",
+              method: "slack.createChannel",
+              params: { name: suggestedName, isPrivate: true },
+            });
+            out(`Created private channel #${chosenChannel.name} (${chosenChannel.id}).`);
+          } else {
+            chosenChannel = slackChannels[chIdx - 1]!;
+          }
+        }
+
+        // Check legacy cloud-sync conflict and switch cleanly to local_socket (single-bridge mutual exclusion)
+        const legacyCloudMapping = (freshState.channelMappings ?? []).find(
+          (m) =>
+            m.boardChannel.toLowerCase() === selectedTeam.boardChannel.toLowerCase() &&
+            m.transport !== "local_socket",
+        );
+        if (legacyCloudMapping) {
+          out(
+            `Migrating ${selectedTeam.boardChannel} from legacy cloud_sync to local_socket (disabling cloud_sync ownership so only one bridge posts).`,
+          );
         }
 
         linkedTeam = await deps.client.call<SlackTeamLink>("plugin.rpc", {
@@ -497,95 +654,296 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
             boardChannel: selectedTeam.boardChannel,
             slackChannelId: chosenChannel.id,
             slackChannelName: chosenChannel.name,
+            transport: "local_socket",
           },
         });
         out(`Linked team "${selectedTeam.name}" <-> #${chosenChannel.name}.`);
 
-        // Provision lightweight Identity Apps for each persistent teammate in this team
-        const teamSessions = (snap.sessions ?? []).filter(
-          (s) => s.teamId === selectedTeam.id && s.kind !== "assistant" && s.kind !== "work",
+        // Invite operator into private channel first (non-fatal if already member)
+        if (pairedUserId) {
+          try {
+            await deps.client.call("plugin.rpc", {
+              pluginId: "slack",
+              method: "slack.inviteUsers",
+              params: { channelId: chosenChannel.id, userIds: [pairedUserId] },
+            });
+          } catch {
+            // non-fatal
+          }
+        }
+
+        // Re-fetch identities after linkTeam queued any missing members
+        const stateForAgents = await deps.client
+          .call<SlackPluginRpcState>("plugin.rpc", {
+            pluginId: "slack",
+            method: "slack.getState",
+            params: {},
+          })
+          .catch(() => freshState);
+        const existingIdentitiesByKey = new Map<string, SlackAgentIdentity>(
+          (stateForAgents.agentIdentities ?? []).map((a) => [a.agentKey, a]),
         );
-        const usersToInvite: string[] = [];
-        if (pairedUserId) usersToInvite.push(pairedUserId);
+
+        let appLimitReached = false;
+        const canCreateWithConfigToken = Boolean(
+          (configAccessToken || stateForAgents.hasConfigToken) && oauthServer,
+        );
 
         for (const member of teamSessions) {
-          if (configAccessToken && oauthServer) {
-            const idManifest = buildIdentityAppManifest({
-              agentName: member.name,
-              teamName: selectedTeam.name,
-              redirectUrls: [oauthServer.redirectUri],
-              enableDmSocketMode: false,
-            });
-            const createdId = await api.createAppFromManifest(configAccessToken, idManifest);
-            const flow = oauthServer.createFlow();
-            const authUrl = buildSlackOAuthAuthorizeUrl({
-              clientId: createdId.credentials.clientId,
-              scopes: idManifest.oauth_config.scopes.bot,
-              redirectUri: oauthServer.redirectUri,
-              state: flow.state,
-            });
-            out("");
-            out(`Authorizing teammate @${member.name} (1 click Allow — no xapp- needed):`);
-            out(`  ${authUrl}`);
-            await openUrl(authUrl);
+          const agentKey = makeAgentIdentityKey(selectedTeam.id, member.name);
+          const existing = existingIdentitiesByKey.get(agentKey);
 
-            let agentBotToken: string | undefined;
-            let agentBotUserId: string | undefined;
-            let agentBotId: string | undefined;
+          // 1. Already active and joined -> skip cleanly
+          if (
+            existing &&
+            existing.status === "active" &&
+            (existing.joinedChannelIds ?? []).includes(chosenChannel.id)
+          ) {
+            provisionedAgents.push(member.name);
+            out(`@${member.name} is already active and joined to #${chosenChannel.name}.`);
+            continue;
+          }
+
+          // 2. Installed but needs invite (resume path!) -> ZERO duplicate app creation or OAuth prompt!
+          if (
+            existing &&
+            existing.botUserId &&
+            (existing.status === "installed_needs_invite" || existing.status === "active")
+          ) {
+            out(`Resuming @${member.name}: retrying channel invite only (already installed as ${existing.botUserId})...`);
             try {
-              const { code } = await flow.waitForCode(oauthTimeoutMs);
-              const exchanged = await api.exchangeOAuthCode({
-                clientId: createdId.credentials.clientId,
-                clientSecret: createdId.credentials.clientSecret,
-                code,
-                redirectUri: oauthServer.redirectUri,
-              });
-              agentBotToken = validateBotToken(exchanged.accessToken);
-              agentBotUserId = exchanged.botUserId;
-              const memberAuth = await api.authTest(agentBotToken).catch(() => null);
-              if (memberAuth) {
-                agentBotUserId = agentBotUserId || memberAuth.userId;
-                agentBotId = memberAuth.botId;
-              }
-            } catch (idErr) {
-              const msg = idErr instanceof Error ? idErr.message : String(idErr);
-              out(`Skipped @${member.name} OAuth (${redactSecretsInText(msg)}). You can run \`hq2 slack personas sync\` later.`);
-            }
-
-            if (agentBotToken) {
-              await deps.client.call<SlackAgentIdentity>("plugin.rpc", {
+              await deps.client.call("plugin.rpc", {
                 pluginId: "slack",
-                method: "slack.registerAgentIdentity",
+                method: "slack.inviteUsers",
+                params: { channelId: chosenChannel.id, userIds: [existing.botUserId] },
+              });
+              await deps.client.call("plugin.rpc", {
+                pluginId: "slack",
+                method: "slack.markAgentJoined",
+                params: { agentKey, channelId: chosenChannel.id },
+              });
+              provisionedAgents.push(member.name);
+              out(`Invited @${member.name} into #${chosenChannel.name} (now active).`);
+            } catch (inviteErr) {
+              const msg = inviteErr instanceof Error ? inviteErr.message : String(inviteErr);
+              out(
+                `Could not invite @${member.name} yet (${redactSecretsInText(msg)}). Retained status installed_needs_invite; re-run to retry invite only.`,
+              );
+            }
+            continue;
+          }
+
+          // 3. Previously hit Slack Free 10-app limit during this run -> mark remaining unfinished rows cleanly
+          if (appLimitReached) {
+            await deps.client.call("plugin.rpc", {
+              pluginId: "slack",
+              method: "slack.markAgentBlocked",
+              params: {
+                agentKey,
+                sessionId: member.id,
+                teamId: selectedTeam.id,
+                teamName: selectedTeam.name,
+                agentName: member.name,
+                boardProfile: member.boardProfile,
+                status: "app_limit_reached",
+                error: "Slack workspace app limit reached during setup.",
+              },
+            });
+            continue;
+          }
+
+          if (!canCreateWithConfigToken || !oauthServer) {
+            continue;
+          }
+
+          // 4. Create lightweight Identity App (socket_mode_enabled: false)
+          const idManifest = buildIdentityAppManifest({
+            agentName: member.name,
+            teamName: selectedTeam.name,
+            redirectUrls: [oauthServer.redirectUri],
+            enableDmSocketMode: false,
+          });
+          let createdId: { appId: string; credentials: { clientId: string; clientSecret: string } };
+          try {
+            if (configAccessToken) {
+              createdId = await api.createAppFromManifest(configAccessToken, idManifest);
+            } else {
+              createdId = await deps.client.call<{
+                appId: string;
+                credentials: { clientId: string; clientSecret: string };
+              }>("plugin.rpc", {
+                pluginId: "slack",
+                method: "slack.createIdentityApp",
+                params: { manifest: idManifest },
+              });
+            }
+          } catch (createErr) {
+            const blocked = classifySlackProvisioningError(createErr);
+            const msg = createErr instanceof Error ? createErr.message : String(createErr);
+            if (blocked) {
+              if (blocked === "app_limit_reached") appLimitReached = true;
+              await deps.client.call("plugin.rpc", {
+                pluginId: "slack",
+                method: "slack.markAgentBlocked",
                 params: {
+                  agentKey,
                   sessionId: member.id,
                   teamId: selectedTeam.id,
                   teamName: selectedTeam.name,
                   agentName: member.name,
                   boardProfile: member.boardProfile,
-                  appId: createdId.appId,
-                  clientId: createdId.credentials.clientId,
-                  botUserId: agentBotUserId,
-                  botId: agentBotId,
-                  botToken: agentBotToken,
+                  status: blocked,
+                  error: msg,
+                },
+              });
+              out(
+                `@${member.name} blocked (${blocked}: ${redactSecretsInText(msg)}). All prior installs retained.`,
+              );
+              continue;
+            }
+            out(`Skipped @${member.name} app creation (${redactSecretsInText(msg)}).`);
+            continue;
+          }
+
+          // 5. 1-click localhost OAuth with strict workspace binding
+          const flow = oauthServer.createFlow({
+            expectedAppId: createdId.appId,
+            expectedWorkspaceTeamId: workspaceTeamId,
+            agentKey,
+          });
+          const authUrl = buildSlackOAuthAuthorizeUrl({
+            clientId: createdId.credentials.clientId,
+            scopes: idManifest.oauth_config.scopes.bot,
+            redirectUri: oauthServer.redirectUri,
+            state: flow.state,
+          });
+          out("");
+          out(`Authorizing teammate @${member.name} (1 click Allow — no xapp- needed):`);
+          out(`  ${authUrl}`);
+          await openUrl(authUrl);
+
+          let agentBotToken: string | undefined;
+          let agentBotUserId: string | undefined;
+          let agentBotId: string | undefined;
+          try {
+            const { code, metadata } = await flow.waitForCode(oauthTimeoutMs);
+            const exchanged = await api.exchangeOAuthCode({
+              clientId: createdId.credentials.clientId,
+              clientSecret: createdId.credentials.clientSecret,
+              code,
+              redirectUri: oauthServer.redirectUri,
+            });
+            if (
+              metadata.expectedWorkspaceTeamId &&
+              exchanged.teamId &&
+              exchanged.teamId !== metadata.expectedWorkspaceTeamId
+            ) {
+              throw new CrossWorkspaceOAuthError(metadata.expectedWorkspaceTeamId, exchanged.teamId);
+            }
+            agentBotToken = validateBotToken(exchanged.accessToken);
+            agentBotUserId = exchanged.botUserId;
+            const memberAuth = await api.authTest(agentBotToken).catch(() => null);
+            if (memberAuth) {
+              if (workspaceTeamId && memberAuth.teamId && memberAuth.teamId !== workspaceTeamId) {
+                throw new CrossWorkspaceOAuthError(workspaceTeamId, memberAuth.teamId);
+              }
+              agentBotUserId = agentBotUserId || memberAuth.userId;
+              agentBotId = memberAuth.botId;
+            }
+          } catch (idErr) {
+            if (idErr instanceof CrossWorkspaceOAuthError) {
+              throw idErr;
+            }
+            const blocked = classifySlackProvisioningError(idErr);
+            const msg = idErr instanceof Error ? idErr.message : String(idErr);
+            if (blocked) {
+              await deps.client.call("plugin.rpc", {
+                pluginId: "slack",
+                method: "slack.markAgentBlocked",
+                params: {
+                  agentKey,
+                  sessionId: member.id,
+                  teamId: selectedTeam.id,
+                  teamName: selectedTeam.name,
+                  agentName: member.name,
+                  boardProfile: member.boardProfile,
+                  status: blocked,
+                  error: msg,
+                },
+              });
+            }
+            out(`Skipped @${member.name} OAuth (${redactSecretsInText(msg)}). You can run \`hq2 slack personas sync\` later.`);
+            continue;
+          }
+
+          // 6. Persist installed identity BEFORE attempting conversations.invite so connectivity drops resume cleanly!
+          await deps.client.call<SlackAgentIdentity>("plugin.rpc", {
+            pluginId: "slack",
+            method: "slack.registerAgentIdentity",
+            params: {
+              agentKey,
+              sessionId: member.id,
+              teamId: selectedTeam.id,
+              teamName: selectedTeam.name,
+              agentName: member.name,
+              boardProfile: member.boardProfile,
+              appId: createdId.appId,
+              clientId: createdId.credentials.clientId,
+              botUserId: agentBotUserId,
+              botId: agentBotId,
+              botToken: agentBotToken,
+              status: "installed_needs_invite",
+              joinedChannelIds: [],
+            },
+          });
+
+          if (agentBotUserId) {
+            try {
+              await deps.client.call("plugin.rpc", {
+                pluginId: "slack",
+                method: "slack.inviteUsers",
+                params: {
+                  channelId: chosenChannel.id,
+                  userIds: [agentBotUserId],
+                },
+              });
+              await deps.client.call("plugin.rpc", {
+                pluginId: "slack",
+                method: "slack.markAgentJoined",
+                params: {
+                  agentKey,
+                  channelId: chosenChannel.id,
                 },
               });
               provisionedAgents.push(member.name);
-              if (agentBotUserId) usersToInvite.push(agentBotUserId);
-              out(`Authorized @${member.name} (${agentBotUserId ?? createdId.appId}).`);
+              out(`Authorized & invited @${member.name} (${agentBotUserId}).`);
+            } catch (inviteErr) {
+              const msg = inviteErr instanceof Error ? inviteErr.message : String(inviteErr);
+              out(
+                `Authorized @${member.name} (${agentBotUserId}), but channel invite failed (${redactSecretsInText(msg)}). Saved as installed_needs_invite — re-run setup or \`hq2 slack personas sync\` to retry invite only.`,
+              );
             }
           }
         }
 
-        if (usersToInvite.length > 0) {
-          await deps.client.call("plugin.rpc", {
-            pluginId: "slack",
-            method: "slack.inviteUsers",
-            params: {
-              channelId: chosenChannel.id,
-              userIds: usersToInvite,
-            },
-          });
-          out(`Invited ${usersToInvite.length} member(s) into #${chosenChannel.name}.`);
+        // Compute explicit team readiness
+        const readiness = await deps.client.call<{
+          readiness: "ready" | "partial";
+          readyAgents: string[];
+          pendingAgents: string[];
+        }>("plugin.rpc", {
+          pluginId: "slack",
+          method: "slack.getTeamReadiness",
+          params: { teamId: selectedTeam.id },
+        });
+        teamReadiness = readiness.readiness;
+        pendingAgents = readiness.pendingAgents;
+        if (teamReadiness === "ready") {
+          out(`Team "${selectedTeam.name}" readiness: READY (${readiness.readyAgents.length}/${teamSessions.length} active & joined).`);
+        } else {
+          out(
+            `Team "${selectedTeam.name}" readiness: PARTIAL (remaining: ${readiness.pendingAgents.join(", ") || "none"}). Re-run \`hq2 slack personas sync\` to resume.`,
+          );
         }
       }
     } else {
@@ -617,6 +975,8 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
       pairedUserId,
       linkedTeam,
       provisionedAgents,
+      teamReadiness,
+      pendingAgents,
       testDmSent,
     };
   } finally {
@@ -627,7 +987,10 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
 }
 
 /**
- * Authorizes any `pending_oauth` teammate identities on linked teams using 1-click localhost OAuth.
+ * Resumes / authorizes any unfinished teammate identities (`installed_needs_invite`, `pending_oauth`,
+ * `app_limit_reached`, `admin_approval_required`) on linked teams.
+ * - For `installed_needs_invite`: retries ONLY `conversations.invite` (zero duplicate app creation / OAuth!).
+ * - For remaining unfinished identities: runs 1-click localhost OAuth with strict workspace verification.
  */
 export async function runSlackPersonasSyncWizard(deps: SlackWizardDeps): Promise<string[]> {
   const api = deps.api ?? new SlackApiClient();
@@ -635,46 +998,141 @@ export async function runSlackPersonasSyncWizard(deps: SlackWizardDeps): Promise
   const openUrl = deps.openUrl ?? (() => false);
   const oauthTimeoutMs = deps.oauthTimeoutMs ?? 180_000;
 
-  const state = await deps.client.call<{
-    hasConfigToken: boolean;
-    teamLinks: SlackTeamLink[];
-    agentIdentities: SlackAgentIdentity[];
-  }>("plugin.rpc", {
+  const state = await deps.client.call<SlackPluginRpcState>("plugin.rpc", {
     pluginId: "slack",
     method: "slack.getState",
     params: {},
   });
 
-  const pending = (state.agentIdentities ?? []).filter((a) => a.status === "pending_oauth");
-  if (pending.length === 0) {
-    out("All linked teammates already have active Slack identities.");
+  const linksByTeam = new Map<string, SlackTeamLink>(
+    (state.teamLinks ?? []).map((l) => [l.teamId, l]),
+  );
+  const unfinished = (state.agentIdentities ?? []).filter((a) => {
+    if (a.status === "deleting") return false;
+    const link = linksByTeam.get(a.teamId);
+    if (a.status === "active" && (!link || (a.joinedChannelIds ?? []).includes(link.slackChannelId))) {
+      return false;
+    }
+    return true;
+  });
+
+  if (unfinished.length === 0) {
+    out("All linked teammates already have active, joined Slack identities.");
     return [];
   }
-  if (!state.hasConfigToken) {
+
+  const needsOAuth = unfinished.some(
+    (a) => !(a.botUserId && (a.status === "installed_needs_invite" || a.status === "active")),
+  );
+  if (needsOAuth && !state.hasConfigToken) {
     throw new Error(
       "App Configuration token is not stored. Run `hq2 slack setup` to store a refresh token first.",
     );
   }
 
-  const oauthServer = await (deps.startOAuthServer ?? startLocalSlackOAuthServer)();
+  const oauthServer = needsOAuth
+    ? await (deps.startOAuthServer ?? startLocalSlackOAuthServer)()
+    : null;
+  if (oauthServer) {
+    assertStrictLocalhostRedirectUri(oauthServer.redirectUri);
+  }
   const authorized: string[] = [];
+  const expectedWorkspaceTeamId = state.workspaceTeamId ?? undefined;
+  let appLimitReached = false;
+
   try {
-    for (const identity of pending) {
+    for (const identity of unfinished) {
+      const link = linksByTeam.get(identity.teamId);
+
+      // 1. Resume invite-only path for already-installed identities!
+      if (
+        identity.botUserId &&
+        (identity.status === "installed_needs_invite" || identity.status === "active")
+      ) {
+        if (link) {
+          await deps.client.call("plugin.rpc", {
+            pluginId: "slack",
+            method: "slack.inviteUsers",
+            params: { channelId: link.slackChannelId, userIds: [identity.botUserId] },
+          });
+          await deps.client.call("plugin.rpc", {
+            pluginId: "slack",
+            method: "slack.markAgentJoined",
+            params: { agentKey: identity.agentKey, channelId: link.slackChannelId },
+          });
+        }
+        authorized.push(identity.agentName);
+        out(`Resumed & invited @${identity.agentName} into linked channel.`);
+        continue;
+      }
+
+      if (appLimitReached || !oauthServer) {
+        if (appLimitReached) {
+          await deps.client.call("plugin.rpc", {
+            pluginId: "slack",
+            method: "slack.markAgentBlocked",
+            params: {
+              agentKey: identity.agentKey,
+              sessionId: identity.sessionId,
+              teamId: identity.teamId,
+              teamName: identity.teamName,
+              agentName: identity.agentName,
+              boardProfile: identity.boardProfile,
+              status: "app_limit_reached",
+              error: "Slack workspace app limit reached.",
+            },
+          });
+        }
+        continue;
+      }
+
       const idManifest = buildIdentityAppManifest({
         agentName: identity.agentName,
         teamName: identity.teamName,
         redirectUrls: [oauthServer.redirectUri],
         enableDmSocketMode: false,
       });
-      const created = await deps.client.call<{
-        appId: string;
-        credentials: { clientId: string; clientSecret: string };
-      }>("plugin.rpc", {
-        pluginId: "slack",
-        method: "slack.createIdentityApp",
-        params: { manifest: idManifest },
+
+      let created: { appId: string; credentials: { clientId: string; clientSecret: string } };
+      try {
+        created = await deps.client.call<{
+          appId: string;
+          credentials: { clientId: string; clientSecret: string };
+        }>("plugin.rpc", {
+          pluginId: "slack",
+          method: "slack.createIdentityApp",
+          params: { manifest: idManifest },
+        });
+      } catch (createErr) {
+        const blocked = classifySlackProvisioningError(createErr);
+        const msg = createErr instanceof Error ? createErr.message : String(createErr);
+        if (blocked) {
+          if (blocked === "app_limit_reached") appLimitReached = true;
+          await deps.client.call("plugin.rpc", {
+            pluginId: "slack",
+            method: "slack.markAgentBlocked",
+            params: {
+              agentKey: identity.agentKey,
+              sessionId: identity.sessionId,
+              teamId: identity.teamId,
+              teamName: identity.teamName,
+              agentName: identity.agentName,
+              boardProfile: identity.boardProfile,
+              status: blocked,
+              error: msg,
+            },
+          });
+          out(`@${identity.agentName} blocked (${blocked}: ${redactSecretsInText(msg)}).`);
+          continue;
+        }
+        throw createErr;
+      }
+
+      const flow = oauthServer.createFlow({
+        expectedAppId: created.appId,
+        expectedWorkspaceTeamId,
+        agentKey: identity.agentKey,
       });
-      const flow = oauthServer.createFlow();
       const authUrl = buildSlackOAuthAuthorizeUrl({
         clientId: created.credentials.clientId,
         scopes: idManifest.oauth_config.scopes.bot,
@@ -685,13 +1143,21 @@ export async function runSlackPersonasSyncWizard(deps: SlackWizardDeps): Promise
       out(`  ${authUrl}`);
       await openUrl(authUrl);
 
-      const { code } = await flow.waitForCode(oauthTimeoutMs);
+      const { code, metadata } = await flow.waitForCode(oauthTimeoutMs);
       const exchanged = await api.exchangeOAuthCode({
         clientId: created.credentials.clientId,
         clientSecret: created.credentials.clientSecret,
         code,
         redirectUri: oauthServer.redirectUri,
       });
+      if (
+        metadata.expectedWorkspaceTeamId &&
+        exchanged.teamId &&
+        exchanged.teamId !== metadata.expectedWorkspaceTeamId
+      ) {
+        throw new CrossWorkspaceOAuthError(metadata.expectedWorkspaceTeamId, exchanged.teamId);
+      }
+
       const botToken = validateBotToken(exchanged.accessToken);
       const auth = await api.authTest(botToken).catch(() => null);
       const botUserId = exchanged.botUserId || auth?.userId;
@@ -711,15 +1177,21 @@ export async function runSlackPersonasSyncWizard(deps: SlackWizardDeps): Promise
           botUserId,
           botId: auth?.botId,
           botToken,
+          status: link ? "installed_needs_invite" : "active",
+          joinedChannelIds: [],
         },
       });
 
-      const link = state.teamLinks.find((l) => l.teamId === identity.teamId);
       if (link && botUserId) {
         await deps.client.call("plugin.rpc", {
           pluginId: "slack",
           method: "slack.inviteUsers",
           params: { channelId: link.slackChannelId, userIds: [botUserId] },
+        });
+        await deps.client.call("plugin.rpc", {
+          pluginId: "slack",
+          method: "slack.markAgentJoined",
+          params: { agentKey: identity.agentKey, channelId: link.slackChannelId },
         });
       }
       authorized.push(identity.agentName);
@@ -727,6 +1199,8 @@ export async function runSlackPersonasSyncWizard(deps: SlackWizardDeps): Promise
     }
     return authorized;
   } finally {
-    await oauthServer.close();
+    if (oauthServer) {
+      await oauthServer.close();
+    }
   }
 }

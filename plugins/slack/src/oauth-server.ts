@@ -4,24 +4,32 @@ import type { AddressInfo } from "node:net";
 
 export const SLACK_OAUTH_CALLBACK_PATH = "/slack/oauth/callback";
 
+export interface OAuthFlowMetadata {
+  expectedAppId?: string;
+  expectedWorkspaceTeamId?: string;
+  agentKey?: string;
+}
+
 export interface OAuthFlowHandle {
   state: string;
   redirectUri: string;
-  waitForCode(timeoutMs?: number): Promise<{ code: string; state: string }>;
+  readonly metadata: OAuthFlowMetadata;
+  waitForCode(timeoutMs?: number): Promise<{ code: string; state: string; metadata: OAuthFlowMetadata }>;
   cancel(reason?: string): void;
 }
 
 export interface LocalSlackOAuthServer {
   readonly port: number;
   readonly redirectUri: string;
-  createFlow(): OAuthFlowHandle;
+  createFlow(metadata?: OAuthFlowMetadata): OAuthFlowHandle;
   /** Runs the exact HTTP callback handler for a callback URL/path (also used by the live HTTP server). */
   dispatchCallback(rawUrl: string): { status: number; contentType: string; body: string };
   close(): Promise<void>;
 }
 
 interface PendingFlow {
-  resolve: (value: { code: string; state: string }) => void;
+  metadata: OAuthFlowMetadata;
+  resolve: (value: { code: string; state: string; metadata: OAuthFlowMetadata }) => void;
   reject: (err: Error) => void;
   timer?: ReturnType<typeof setTimeout>;
 }
@@ -146,7 +154,7 @@ export async function startLocalSlackOAuthServer(options?: {
       };
     }
 
-    pending.resolve({ code, state });
+    pending.resolve({ code, state, metadata: pending.metadata });
     return {
       status: 200,
       contentType,
@@ -213,19 +221,29 @@ export async function startLocalSlackOAuthServer(options?: {
     port,
     redirectUri,
     dispatchCallback,
-    createFlow(): OAuthFlowHandle {
+    createFlow(metadata: OAuthFlowMetadata = {}): OAuthFlowHandle {
       const state = randomBytes(16).toString("hex");
+      const frozenMeta: OAuthFlowMetadata = {
+        ...(metadata.expectedAppId ? { expectedAppId: metadata.expectedAppId } : {}),
+        ...(metadata.expectedWorkspaceTeamId
+          ? { expectedWorkspaceTeamId: metadata.expectedWorkspaceTeamId }
+          : {}),
+        ...(metadata.agentKey ? { agentKey: metadata.agentKey } : {}),
+      };
       let settled = false;
-      let resolveFn!: (val: { code: string; state: string }) => void;
+      let resolveFn!: (val: { code: string; state: string; metadata: OAuthFlowMetadata }) => void;
       let rejectFn!: (err: Error) => void;
-      const flowPromise = new Promise<{ code: string; state: string }>((resolveCode, rejectCode) => {
-        resolveFn = resolveCode;
-        rejectFn = rejectCode;
-      });
+      const flowPromise = new Promise<{ code: string; state: string; metadata: OAuthFlowMetadata }>(
+        (resolveCode, rejectCode) => {
+          resolveFn = resolveCode;
+          rejectFn = rejectCode;
+        },
+      );
       // Prevent unhandled rejection if flow is cancelled/closed before waitForCode() is awaited
       flowPromise.catch(() => {});
 
       const pendingEntry: PendingFlow = {
+        metadata: frozenMeta,
         resolve: (val) => {
           if (settled) return;
           settled = true;
@@ -243,7 +261,10 @@ export async function startLocalSlackOAuthServer(options?: {
       return {
         state,
         redirectUri,
-        waitForCode(timeoutMs = 180_000): Promise<{ code: string; state: string }> {
+        metadata: frozenMeta,
+        waitForCode(
+          timeoutMs = 180_000,
+        ): Promise<{ code: string; state: string; metadata: OAuthFlowMetadata }> {
           if (!settled && !pendingEntry.timer) {
             const timer = setTimeout(() => {
               if (settled) return;

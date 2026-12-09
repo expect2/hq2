@@ -925,6 +925,8 @@ export interface BoardMessage {
   createdAt: string;
   by?: BoardActor;
   labels?: Record<string, string>;
+  /** True when the message is internal/non-exportable (e.g. quota notices, private mirrors) and must never sync to Slack. */
+  noSync?: boolean;
   replyCount?: number;
   /** Optional actual delivery outcome attached by hq2d RPC responses for immediate TUI status feedback. */
   hq2Delivery?: MessageDeliveryStatus;
@@ -1628,7 +1630,14 @@ export type DaemonEvent =
   | { type: "team.removed"; teamId: string }
   | { type: "host.updated"; host: HostRuntimeState }
   | { type: "board.activity"; channel: string; threadId: string }
-  | { type: "board.message_posted"; channel: string; threadId: string; message: BoardMessage }
+  | {
+      type: "board.message_posted";
+      channel: string;
+      threadId: string;
+      message: BoardMessage;
+      /** False when the message is non-exportable (`noSync` / internal quota notice) and must never be mirrored to external bridges. */
+      exportable?: boolean;
+    }
   | { type: "local.reply"; conversationId: string; message: BoardMessage }
   | {
       type: "interaction.requested";

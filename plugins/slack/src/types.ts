@@ -80,9 +80,12 @@ export interface SlackTokens {
   agentTokens?: Record<string, SlackAgentTokens>;
 }
 
+export type SlackBridgeTransport = "local_socket" | "cloud_sync";
+
 export interface SlackChannelMapping {
   slackChannel: string;
   boardChannel: string;
+  transport?: SlackBridgeTransport;
 }
 
 export interface SlackTeamLink {
@@ -93,7 +96,19 @@ export interface SlackTeamLink {
   slackChannelName?: string;
   linkedAt: string;
   lastHistoryTs?: string;
+  transport?: SlackBridgeTransport;
+  readiness?: "ready" | "partial";
+  pendingAgentNames?: string[];
+  lastCoverageGap?: string;
 }
+
+export type SlackAgentIdentityStatus =
+  | "pending_oauth"
+  | "installed_needs_invite"
+  | "active"
+  | "app_limit_reached"
+  | "admin_approval_required"
+  | "deleting";
 
 export interface SlackAgentIdentity {
   agentKey: string;
@@ -106,7 +121,9 @@ export interface SlackAgentIdentity {
   clientId?: string;
   botUserId?: string;
   botId?: string;
-  status: "pending_oauth" | "active" | "deleting";
+  status: SlackAgentIdentityStatus;
+  joinedChannelIds?: string[];
+  lastError?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -126,7 +143,7 @@ export interface SlackOutboundDelivery {
   slackChannelId: string;
   rootThreadTs: string;
   agentKey?: string;
-  status: "submitting" | "delivered" | "delivery_unavailable" | "uncertain";
+  status: "skipped_no_sync" | "submitting" | "delivered" | "delivery_unavailable" | "uncertain";
   slackTs?: string;
   updatedAt: string;
 }
@@ -227,6 +244,7 @@ export interface SlackBoardMessage {
   createdAt: string;
   by?: SlackBoardActor;
   labels?: Record<string, string>;
+  noSync?: boolean;
   replyCount?: number;
 }
 
@@ -291,6 +309,7 @@ export type SlackDaemonEvent =
       channel: string;
       threadId: string;
       message: SlackBoardMessage;
+      exportable?: boolean;
     }
   | {
       type: "local.reply";
