@@ -1384,9 +1384,12 @@ describe("Living Pages Slice 2", () => {
     writeFileSync(jsonPath, JSON.stringify(rawJson, null, 2), "utf8");
     writeFileSync(yjsPath, legacyBytes);
 
-    // Reopen with a fresh authority (Store 2): MUST initialize & durably persist `default` XmlFragment + marker
-    // BEFORE serving the first snapshot so a room restart prior to any edit reloads the exact same CRDT ops!
+    // Reopen with a fresh authority (Store 2): even if an operator runs createBackup() FIRST,
+    // backup must keep its migrated clone detached so the first getYjsState() still durably persists
+    // `default` XmlFragment + marker before serving the first snapshot!
     const store2 = new PageAuthorityStore({ dataDir: dir });
+    const preOpenBackup = store2.createBackup();
+    expect(preOpenBackup.pages[page.pageId]).toBeTruthy();
     const snapA1 = store2.getYjsState(ADA, page.pageId).update;
     const docA = new Y.Doc();
     Y.applyUpdate(docA, snapA1);

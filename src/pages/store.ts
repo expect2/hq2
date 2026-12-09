@@ -1620,11 +1620,14 @@ export class PageAuthorityStore {
     if (!doc) {
       const fresh = new Y.Doc();
       writeStateToYDoc(fresh, state);
-      if (options?.persistIfMigrated && existsSync(join(this.pagesDir, `${pageId}.json`))) {
+      const hasPersistedPage = existsSync(join(this.pagesDir, `${pageId}.json`));
+      if (options?.persistIfMigrated && hasPersistedPage) {
         this.commitPageTransaction(deepClone(state), fresh);
         return this.ydocs.get(pageId) ?? fresh;
       }
-      this.ydocs.set(pageId, fresh);
+      if (!hasPersistedPage) {
+        this.ydocs.set(pageId, fresh);
+      }
       return fresh;
     }
     if (!doc.getMap("meta").get("xmlFragmentInitialized")) {
@@ -1641,7 +1644,7 @@ export class PageAuthorityStore {
         this.commitPageTransaction(deepClone(state), migrated);
         return this.ydocs.get(pageId) ?? migrated;
       }
-      this.ydocs.set(pageId, migrated);
+      // Keep detached until durably committed (e.g. read-only createBackup or in-flight mutator).
       return migrated;
     }
     return doc;
