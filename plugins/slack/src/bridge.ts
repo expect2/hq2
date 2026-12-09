@@ -105,6 +105,17 @@ export function compareSlackTs(a?: string, b?: string): number {
   return aMicroNum - bMicroNum;
 }
 
+export function formatSlackTsFromMs(ms: number): string {
+  const cleanMs = Math.max(0, Math.floor(ms));
+  return `${Math.floor(cleanMs / 1000)}.${String((cleanMs % 1000) * 1000).padStart(6, "0")}`;
+}
+
+export function maxSlackTs(a?: string, b?: string): string | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return compareSlackTs(a, b) >= 0 ? a : b;
+}
+
 export function trimBoundedRecord<T>(map: Record<string, T>, maxEntries: number): Record<string, T> {
   const keys = Object.keys(map);
   if (keys.length <= maxEntries) return map;
@@ -735,7 +746,9 @@ export class SlackChannelBridge {
           try {
             await this.saveConfig();
           } catch (err) {
-            inboundDeliveries[msgKey] = snapshot;
+            if (cfg.inboundDeliveries) {
+              cfg.inboundDeliveries[msgKey] = snapshot;
+            }
             throw err;
           }
         }
@@ -749,12 +762,32 @@ export class SlackChannelBridge {
         agentIdentities,
       });
       if (!translatedText) {
-        const prevProcessed = { ...(cfg.processedSlackEvents ?? {}) };
+        const hadMsgKey = Boolean(cfg.processedSlackEvents && msgKey in cfg.processedSlackEvents);
+        const prevMsgVal = cfg.processedSlackEvents?.[msgKey];
+        const evtProcessedKey = params.eventId ? `event:${params.eventId}` : undefined;
+        const hadEvtKey = Boolean(
+          evtProcessedKey && cfg.processedSlackEvents && evtProcessedKey in cfg.processedSlackEvents,
+        );
+        const prevEvtVal = evtProcessedKey ? cfg.processedSlackEvents?.[evtProcessedKey] : undefined;
         this.markProcessedSlackEvent(msgKey, params.eventId);
         try {
           await this.saveConfig();
         } catch (err) {
-          cfg.processedSlackEvents = prevProcessed;
+          const curProcessed = cfg.processedSlackEvents;
+          if (curProcessed) {
+            if (hadMsgKey && prevMsgVal !== undefined) {
+              curProcessed[msgKey] = prevMsgVal;
+            } else {
+              delete curProcessed[msgKey];
+            }
+            if (evtProcessedKey) {
+              if (hadEvtKey && prevEvtVal !== undefined) {
+                curProcessed[evtProcessedKey] = prevEvtVal;
+              } else {
+                delete curProcessed[evtProcessedKey];
+              }
+            }
+          }
           throw err;
         }
         return null;
@@ -794,20 +827,23 @@ export class SlackChannelBridge {
         updatedAt: nowIso,
       };
 
-      const prevInboundMap = cfg.inboundDeliveries;
       const hadPrev = Object.prototype.hasOwnProperty.call(inboundDeliveries, msgKey);
-      const prevEntry = inboundDeliveries[msgKey];
+      const prevEntry = hadPrev ? inboundDeliveries[msgKey] : undefined;
       inboundDeliveries[msgKey] = record;
       cfg.inboundDeliveries = trimInboundDeliveries(inboundDeliveries, MAX_INBOUND_DELIVERIES);
       try {
         await this.saveConfig();
       } catch (err) {
-        if (hadPrev && prevEntry !== undefined) {
-          inboundDeliveries[msgKey] = prevEntry;
-        } else {
-          delete inboundDeliveries[msgKey];
+        // Per-key rollback on the CURRENT cfg.inboundDeliveries map so concurrent accepted
+        // writes (which may have compacted cfg.inboundDeliveries) are NEVER clobbered!
+        const currentMap = cfg.inboundDeliveries;
+        if (currentMap) {
+          if (hadPrev && prevEntry !== undefined) {
+            currentMap[msgKey] = prevEntry;
+          } else {
+            delete currentMap[msgKey];
+          }
         }
-        cfg.inboundDeliveries = prevInboundMap;
         throw err;
       }
       return record;
@@ -845,6 +881,8 @@ export class SlackChannelBridge {
     const candidates = entries
       .filter(([msgKey, item]) => {
         if (!item || item.status === "delivered") return false;
+        // Never drain an entry whose initial inbox saveConfig() is still uncommitted in flight!
+        if (this.inFlightInboxPersist.has(msgKey)) return false;
         if (this.hasProcessedSlackEvent(msgKey, item.eventId)) return false;
         if (item.status === "uncertain") {
           if (!includeUncertain || !item.idempotencyKey || !this.ctx.boardReadThread || item.text === undefined) {
@@ -1016,6 +1054,7 @@ export class SlackChannelBridge {
     const { agentIdentities, threadBindings, inboundDeliveries } = this.ensureMaps();
     const item = inboundDeliveries[msgKey];
     if (!item || item.status === "delivered") return false;
+    if (this.inFlightInboxPersist.has(msgKey)) return false;
     if (this.hasProcessedSlackEvent(msgKey, item.eventId)) return false;
     if (item.status === "uncertain" && !options.includeUncertain) return false;
 
@@ -2044,10 +2083,14 @@ export class SlackChannelBridge {
     return { readiness, readyAgents, pendingAgents };
   }
 
-  private async advanceCutoverHistoryCursor(link: SlackTeamLink): Promise<void> {
-    const nowMs = Math.max(0, Math.floor(this.now()));
-    const nowTs = `${Math.floor(nowMs / 1000)}.${String((nowMs % 1000) * 1000).padStart(6, "0")}`;
-    const candidates: string[] = [nowTs];
+  private async advanceCutoverHistoryCursor(
+    link: SlackTeamLink,
+    confirmNowMs: number = this.now(),
+  ): Promise<void> {
+    const cleanMs = Math.max(0, Math.floor(confirmNowMs));
+    const confirmTs = formatSlackTsFromMs(cleanMs);
+    const confirmSecondCeilingTs = `${Math.floor(cleanMs / 1000)}.999999`;
+    const candidates: string[] = [confirmTs];
     if (link.lastHistoryTs) candidates.push(link.lastHistoryTs);
     if (link.cutoverAfterTs) candidates.push(link.cutoverAfterTs);
 
@@ -2058,19 +2101,29 @@ export class SlackChannelBridge {
           limit: 10,
         });
         for (const m of latest.messages) {
-          if (typeof m.ts === "string" && m.ts.trim()) {
+          // Only fold timestamps within or before the confirmation second so post-confirmation
+          // messages arriving while history is in flight NEVER advance cutoverAfterTs past cutover!
+          if (
+            typeof m.ts === "string" &&
+            m.ts.trim() &&
+            compareSlackTs(m.ts.trim(), confirmSecondCeilingTs) <= 0
+          ) {
             candidates.push(m.ts.trim());
           }
-          if (typeof m.latest_reply === "string" && m.latest_reply.trim()) {
+          if (
+            typeof m.latest_reply === "string" &&
+            m.latest_reply.trim() &&
+            compareSlackTs(m.latest_reply.trim(), confirmSecondCeilingTs) <= 0
+          ) {
             candidates.push(m.latest_reply.trim());
           }
         }
       }
     } catch {
-      // Fall back to max of nowTs and existing cursors
+      // Fall back to max of confirmTs and existing cursors
     }
 
-    const cutoverTs = candidates.sort(compareSlackTs).at(-1) ?? nowTs;
+    const cutoverTs = candidates.sort(compareSlackTs).at(-1) ?? confirmTs;
     link.cutoverAfterTs = cutoverTs;
     link.lastHistoryTs = cutoverTs;
   }
@@ -2100,6 +2153,9 @@ export class SlackChannelBridge {
     const normalized = boardChannel.trim().replace(/^#+/, "").toLowerCase();
     const hadDeployedCloud = this.hasDeployedCloudMapping(normalized);
     const { teamLinks } = this.ensureMaps();
+    // Capture confirmation clock synchronously BEFORE any await!
+    const confirmNowMs = this.now();
+    const confirmTs = formatSlackTsFromMs(confirmNowMs);
     let paused = false;
 
     for (const link of Object.values(teamLinks)) {
@@ -2108,10 +2164,14 @@ export class SlackChannelBridge {
         link.transport = transport;
         if (transport === "local_socket") {
           if (options?.confirmCloudDisabled === true) {
-            link.pausedAwaitingCloudDisable = false;
-            if (wasPaused) {
-              await this.advanceCutoverHistoryCursor(link);
+            if (wasPaused || hadDeployedCloud) {
+              // Keep paused & enforce confirmTs boundary synchronously WHILE history fetch is in flight,
+              // flipping pausedAwaitingCloudDisable = false ONLY after cutover cursor is finalized!
+              link.pausedAwaitingCloudDisable = true;
+              link.cutoverAfterTs = maxSlackTs(link.cutoverAfterTs, confirmTs);
+              await this.advanceCutoverHistoryCursor(link, confirmNowMs);
             }
+            link.pausedAwaitingCloudDisable = false;
           } else if (hadDeployedCloud || link.pausedAwaitingCloudDisable) {
             link.pausedAwaitingCloudDisable = true;
           } else {
@@ -2144,13 +2204,16 @@ export class SlackChannelBridge {
   }): Promise<SlackTeamLink> {
     const cfg = this.getConfig();
     const { teamLinks } = this.ensureMaps();
-    const nowIso = new Date(this.now()).toISOString();
+    // Capture confirmation clock synchronously BEFORE any await!
+    const confirmNowMs = this.now();
+    const confirmTs = formatSlackTsFromMs(confirmNowMs);
+    const nowIso = new Date(confirmNowMs).toISOString();
     const existing = teamLinks[params.teamId];
     const transport: SlackBridgeTransport = params.transport ?? existing?.transport ?? "local_socket";
     const cleanBoardChannel = params.boardChannel.trim().replace(/^#+/, "");
     const hadDeployedCloud = this.hasDeployedCloudMapping(cleanBoardChannel);
 
-    const pausedAwaitingCloudDisable =
+    const targetPausedAwaitingCloudDisable =
       transport !== "local_socket"
         ? false
         : params.confirmCloudDisabled === true
@@ -2161,6 +2224,12 @@ export class SlackChannelBridge {
               ? true
               : Boolean(existing?.pausedAwaitingCloudDisable);
 
+    const needsCutoverBoundary =
+      transport === "local_socket" &&
+      !targetPausedAwaitingCloudDisable &&
+      (existing?.pausedAwaitingCloudDisable === true ||
+        (hadDeployedCloud && params.confirmCloudDisabled === true));
+
     const link: SlackTeamLink = {
       teamId: params.teamId.trim(),
       teamName: params.teamName.trim(),
@@ -2169,17 +2238,22 @@ export class SlackChannelBridge {
       slackChannelName: params.slackChannelName?.trim() || existing?.slackChannelName,
       linkedAt: existing?.linkedAt ?? nowIso,
       lastHistoryTs: existing?.lastHistoryTs,
-      cutoverAfterTs: existing?.cutoverAfterTs,
+      cutoverAfterTs: needsCutoverBoundary
+        ? maxSlackTs(existing?.cutoverAfterTs, confirmTs)
+        : existing?.cutoverAfterTs,
       transport,
-      pausedAwaitingCloudDisable,
+      // Stay paused while cutover history fetch is in flight; unpause atomically only after finalized!
+      pausedAwaitingCloudDisable: needsCutoverBoundary ? true : targetPausedAwaitingCloudDisable,
       readiness: existing?.readiness,
       pendingAgentNames: existing?.pendingAgentNames,
       lastCoverageGap: existing?.lastCoverageGap,
     };
-    if (existing?.pausedAwaitingCloudDisable === true && !pausedAwaitingCloudDisable && transport === "local_socket") {
-      await this.advanceCutoverHistoryCursor(link);
-    }
     teamLinks[link.teamId] = link;
+
+    if (needsCutoverBoundary) {
+      await this.advanceCutoverHistoryCursor(link, confirmNowMs);
+      link.pausedAwaitingCloudDisable = false;
+    }
 
     // Mutual exclusion: if local_socket takes ownership of this boardChannel, disable cloud_sync on matching legacy mappings
     for (const mapping of cfg.channelMappings) {

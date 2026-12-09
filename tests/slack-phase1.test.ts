@@ -5458,4 +5458,312 @@ describe("Slack Phase 1 — Unified Minimal-Setup Integration", () => {
       expect(host.boardPosts[0]?.text).toBe("Post-cutover message at 21s");
     });
   });
+
+  describe("Pass 7 — A61@6 Overlapping Storage Rollback & Atomic Cutover Boundaries", () => {
+    it("1. OVERLAPPING_STORAGE: per-key rollback on saveConfig failure NEVER clobbers a concurrent accepted inbox write that compacted inboundDeliveries", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-os",
+        appToken: "xapp-1-hub-os",
+      });
+
+      // Seed exactly MAX_INBOUND_DELIVERIES settled entries so every new message triggers compaction (new map object!)
+      const seeded: Record<string, import("../plugins/slack/src/types.js").SlackInboundDelivery> = {};
+      for (let i = 0; i < MAX_INBOUND_DELIVERIES; i++) {
+        const ts = `1700001000.${String(i + 1).padStart(6, "0")}`;
+        seeded[`C_OS:${ts}`] = {
+          slackChannelId: "C_OS",
+          ts,
+          userId: "U_OP",
+          teamId: "T_OS",
+          text: `Settled ${i}`,
+          boardChannel: "hq/os",
+          teamIdRef: "t-os",
+          idempotencyKey: `slack:C_OS:${ts}`,
+          status: "delivered",
+          hq2MessageId: `msg_os_${i}`,
+          hq2ThreadId: `msg_os_${i}`,
+          createdAt: "2026-12-09T09:00:00.000Z",
+          updatedAt: "2026-12-09T09:00:00.000Z",
+        };
+      }
+
+      let failFirstSave!: () => void;
+      let firstSaveStarted!: () => void;
+      const firstSaveStartedP = new Promise<void>((r) => {
+        firstSaveStarted = r;
+      });
+      const firstSaveGate = new Promise<void>((r) => {
+        failFirstSave = r;
+      });
+      let heldFirst = false;
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP",
+            workspaceTeamId: "T_OS",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              "t-os": {
+                teamId: "t-os",
+                teamName: "os",
+                boardChannel: "hq/os",
+                slackChannelId: "C_OS",
+                linkedAt: "2026-12-09T09:00:00.000Z",
+                transport: "local_socket",
+              },
+            },
+            inboundDeliveries: seeded,
+          },
+        },
+        onStorageSet: async (_key, value) => {
+          const cfg = value as import("../plugins/slack/src/types.js").SlackPluginConfig;
+          if (!heldFirst && cfg.inboundDeliveries?.["C_OS:1700095001.000001"]) {
+            heldFirst = true;
+            firstSaveStarted();
+            await firstSaveGate;
+            throw new Error("Simulated transient storage failure for first message");
+          }
+        },
+      });
+
+      const api = new SlackApiClient({
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/os", messages: [] }), {
+            status: 200,
+          })) as unknown as typeof fetch,
+      });
+
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await runtime.activate();
+      cleanups.push(() => runtime.dispose());
+
+      // 1. "first" starts persisting and hangs inside saveConfig()
+      const firstPromise = runtime.handleEventsApi({
+        team_id: "T_OS",
+        event_id: "EvFirstOs",
+        event: {
+          type: "message",
+          channel: "C_OS",
+          user: "U_OP",
+          ts: "1700095001.000001",
+          text: "First message whose saveConfig fails",
+        },
+      });
+      await firstSaveStartedP;
+
+      // 2. While "first" is still in saveConfig(), "second" arrives, compacts inboundDeliveries into a NEW map, saves, and delivers!
+      await runtime.handleEventsApi({
+        team_id: "T_OS",
+        event_id: "EvSecondOs",
+        event: {
+          type: "message",
+          channel: "C_OS",
+          user: "U_OP",
+          ts: "1700095002.000001",
+          text: "Second message accepted concurrently",
+        },
+      });
+      expect(host.boardPosts).toHaveLength(1);
+      expect(host.boardPosts[0]?.text).toBe("Second message accepted concurrently");
+      expect(runtime.getConfig().inboundDeliveries?.["C_OS:1700095002.000001"]?.status).toBe("delivered");
+
+      // 3. Now "first"'s saveConfig() rejects -> MUST roll back ONLY "first" and NEVER clobber "second"!
+      failFirstSave();
+      await expect(firstPromise).rejects.toThrow(/Simulated transient storage failure/i);
+
+      expect(runtime.getConfig().inboundDeliveries?.["C_OS:1700095001.000001"]).toBeUndefined();
+      expect(runtime.getConfig().inboundDeliveries?.["C_OS:1700095002.000001"]?.status).toBe("delivered");
+      expect(host.boardPosts).toHaveLength(1);
+    });
+
+    it("2. FIRST_LINK: establishes durable cutoverAfterTs on first-time linkTeam({ confirmCloudDisabled: true }) with empty history", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-fl",
+        appToken: "xapp-1-hub-fl",
+      });
+
+      const api = new SlackApiClient({
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/fl", messages: [] }), {
+            status: 200,
+          })) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP",
+            workspaceTeamId: "T_FL",
+            connector: "slack/acme",
+            channelMappings: [
+              { slackChannel: "#first", boardChannel: "hq/first", transport: "cloud_sync" },
+            ],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {}, // Brand-new link — NO prior teamLinks entry!
+          },
+        },
+      });
+
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        now: () => 20_000,
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await runtime.activate();
+      cleanups.push(() => runtime.dispose());
+
+      const link = await runtime.bridge.linkTeam({
+        teamId: "t-first",
+        teamName: "first",
+        boardChannel: "hq/first",
+        slackChannelId: "C_FIRST",
+        confirmCloudDisabled: true,
+      });
+
+      expect(link.pausedAwaitingCloudDisable).toBe(false);
+      expect(link.cutoverAfterTs).toBe("20.000000");
+      expect(link.lastHistoryTs).toBe("20.000000");
+
+      // Pre-cutover message dropped; post-cutover message delivered!
+      await runtime.handleEventsApi({
+        team_id: "T_FL",
+        event_id: "EvFl19",
+        event: { type: "message", channel: "C_FIRST", user: "U_OP", ts: "19.000001", text: "Pre-cutover 19" },
+      });
+      expect(host.boardPosts).toHaveLength(0);
+
+      await runtime.handleEventsApi({
+        team_id: "T_FL",
+        event_id: "EvFl21",
+        event: { type: "message", channel: "C_FIRST", user: "U_OP", ts: "21.000001", text: "Post-cutover 21" },
+      });
+      expect(host.boardPosts).toHaveLength(1);
+      expect(host.boardPosts[0]?.text).toBe("Post-cutover 21");
+    });
+
+    it("3. CUTOVER_IN_FLIGHT: stays paused & enforces confirm boundary while history fetch is in flight, ignores > confirmSecondCeilingTs, and delivers 21.000001 once", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-cif",
+        appToken: "xapp-1-hub-cif",
+      });
+
+      let historyStarted!: () => void;
+      let releaseHistory!: () => void;
+      const historyStartedP = new Promise<void>((r) => {
+        historyStarted = r;
+      });
+      const historyGate = new Promise<void>((r) => {
+        releaseHistory = r;
+      });
+      let holdFirstHistory = true;
+
+      const historyMessages: SlackHistoryMessage[] = [
+        { ts: "21.000001", user: "U_OP", text: "Post-confirm message 21" },
+        { ts: "19.000001", user: "U_OP", text: "Late pre-confirm message 19" },
+      ];
+
+      const api = new SlackApiClient({
+        fetchImpl: (async (input: string | URL, init?: RequestInit) => {
+          const method = String(input).split("/").pop() ?? "";
+          const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+          if (method === "conversations.history") {
+            if (holdFirstHistory) {
+              holdFirstHistory = false;
+              historyStarted();
+              await historyGate;
+            }
+            const oldest = typeof body.oldest === "string" ? Number.parseFloat(body.oldest) : -1;
+            const filtered = historyMessages.filter((m) => Number.parseFloat(m.ts) > oldest);
+            return new Response(JSON.stringify({ ok: true, messages: filtered }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/cif", messages: [] }), {
+            status: 200,
+          });
+        }) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP",
+            workspaceTeamId: "T_CIF",
+            connector: "slack/acme",
+            channelMappings: [
+              { slackChannel: "#cif", boardChannel: "hq/cif", transport: "cloud_sync" },
+            ],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              "t-cif": {
+                teamId: "t-cif",
+                teamName: "cif",
+                boardChannel: "hq/cif",
+                slackChannelId: "C_CIF",
+                linkedAt: "2026-12-09T09:00:00.000Z",
+                transport: "local_socket",
+                pausedAwaitingCloudDisable: true,
+              },
+            },
+          },
+        },
+      });
+
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        now: () => 20_000,
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await runtime.activate();
+      cleanups.push(() => runtime.dispose());
+
+      // Start confirming cutover at now=20_000 -> pauses on in-flight conversations.history!
+      const confirmPromise = runtime.bridge.setChannelTransport("hq/cif", "local_socket", {
+        confirmCloudDisabled: true,
+      });
+      await historyStartedP;
+
+      // While history is STILL in flight: channel MUST stay paused AND cutoverAfterTs is already "20.000000"!
+      expect(runtime.getConfig().teamLinks?.["t-cif"]?.pausedAwaitingCloudDisable).toBe(true);
+      expect(runtime.getConfig().teamLinks?.["t-cif"]?.cutoverAfterTs).toBe("20.000000");
+
+      // Late pre-confirm event 19.000001 arriving during in-flight history MUST be dropped!
+      await runtime.handleEventsApi({
+        team_id: "T_CIF",
+        event_id: "EvCif19",
+        event: { type: "message", channel: "C_CIF", user: "U_OP", ts: "19.000001", text: "Late pre-confirm message 19" },
+      });
+      expect(host.boardPosts).toHaveLength(0);
+
+      // Release history returning [21.000001, 19.000001] -> 21.000001 > 20.999999 MUST NOT advance cutoverAfterTs!
+      releaseHistory();
+      await confirmPromise;
+
+      expect(runtime.getConfig().teamLinks?.["t-cif"]?.pausedAwaitingCloudDisable).toBe(false);
+      expect(runtime.getConfig().teamLinks?.["t-cif"]?.cutoverAfterTs).toBe("20.000000");
+      expect(runtime.getConfig().teamLinks?.["t-cif"]?.lastHistoryTs).toBe("20.000000");
+
+      // Catch-up now delivers 21.000001 ONCE while still excluding 19.000001!
+      await runtime.bridge.catchUpLinkedChannels();
+      expect(host.boardPosts).toHaveLength(1);
+      expect(host.boardPosts[0]?.text).toBe("Post-confirm message 21");
+
+      // Live redelivery of 21.000001 is deduplicated cleanly (still 1 Board post!)
+      await runtime.handleEventsApi({
+        team_id: "T_CIF",
+        event_id: "EvCif21Dup",
+        event: { type: "message", channel: "C_CIF", user: "U_OP", ts: "21.000001", text: "Post-confirm message 21" },
+      });
+      expect(host.boardPosts).toHaveLength(1);
+    });
+  });
 });
