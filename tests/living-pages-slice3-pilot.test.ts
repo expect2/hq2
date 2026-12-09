@@ -1576,5 +1576,37 @@ describe("Living Pages Slice 3 — E2E Two-Human / Two-Harness Pilot Gates", () 
     const undone = await store.humanBatchTablePatch(ADA, page.pageId, "tbl-reg", appliedOnlyUndo);
     expect(undone.table.rows.r1!.cells.item!.value).toBe("Zulu");
     expect(undone.table.rows.r1!.cells.owner!.value).toBe("Ben");
+
+    // 5. Shared reorder, single-cell HTTP edit, and row deletion immediately emit room events
+    //    (with Yjs deltas) so connected editors converge with zero follow-up edits.
+    const emitted: Array<{ type: string; seq: number; hasYjs: boolean; payload?: Record<string, unknown> }> = [];
+    const unsub = store.onPageEvent((pid, ev) => {
+      if (pid === page.pageId) {
+        emitted.push({
+          type: ev.type,
+          seq: ev.seq,
+          hasYjs: Boolean(ev.yjsUpdateBase64 && ev.yjsUpdateBase64.length > 0),
+          payload: ev.payload as Record<string, unknown> | undefined,
+        });
+      }
+    });
+    try {
+      const reordered = await store.humanReorderTableRows(BEN, page.pageId, "tbl-reg", ["r3", "r2", "r1"]);
+      expect(reordered.rowOrder).toEqual(["r3", "r2", "r1"]);
+      expect(emitted.some((e) => e.type === "table.patched" && e.seq === reordered.seq && e.hasYjs)).toBe(true);
+
+      const edited = await store.humanEditTableCell(BEN, page.pageId, {
+        tableId: "tbl-reg",
+        rowId: "r2",
+        colId: "owner",
+        value: "Ben2",
+      });
+      expect(emitted.some((e) => e.type === "table.patched" && e.seq === edited.seq && e.hasYjs)).toBe(true);
+
+      const deleted = await store.humanDeleteTableRow(BEN, page.pageId, "tbl-reg", "r3");
+      expect(emitted.some((e) => e.type === "table.patched" && e.seq === deleted.seq && e.hasYjs)).toBe(true);
+    } finally {
+      unsub();
+    }
   });
 });

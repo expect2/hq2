@@ -3449,8 +3449,17 @@ export class PageAuthorityStore {
       }
 
       const draftDoc = cloneYDoc(this.ensureYDoc(pageId, page));
-      writeStateToYDoc(draftDoc, draft);
+      const beforeSv = Y.encodeStateVector(draftDoc);
+      writeStateToYDoc(draftDoc, draft, "authority", { syncProseFragment: false });
+      const yjsDelta = Y.encodeStateAsUpdate(draftDoc, beforeSv);
       this.commitPageTransaction(draft, draftDoc);
+      this.emitPageEvent(pageId, {
+        type: "table.patched",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { tableId: params.tableId, rowId: params.rowId, colId: params.colId, actorId: actor.actorId },
+        ...(yjsDelta.length > 0 ? { yjsUpdateBase64: Buffer.from(yjsDelta).toString("base64") } : {}),
+      });
       return { cell: deepClone(existing), conflictRecorded, seq: draft.seq };
     });
   }
@@ -3478,6 +3487,7 @@ export class PageAuthorityStore {
       tableBlock.updatedAt = now;
       tableBlock.updatedBy = actor.actorId;
       draft.updatedAt = now;
+      draft.lastHumanEditAt = now;
       this.appendChange(draft, {
         kind: "human_edit",
         actorId: actor.actorId,
@@ -3486,8 +3496,17 @@ export class PageAuthorityStore {
         summary: `${actor.handle} reordered table rows`,
       });
       const draftDoc = cloneYDoc(this.ensureYDoc(pageId, page));
-      writeStateToYDoc(draftDoc, draft);
+      const beforeSv = Y.encodeStateVector(draftDoc);
+      writeStateToYDoc(draftDoc, draft, "authority", { syncProseFragment: false });
+      const yjsDelta = Y.encodeStateAsUpdate(draftDoc, beforeSv);
       this.commitPageTransaction(draft, draftDoc);
+      this.emitPageEvent(pageId, {
+        type: "table.patched",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { tableId, actorId: actor.actorId, rowOrder: [...nextOrder] },
+        ...(yjsDelta.length > 0 ? { yjsUpdateBase64: Buffer.from(yjsDelta).toString("base64") } : {}),
+      });
       return { rowOrder: [...nextOrder], seq: draft.seq };
     });
   }
@@ -3514,6 +3533,7 @@ export class PageAuthorityStore {
       tableBlock.updatedAt = now;
       tableBlock.updatedBy = actor.actorId;
       draft.updatedAt = now;
+      draft.lastHumanEditAt = now;
       this.appendChange(draft, {
         kind: "human_edit",
         actorId: actor.actorId,
@@ -3522,8 +3542,17 @@ export class PageAuthorityStore {
         summary: `${actor.handle} deleted a table row`,
       });
       const draftDoc = cloneYDoc(this.ensureYDoc(pageId, page));
-      writeStateToYDoc(draftDoc, draft);
+      const beforeSv = Y.encodeStateVector(draftDoc);
+      writeStateToYDoc(draftDoc, draft, "authority", { syncProseFragment: false });
+      const yjsDelta = Y.encodeStateAsUpdate(draftDoc, beforeSv);
       this.commitPageTransaction(draft, draftDoc);
+      this.emitPageEvent(pageId, {
+        type: "table.patched",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { tableId, rowId, deleted: true, actorId: actor.actorId },
+        ...(yjsDelta.length > 0 ? { yjsUpdateBase64: Buffer.from(yjsDelta).toString("base64") } : {}),
+      });
       return { seq: draft.seq };
     });
   }

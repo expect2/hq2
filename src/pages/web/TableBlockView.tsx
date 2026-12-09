@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { tableFeatures, useTable, type ColumnDef } from "@tanstack/react-table";
 import type * as Y from "yjs";
 import type { TableBlock, TableCell, TableColumn, TableRow } from "../types.js";
@@ -42,6 +42,7 @@ interface EditableCellInputProps {
   tableId: string;
   col: TableColumn;
   rowId: string;
+  rowPosition: number;
   colIdx: number;
   cell: TableCell | undefined;
   canEdit: boolean;
@@ -64,6 +65,7 @@ function EditableCellInput({
   tableId,
   col,
   rowId,
+  rowPosition,
   colIdx,
   cell,
   canEdit,
@@ -86,6 +88,9 @@ function EditableCellInput({
         : String(value);
 
   const [draft, setDraft] = useState(stringVal);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const isFocusedRef = useRef(false);
+  const selectionRef = useRef<{ start: number | null; end: number | null }>({ start: null, end: null });
   const isDirtyRef = useRef(false);
   const baseVersionRef = useRef<number>(cellVersion);
   const baseUpdatedByRef = useRef<string | undefined>(cellUpdatedBy);
@@ -101,6 +106,21 @@ function EditableCellInput({
     }
   }, [cellUpdatedBy, cellVersion, stringVal]);
 
+  // If a peer's shared row reorder moves this <tr> in the DOM via insertBefore, browsers can drop
+  // focus on the moved descendant. Re-attach focus + cursor selection synchronously after commit.
+  useLayoutEffect(() => {
+    if (isFocusedRef.current && inputRef.current && document.activeElement !== inputRef.current) {
+      inputRef.current.focus({ preventScroll: true });
+      if (col.type !== "number" && selectionRef.current.start !== null && selectionRef.current.end !== null) {
+        try {
+          inputRef.current.setSelectionRange(selectionRef.current.start, selectionRef.current.end);
+        } catch {
+          // Ignore selection restoration errors on unsupported input types.
+        }
+      }
+    }
+  }, [col.type, rowPosition]);
+
   // Ensure unmounting an edited cell clears its dirty registration.
   useEffect(() => {
     return () => {
@@ -113,11 +133,13 @@ function EditableCellInput({
 
   return (
     <input
+      ref={inputRef}
       type={col.type === "number" ? "number" : col.type === "link" ? "url" : "text"}
       className="lp-cell-input"
       value={draft}
       disabled={!canEdit}
       onFocus={() => {
+        isFocusedRef.current = true;
         if (!isDirtyRef.current) {
           baseVersionRef.current = cellVersion;
           baseUpdatedByRef.current = cellUpdatedBy;
@@ -128,7 +150,16 @@ function EditableCellInput({
           isDirtyRef.current = true;
           dirtyCallbackRef.current?.(cellKey, true);
         }
+        if (col.type !== "number") {
+          selectionRef.current = { start: e.target.selectionStart, end: e.target.selectionEnd };
+        }
         setDraft(e.target.value);
+      }}
+      onSelect={(e) => {
+        if (col.type !== "number") {
+          const el = e.currentTarget;
+          selectionRef.current = { start: el.selectionStart, end: el.selectionEnd };
+        }
       }}
       onKeyDown={(e) => {
         if (e.key === "Escape" && isDirtyRef.current) {
@@ -143,6 +174,7 @@ function EditableCellInput({
       }}
       onPaste={(e) => onPaste(e, rowId, colIdx)}
       onBlur={(e) => {
+        isFocusedRef.current = false;
         if (!isDirtyRef.current) return;
         const commitMeta: CellCommitMeta = {
           baseVersion: baseVersionRef.current,
@@ -168,6 +200,7 @@ interface TableDataCellViewProps {
   col: TableColumn;
   colIdx: number;
   rowId: string;
+  rowPosition: number;
   cell: TableCell | undefined;
   canEdit: boolean;
   onCommit: (rowId: string, col: TableColumn, value: unknown, meta?: CellCommitMeta) => void;
@@ -180,6 +213,7 @@ function TableDataCellView({
   col,
   colIdx,
   rowId,
+  rowPosition,
   cell,
   canEdit,
   onCommit,
@@ -224,6 +258,7 @@ function TableDataCellView({
         tableId={tableId}
         col={col}
         rowId={rowId}
+        rowPosition={rowPosition}
         colIdx={colIdx}
         cell={cell}
         canEdit={canEdit}
@@ -525,6 +560,7 @@ export function TableBlockView({
     features,
     data: rowItems,
     columns,
+    getRowId: (item) => item.rowId,
   });
 
   const selectedVisibleIds = useMemo(
@@ -679,16 +715,17 @@ export function TableBlockView({
             ))}
           </thead>
           <tbody>
-            {tanstackTable.getRowModel().rows.map((row) => (
+            {tanstackTable.getRowModel().rows.map((row, rowPosition) => (
               <tr
                 key={row.original.rowId}
                 className={selectedRowIds.has(row.original.rowId) ? "is-selected" : undefined}
               >
                 {row.getAllCells().map((cell) => {
                   const colId = cell.column.id;
+                  const cellDomKey = `${row.original.rowId}:${colId}`;
                   if (colId === "__select") {
                     return (
-                      <td key={cell.id}>
+                      <td key={cellDomKey}>
                         <input
                           type="checkbox"
                           aria-label={`Select row ${row.original.rowId}`}
@@ -700,7 +737,7 @@ export function TableBlockView({
                   }
                   if (colId === "__actions") {
                     return (
-                      <td key={cell.id}>
+                      <td key={cellDomKey}>
                         <button
                           type="button"
                           className="lp-btn lp-btn--ghost"
@@ -713,14 +750,15 @@ export function TableBlockView({
                     );
                   }
                   const entry = colIndexById.get(colId);
-                  if (!entry) return <td key={cell.id} />;
+                  if (!entry) return <td key={cellDomKey} />;
                   return (
-                    <td key={cell.id}>
+                    <td key={cellDomKey}>
                       <TableDataCellView
                         tableId={table.tableId}
                         col={entry.col}
                         colIdx={entry.colIdx}
                         rowId={row.original.rowId}
+                        rowPosition={rowPosition}
                         cell={row.original.row.cells[entry.col.colId]}
                         canEdit={canEdit}
                         onCommit={commitCellEdit}
