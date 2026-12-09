@@ -690,9 +690,12 @@ export class Hq2Daemon {
           () => this.pageStore.markTaskEndedWithoutAnswer(pageId, taskId, attemptId, reason),
         ),
       deliverPromptToSession: async (sessionId, prompt) => {
-        await this.sendInputToSession(sessionId, prompt, {
+        const res = await this.sendInputToSession(sessionId, prompt, {
           source: { kind: "system", label: "page-ask" },
         });
+        if (res.rejected || (!res.delivered && !res.queued && !res.steered)) {
+          throw new Error(res.error || "Session rejected Page Ask delivery.");
+        }
       },
       log: (level, msg) => this.log(level, msg),
     });
@@ -1133,7 +1136,9 @@ export class Hq2Daemon {
             void this.pageAskBridge
               .onSessionUnavailable(sessionId, `Agent session "${s.name}" crashed.`)
               .catch(() => {});
-          } else if (status === "completed") {
+          } else if (status === "completed" && s.runtimeMode !== "protocol") {
+            // For protocol sessions, let `onTurnCompleted` settle `onSessionTurnEnded` + flush
+            // inside the same serialized step so `onStatusChange` never races turn settlement.
             void this.pageAskBridge.flushQueuedForSession(sessionId).catch(() => {});
           }
         },
@@ -15674,6 +15679,9 @@ export class Hq2Daemon {
             ) {
               this.scheduleWakeupFlush(session.id);
             }
+            if (session.attachedClients === 0) {
+              void this.pageAskBridge.flushQueuedForSession(session.id).catch(() => {});
+            }
           } else if (justDetached && session.status === "waiting_for_input") {
             session.status = "completed";
             session.statusDetail = undefined;
@@ -15686,6 +15694,7 @@ export class Hq2Daemon {
             ) {
               this.scheduleWakeupFlush(session.id);
             }
+            void this.pageAskBridge.flushQueuedForSession(session.id).catch(() => {});
           } else if (
             session.desiredState === "running" &&
             (session.status === "crashed" || session.status === "stopped")

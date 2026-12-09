@@ -1,6 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PageBlock, PageReadResult, TableBlock } from "../types.js";
-import { pageApi, PageRoomClient, type RoomEventMessage } from "./api.js";
+import {
+  pageApi,
+  PageRoomClient,
+  type QuarantinedDraftSnapshot,
+  type RoomEventMessage,
+} from "./api.js";
 import { ProseEditor } from "./ProseEditor.js";
 import { SideRail, type AskDraftTarget, type RailTab } from "./SideRail.js";
 import { TableBlockView } from "./TableBlockView.js";
@@ -46,6 +51,7 @@ export function LivingPageApp({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [connectionState, setConnectionState] = useState<ConnectionState>("connecting");
   const [connectionReason, setConnectionReason] = useState<string | null>(null);
+  const [quarantinedDraft, setQuarantinedDraft] = useState<QuarantinedDraftSnapshot | null>(null);
   const [pendingLocalUpdates, setPendingLocalUpdates] = useState(0);
   const [hasUnsavedComposerDraft, setHasUnsavedComposerDraft] = useState(false);
   const [syncReady, setSyncReady] = useState(false);
@@ -140,6 +146,9 @@ export function LivingPageApp({
       onRoomEvent: handleRoomEvent,
       onRemoteYjsApplied: () => {
         void refreshPage();
+      },
+      onQuarantinedDraft: (draft) => {
+        setQuarantinedDraft(draft);
       },
     });
     roomRef.current = client;
@@ -258,12 +267,12 @@ export function LivingPageApp({
 
   const handleCopyRecoveryJson = async () => {
     const dump = JSON.stringify(
-      {
+      quarantinedDraft ?? {
         pageId,
         title,
         exportedAt: new Date().toISOString(),
         blocks: page?.blocks ?? [],
-        prosemirrorText: room.ydoc.getXmlFragment("prosemirror").toString(),
+        proseText: room.ydoc.getXmlFragment("default").toString(),
       },
       null,
       2,
@@ -392,6 +401,9 @@ export function LivingPageApp({
             actorId={actorId}
             canEdit={canEdit}
             syncReady={syncReady}
+            onSelectionQuote={(quote) => {
+              setAskTarget({ blockId: quote.blockId, quotedText: quote.quotedText });
+            }}
             onInsertTable={() => void handleInsertTable()}
             onInsertCallout={() => void handleInsertCallout()}
             onUploadImage={(file) => void handleUploadImage(file)}

@@ -5,6 +5,7 @@ import type { TableBlock, TableColumn, TableRow } from "../types.js";
 import { pageApi } from "./api.js";
 import {
   buildSpreadsheetPastePlan,
+  buildVersionedPasteUndoPatch,
   computePersonalTableRowOrder,
   computeSharedReorderFromPersonalView,
   parseSpreadsheetPaste,
@@ -127,8 +128,9 @@ export function TableBlockView({
     if (!pastePlan || busy) return;
     setBusy(true);
     try {
-      await pageApi.batchTablePatch(pageId, table.tableId, pastePlan.applyPatch);
-      setLastPasteUndo(pastePlan.undoPatch);
+      const res = await pageApi.batchTablePatch(pageId, table.tableId, pastePlan.applyPatch);
+      const versionedUndo = buildVersionedPasteUndoPatch(pastePlan, res.table, res.insertedRowIds);
+      setLastPasteUndo(versionedUndo);
       setPastePlan(null);
       setStatusNote("Paste applied. Press Cmd/Ctrl+Z to undo.");
       await onRefreshPage();
@@ -143,9 +145,18 @@ export function TableBlockView({
     if (!lastPasteUndo || busy) return;
     setBusy(true);
     try {
-      await pageApi.batchTablePatch(pageId, table.tableId, lastPasteUndo);
+      const res = await pageApi.batchTablePatch(pageId, table.tableId, lastPasteUndo);
       setLastPasteUndo(null);
-      setStatusNote("Reverted last spreadsheet paste.");
+      if (res.skippedCells.length > 0) {
+        const preservedList = res.skippedCells
+          .map((c) => `${c.rowId}.${c.colId}`)
+          .join(", ");
+        setStatusNote(
+          `Undo reverted ${res.revertedCount} change(s); preserved ${res.skippedCells.length} newer edit(s): ${preservedList}.`,
+        );
+      } else {
+        setStatusNote("Reverted last spreadsheet paste.");
+      }
       await onRefreshPage();
     } catch (err) {
       setStatusNote(err instanceof Error ? err.message : "Undo failed.");

@@ -879,6 +879,16 @@ export class PageAuthorityServer {
     });
 
     this.unsubEvents = this.store.onPageEvent((pageId, event) => {
+      if (event.yjsUpdateBase64) {
+        this.broadcastRoom(pageId, {
+          type: "yjs_broadcast",
+          pageId,
+          updateBase64: event.yjsUpdateBase64,
+          seq: event.seq,
+          docGeneration: event.docGeneration,
+          actorId: "authority",
+        });
+      }
       this.broadcastRoom(pageId, {
         type: "room_event",
         pageId,
@@ -1134,7 +1144,19 @@ export class PageAuthorityServer {
           try {
             const updateBase64 = typeof msg.updateBase64 === "string" ? msg.updateBase64 : "";
             const baseDocGeneration =
-              typeof msg.baseDocGeneration === "number" ? msg.baseDocGeneration : 0;
+              typeof msg.baseDocGeneration === "number" ? msg.baseDocGeneration : -1;
+            const currentState = this.store.getYjsState(actor, pageId);
+            if (baseDocGeneration !== currentState.docGeneration) {
+              throw new PageAuthorityError(
+                "doc_generation_mismatch",
+                `Client docGeneration (${baseDocGeneration}) does not match authoritative docGeneration (${currentState.docGeneration}).`,
+                409,
+                {
+                  expectedDocGeneration: currentState.docGeneration,
+                  receivedDocGeneration: baseDocGeneration,
+                },
+              );
+            }
             const opId = typeof msg.opId === "string" ? msg.opId : undefined;
             const res = await this.store.applyHumanYjsUpdate(actor, {
               pageId,
@@ -1462,28 +1484,38 @@ export class PageAuthorityServer {
           return;
         }
         if (inviteParam) {
+          // Hydrogen #1: NEVER fabricate redeemingActor or mint a session cookie for an unauthenticated invite holder!
+          const existingAuth = extractAuth(req);
+          const existingActor = this.resolveActor(existingAuth.token);
+          if (!existingActor) {
+            throw new PageAuthorityError(
+              "authentication_required",
+              "Sign in as the invited human member before redeeming an invite.",
+              401,
+            );
+          }
+          if (existingActor.kind !== "human") {
+            throw new PageAuthorityError(
+              "forbidden",
+              "Only a signed-in human may redeem a page invite.",
+              403,
+            );
+          }
           const found = this.store.lookupInviteByToken(inviteParam);
           if (!found || (expectedPageId && found.pageId !== expectedPageId)) {
             throw new PageAuthorityError("invalid_invite", "Invitation link is invalid or unknown.", 404);
           }
-          // If already signed in via cookie/Bearer, preserve existing actor so forwarded invites fail user-binding
-          const existingAuth = extractAuth(req);
-          const existingActor = this.resolveActor(existingAuth.token);
-          const redeemingActor: PageActor = existingActor ?? {
-            actorId: found.invite.invitedUserId,
-            kind: "human",
-            handle: found.invite.invitedHandle,
-            displayName: found.invite.invitedHandle,
-          };
-          const redeemed = await this.store.redeemInvite(redeemingActor, inviteParam);
-          const sessionToken = this.issueSessionToken(redeemingActor);
-          res.writeHead(302, {
+          const redeemed = await this.store.redeemInvite(existingActor, inviteParam);
+          const headers: Record<string, string> = {
             Location: `/p/${encodeURIComponent(redeemed.pageId)}`,
-            "Set-Cookie": this.buildSessionCookie(sessionToken),
             "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
-          });
+          };
+          if (existingAuth.method === "bearer" && existingAuth.token) {
+            headers["Set-Cookie"] = this.buildSessionCookie(existingAuth.token);
+          }
+          res.writeHead(302, headers);
           res.end();
           return;
         }
@@ -1511,31 +1543,38 @@ export class PageAuthorityServer {
           return;
         }
         if (typeof body.inviteToken === "string" && body.inviteToken.trim()) {
+          // Hydrogen #1: Require an already-authenticated human session matching invitedUserId; never mint a session for an unauthenticated invite holder
+          const existingAuth = extractAuth(req);
+          const existingActor = this.resolveActor(existingAuth.token);
+          if (!existingActor) {
+            throw new PageAuthorityError(
+              "authentication_required",
+              "Sign in as the invited human member before redeeming an invite.",
+              401,
+            );
+          }
+          if (existingActor.kind !== "human") {
+            throw new PageAuthorityError(
+              "forbidden",
+              "Only a signed-in human may redeem a page invite.",
+              403,
+            );
+          }
           const inviteToken = body.inviteToken.trim();
           const found = this.store.lookupInviteByToken(inviteToken);
           if (!found) {
             throw new PageAuthorityError("invalid_invite", "Invitation link is invalid or unknown.", 404);
           }
-          const existingAuth = extractAuth(req);
-          const existingActor = this.resolveActor(existingAuth.token);
-          const redeemingActor: PageActor = existingActor ?? {
-            actorId:
-              typeof body.actorId === "string" && body.actorId.trim()
-                ? body.actorId.trim()
-                : found.invite.invitedUserId,
-            kind: "human",
-            handle:
-              typeof body.handle === "string" && body.handle.trim()
-                ? body.handle.trim()
-                : found.invite.invitedHandle,
-          };
-          const redeemed = await this.store.redeemInvite(redeemingActor, inviteToken);
-          const sessionToken = this.issueSessionToken(redeemingActor);
+          const redeemed = await this.store.redeemInvite(existingActor, inviteToken);
+          const extraHeaders: Record<string, string> | undefined =
+            existingAuth.method === "bearer" && existingAuth.token
+              ? { "Set-Cookie": this.buildSessionCookie(existingAuth.token) }
+              : undefined;
           sendJson(
             res,
             200,
-            { ok: true, pageId: redeemed.pageId, role: redeemed.role, actor: redeemingActor },
-            { "Set-Cookie": this.buildSessionCookie(sessionToken) },
+            { ok: true, pageId: redeemed.pageId, role: redeemed.role, actor: existingActor },
+            extraHeaders,
           );
           return;
         }
@@ -2034,6 +2073,9 @@ export class PageAuthorityServer {
             upsertRows: Array.isArray(body.upsertRows) ? (body.upsertRows as never[]) : undefined,
             updateCells: Array.isArray(body.updateCells) ? (body.updateCells as never[]) : undefined,
             deleteRowIds: Array.isArray(body.deleteRowIds) ? (body.deleteRowIds as string[]) : undefined,
+            deleteRowsIfUnmodified: Array.isArray(body.deleteRowsIfUnmodified)
+              ? (body.deleteRowsIfUnmodified as never[])
+              : undefined,
             summary: typeof body.summary === "string" ? body.summary : undefined,
           });
           sendJson(res, 200, out);

@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
+import * as Y from "yjs";
 import {
   PageAskBridge,
   PageAuthorityServer,
@@ -14,6 +15,7 @@ import {
 } from "../src/pages/index.js";
 import {
   buildSpreadsheetPastePlan,
+  buildVersionedPasteUndoPatch,
   computePageDirtyState,
   computePersonalTableRowOrder,
   computeSharedReorderFromPersonalView,
@@ -247,20 +249,49 @@ describe("Living Pages Slice 2", () => {
     expect(cssText).toContain("@media (max-width: 540px)");
     expect(cssText).toContain("@media (max-width: 420px)");
 
-    // 1f. Invite redeem via /p/:pageId/redeem?invite=... sets cookie + 302 clean URL for Ben
+    // 1f. Hydrogen #1: Unauthenticated invite redemption MUST fail 401 with NO Set-Cookie;
+    //     signed-in wrong user fails 403; only authenticated invited user (Ben) succeeds!
     const inv = await store.createInvite(ADA, page.pageId, {
       invitedUserId: BEN.actorId,
       invitedHandle: BEN.handle,
       role: "editor",
     });
-    const invRedeemRes = await fetch(
+    const unauthInvGet = await fetch(
       `${bound.url}/p/${page.pageId}/redeem?invite=${encodeURIComponent(inv.token)}`,
       { redirect: "manual" },
     );
+    expect(unauthInvGet.status).toBe(401);
+    expect(unauthInvGet.headers.get("set-cookie")).toBeNull();
+
+    const unauthInvPost = await fetch(`${bound.url}/api/auth/redeem`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: bound.url },
+      body: JSON.stringify({ inviteToken: inv.token }),
+    });
+    expect(unauthInvPost.status).toBe(401);
+    expect(unauthInvPost.headers.get("set-cookie")).toBeNull();
+
+    // Signed-in wrong user (Ada) trying to redeem Ben's invite fails 403
+    const wrongUserInv = await fetch(
+      `${bound.url}/p/${page.pageId}/redeem?invite=${encodeURIComponent(inv.token)}`,
+      { redirect: "manual", headers: { Cookie: cookieHeader } },
+    );
+    expect(wrongUserInv.status).toBe(403);
+
+    // Authenticated invited user (Ben) succeeds with 302 redirect to clean /p/:pageId
+    const benToken = server.issueSessionToken(BEN);
+    const invRedeemRes = await fetch(
+      `${bound.url}/p/${page.pageId}/redeem?invite=${encodeURIComponent(inv.token)}`,
+      {
+        redirect: "manual",
+        headers: { Cookie: `hq2_page_session=${encodeURIComponent(benToken)}` },
+      },
+    );
     expect(invRedeemRes.status).toBe(302);
     expect(invRedeemRes.headers.get("location")).toBe(`/p/${page.pageId}`);
-    const benCookie = (invRedeemRes.headers.get("set-cookie") ?? "").split(";")[0]!;
-    expect(benCookie).toContain("hq2_page_session=");
+    // Ben is now an editor on the page
+    const benRead = store.pageRead(BEN, { pageId: page.pageId, includeBlocks: false });
+    expect(benRead.pageId).toBe(page.pageId);
 
     // 1g. Cross-origin WS upgrade rejected with 403 before handshake (CSWSH defense)
     await expect(
@@ -892,5 +923,280 @@ describe("Living Pages Slice 2", () => {
     // Zero hard-coded hex in our new TUI code in SidePanels.tsx
     const sidePanelsSrc = readFileSync(resolve("src/tui/redesign/SidePanels.tsx"), "utf8");
     expect(sidePanelsSrc).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+  });
+
+  it("6. Pass 2 Regressions (Hydrogen #2): PageAskBridge serializes per-session lifecycle ops and fails claimed tasks when delivery is rejected", async () => {
+    const dir = makeTempDir("hq2-s2-bridge-");
+    const store = new PageAuthorityStore({ dataDir: dir });
+    const page = await store.createPrivatePage(ADA, { workspaceId: "ws-1", title: "Bridge Test" });
+    await store.admitAgent(ADA, page.pageId, {
+      actorId: AGENT_NEO.actorId,
+      handle: AGENT_NEO.handle,
+      harness: "claude",
+      supportsIsolation: true,
+      isolatedSessionId: "sess-neo",
+    });
+
+    const events: string[] = [];
+    let shouldRejectDelivery = true;
+    const neoState = {
+      id: "sess-neo",
+      name: "neo",
+      kind: "persistent",
+      status: "completed",
+      desiredState: "running",
+      runtimeMode: "protocol",
+      attachedClients: 0,
+      quotaPaused: false,
+      busy: false,
+      hasPendingPermission: false,
+      remoteDisconnected: false,
+    };
+
+    const bridge = new PageAskBridge({
+      findSessionForRecipient: (recipientId) =>
+        recipientId === AGENT_NEO.actorId ? { ...neoState } : null,
+      getSessionById: (id) => (id === "sess-neo" ? { ...neoState } : null),
+      getAskDispatchContext: async (pid, askId) => store.getAskDispatchContext(pid, askId),
+      getTaskState: async (pid, taskId) =>
+        store.pageRead(ADA, { pageId: pid, includeBlocks: false, includeAsks: true }).tasks?.find(
+          (t) => t.taskId === taskId,
+        ) ?? null,
+      claimTask: async (pid, tid, aid) => {
+        events.push(`claim:${tid}`);
+        await new Promise((r) => setTimeout(r, 15));
+        return store.claimTask(pid, tid, aid);
+      },
+      recordTaskDisconnected: (pid, tid) => store.recordTaskDisconnected(pid, tid),
+      markTaskEndedWithoutAnswer: async (pid, tid, aid, reason) => {
+        events.push(`fail:${tid}`);
+        return store.markTaskEndedWithoutAnswer(pid, tid, aid, reason);
+      },
+      deliverPromptToSession: async () => {
+        if (shouldRejectDelivery) {
+          throw new Error("Session rejected Page Ask delivery.");
+        }
+        events.push("delivered");
+      },
+    });
+
+    // 6a. Rejected delivery transitions task cleanly from claimed -> failed (never stranded in claimed)
+    const r1 = await store.pageApply(ADA, {
+      pageId: page.pageId,
+      opId: "op-rej-1",
+      ops: [{ op: "ask_peer", key: "k1", recipientIds: [AGENT_NEO.actorId], instruction: "Check" }],
+    });
+    await bridge.handleDispatchIntents(r1.dispatchIntents);
+    const t1 = store
+      .pageRead(ADA, { pageId: page.pageId, includeAsks: true })
+      .tasks!.find((t) => t.taskId === r1.dispatchIntents[0]!.taskId)!;
+    expect(t1.status).toBe("failed");
+    expect(t1.failureReason).toContain("rejected");
+
+    // 6b. Concurrent dispatch + turnEnd serialize strictly in order per sessionId
+    shouldRejectDelivery = false;
+    const r2 = await store.pageApply(ADA, {
+      pageId: page.pageId,
+      opId: "op-ser-2",
+      ops: [{ op: "ask_peer", key: "k2", recipientIds: [AGENT_NEO.actorId], instruction: "Second" }],
+    });
+    const pDispatch = bridge.handleDispatchIntents(r2.dispatchIntents);
+    const pTurnEnd = bridge.onSessionTurnEnded("sess-neo");
+    await Promise.all([pDispatch, pTurnEnd]);
+    const t2 = store
+      .pageRead(ADA, { pageId: page.pageId, includeAsks: true })
+      .tasks!.find((t) => t.taskId === r2.dispatchIntents[0]!.taskId)!;
+    expect(t2.status).toBe("failed"); // settled cleanly after serialized claim+deliver finished
+    expect(events.indexOf("delivered")).toBeLessThan(events.lastIndexOf(`fail:${t2.taskId}`));
+  });
+
+  it("7. Pass 2 Regressions (Hydrogen #3 + Astra #1, #2, #3): authority proposal accept syncs live Yjs XmlFragment('default'), version-safe paste undo preserves newer edits, and stale docGeneration WS update fails closed", async () => {
+    const dir = makeTempDir("hq2-s2-p2-");
+    const store = new PageAuthorityStore({ dataDir: dir });
+    const page = await store.createPrivatePage(ADA, {
+      workspaceId: "ws-1",
+      title: "Pass 2 Parity",
+      initialBlocks: [
+        { blockId: "intro", type: "paragraph", text: "Pilot on Friday." },
+        {
+          blockId: "tbl-blk",
+          type: "table",
+          table: {
+            tableId: "tbl-1",
+            title: "Grid",
+            columns: [
+              { colId: "item", name: "Item", type: "text" },
+              { colId: "status", name: "Status", type: "status", options: ["todo", "done"] },
+            ],
+            rows: {
+              r1: {
+                rowId: "r1",
+                cells: {
+                  item: { value: "First item", version: 1, updatedAt: "2026-12-09T00:00:00Z", updatedBy: ADA.actorId },
+                  status: { value: "todo", version: 1, updatedAt: "2026-12-09T00:00:00Z", updatedBy: ADA.actorId },
+                },
+                createdAt: "2026-12-09T00:00:00Z",
+                createdBy: ADA.actorId,
+                updatedAt: "2026-12-09T00:00:00Z",
+                updatedBy: ADA.actorId,
+              },
+            },
+            rowOrder: ["r1"],
+          },
+        },
+      ],
+    });
+    await store.addHumanMember(ADA, page.pageId, { actorId: BEN.actorId, handle: BEN.handle, role: "editor" });
+    await store.admitAgent(ADA, page.pageId, {
+      actorId: AGENT_NEO.actorId,
+      handle: AGENT_NEO.handle,
+      harness: "claude",
+      supportsIsolation: true,
+      isolatedSessionId: "sess-neo",
+    });
+
+    const server = new PageAuthorityServer({ store });
+    const bound = await server.start();
+    cleanups.push(() => server.close());
+
+    // Connect live WS client for Ben and track Y.Doc
+    const benTok = server.issueSessionToken(BEN);
+    const clientDoc = new Y.Doc();
+    let wsRef!: WebSocket;
+    let lastRejectedCode: string | null = null;
+    let currentGen = 1;
+
+    await new Promise<void>((resolveConn, rejectConn) => {
+      const ws = new WebSocket(`${bound.wsUrl}/ws/pages/${page.pageId}`, {
+        headers: { Authorization: `Bearer ${benTok}`, Origin: bound.url },
+      });
+      wsRef = ws;
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(String(raw)) as {
+          type: string;
+          yjsUpdateBase64?: string;
+          updateBase64?: string;
+          docGeneration?: number;
+          code?: string;
+        };
+        if (msg.type === "sync_init" && msg.yjsUpdateBase64) {
+          Y.applyUpdate(clientDoc, Buffer.from(msg.yjsUpdateBase64, "base64"));
+          currentGen = msg.docGeneration ?? 1;
+          resolveConn();
+        } else if (msg.type === "yjs_broadcast" && msg.updateBase64) {
+          Y.applyUpdate(clientDoc, Buffer.from(msg.updateBase64, "base64"));
+          if (typeof msg.docGeneration === "number") currentGen = msg.docGeneration;
+        } else if (msg.type === "yjs_rejected" && msg.code) {
+          lastRejectedCode = msg.code;
+        }
+      });
+      ws.on("error", rejectConn);
+    });
+    cleanups.push(() => wsRef.close());
+
+    // Initial Y.XmlFragment("default") has blockId="intro" and "Pilot on Friday."
+    const frag = clientDoc.getXmlFragment("default");
+    expect(frag.length).toBe(1);
+    const introEl = frag.get(0) as Y.XmlElement;
+    expect(introEl.getAttribute("blockId")).toBe("intro");
+    expect(introEl.toString()).toContain("Pilot on Friday.");
+
+    // Agent proposes wording suggestion -> Ada accepts -> live WS yjs_broadcast updates clientDoc's XmlFragment("default")!
+    const propReceipt = await store.pageApply(
+      { ...AGENT_NEO, isolatedPageId: page.pageId },
+      {
+        pageId: page.pageId,
+        opId: "op-prop-mon",
+        ops: [
+          {
+            op: "propose_edit",
+            key: "e1",
+            blockId: "intro",
+            expectedText: "Pilot on Friday.",
+            proposedText: "Pilot on Monday.",
+          },
+        ],
+      },
+    );
+    const proposalId = propReceipt.results[0]!.proposalId!;
+    await store.decideProposal(ADA, page.pageId, {
+      proposalId,
+      decision: "keep",
+      decisionOpId: "dec-mon",
+    });
+
+    await vi.waitFor(() => {
+      const updated = clientDoc.getXmlFragment("default").get(0) as Y.XmlElement;
+      expect(updated.getAttribute("blockId")).toBe("intro");
+      expect(updated.toString()).toContain("Pilot on Monday.");
+      expect(updated.toString()).not.toContain("Friday");
+    });
+
+    // Version-safe paste undo preserves Ben's newer cell edit AND modified newly-pasted row!
+    const tblBefore = (
+      store.pageRead(ADA, { pageId: page.pageId, includeBlocks: true }).blocks.find(
+        (b) => b.type === "table",
+      ) as { type: "table"; table: TableData }
+    ).table;
+    const plan = buildSpreadsheetPastePlan(
+      tblBefore,
+      0,
+      0,
+      [
+        ["Forecast", "done"],
+        ["Added Row", "todo"],
+      ],
+      () => "row_pasted_1",
+    );
+    const pasted = await store.humanBatchTablePatch(ADA, page.pageId, "tbl-1", plan.applyPatch);
+    const versionedUndo = buildVersionedPasteUndoPatch(plan, pasted.table, pasted.insertedRowIds);
+
+    // Ben edits r1.item AND edits row_pasted_1.item while leaving r1.status untouched
+    await store.humanEditTableCell(BEN, page.pageId, {
+      tableId: "tbl-1",
+      rowId: "r1",
+      colId: "item",
+      value: "Ben confirmed",
+    });
+    await store.humanEditTableCell(BEN, page.pageId, {
+      tableId: "tbl-1",
+      rowId: "row_pasted_1",
+      colId: "item",
+      value: "Ben edited added row",
+    });
+
+    const undone = await store.humanBatchTablePatch(ADA, page.pageId, "tbl-1", versionedUndo);
+    expect(undone.revertedCount).toBe(1); // r1.status reverted to "todo"
+    expect(undone.skippedCells.length).toBeGreaterThanOrEqual(2);
+    expect(undone.table.rows["r1"]!.cells["item"]!.value).toBe("Ben confirmed");
+    expect(undone.table.rows["r1"]!.cells["status"]!.value).toBe("todo");
+    expect(undone.table.rows["row_pasted_1"]!.cells["item"]!.value).toBe("Ben edited added row");
+
+    // Stale baseDocGeneration WS yjs_update after restoreRevision fails closed with doc_generation_mismatch!
+    const ms = await store.saveMilestone(ADA, page.pageId, { name: "Pre-restore" });
+    const headSeq = store.pageRead(ADA, { pageId: page.pageId, includeBlocks: false }).seq;
+    const restored = await store.restoreRevision(ADA, page.pageId, {
+      targetRevisionId: ms.revisionId,
+      expectedHeadSeq: headSeq,
+      opId: "op-rst-gen",
+    });
+    expect(restored.docGeneration).toBe(2);
+    expect(currentGen).toBeGreaterThanOrEqual(1);
+
+    // Send a stale gen=1 yjs_update over WS -> rejected with doc_generation_mismatch!
+    const staleDoc = new Y.Doc();
+    staleDoc.getText("title").insert(0, "Stale overwrite");
+    wsRef.send(
+      JSON.stringify({
+        type: "yjs_update",
+        updateBase64: Buffer.from(Y.encodeStateAsUpdate(staleDoc)).toString("base64"),
+        baseDocGeneration: 1,
+        opId: "stale-ws-op",
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(lastRejectedCode).toBe("doc_generation_mismatch");
+    });
+    expect(store.pageRead(ADA, { pageId: page.pageId, includeBlocks: false }).title).toBe("Pass 2 Parity");
   });
 });

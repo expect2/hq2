@@ -15,6 +15,7 @@ export interface AskDraftTarget {
   tableId?: string;
   targetRowIds?: string[];
   blockId?: string;
+  quotedText?: string;
 }
 
 interface SideRailProps {
@@ -157,6 +158,7 @@ export function SideRail({
         ...(askTarget?.tableId ? { tableId: askTarget.tableId } : {}),
         ...(askTarget?.targetRowIds?.length ? { targetRowIds: askTarget.targetRowIds } : {}),
         ...(askTarget?.blockId ? { blockId: askTarget.blockId } : {}),
+        ...(askTarget?.quotedText ? { quotedText: askTarget.quotedText } : {}),
       });
       setAskInstruction("");
       onClearAskTarget();
@@ -417,6 +419,15 @@ export function SideRail({
                       onClick={onClearAskTarget}
                     >
                       {askTarget.targetRowIds.length} row(s) ×
+                    </button>
+                  ) : askTarget?.quotedText ? (
+                    <button
+                      type="button"
+                      className="lp-btn lp-btn--ghost"
+                      onClick={onClearAskTarget}
+                      title={`Block ${askTarget.blockId ?? ""}`}
+                    >
+                      Quote: “{askTarget.quotedText.slice(0, 28)}” ×
                     </button>
                   ) : null}
                 </div>

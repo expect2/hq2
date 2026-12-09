@@ -86,6 +86,7 @@ export const pageApi = {
       recipientIds: string[];
       instruction: string;
       blockId?: string;
+      quotedText?: string;
       tableId?: string;
       targetRowIds?: string[];
     },
@@ -131,7 +132,21 @@ export const pageApi = {
       { method: "POST", body: JSON.stringify({ rowOrder }) },
     ),
   batchTablePatch: (pageId: string, tableId: string, patch: TablePastePatch) =>
-    apiFetch<{ seq: number; insertedRowIds: string[]; updatedCells: number; table: TableData }>(
+    apiFetch<{
+      seq: number;
+      insertedRowIds: string[];
+      updatedCells: number;
+      revertedCount: number;
+      skippedCells: Array<{
+        rowId: string;
+        colId: string;
+        reason: string;
+        currentVersion: number;
+        currentValue: unknown;
+      }>;
+      appliedCellVersions: Array<{ rowId: string; colId: string; version: number }>;
+      table: TableData;
+    }>(
       `/api/pages/${encodeURIComponent(pageId)}/tables/${encodeURIComponent(tableId)}/batch`,
       { method: "POST", body: JSON.stringify(patch) },
     ),
@@ -194,24 +209,62 @@ export interface RoomEventMessage {
   payload?: unknown;
 }
 
+export interface QuarantinedDraftSnapshot {
+  baseDocGeneration: number;
+  serverDocGeneration: number;
+  title: string;
+  proseText: string;
+  blocksJson: string[];
+  capturedAt: string;
+}
+
 export interface PageRoomCallbacks {
   onConnectionState: (state: ConnectionState, reason?: string) => void;
   onPendingLocalCount: (count: number) => void;
   onSyncInit: (meta: { seq: number; docGeneration: number }) => void;
   onRoomEvent: (event: RoomEventMessage) => void;
   onRemoteYjsApplied: () => void;
+  onQuarantinedDraft?: (draft: QuarantinedDraftSnapshot) => void;
+}
+
+interface BufferedOfflineDelta {
+  update: Uint8Array;
+  baseDocGeneration: number;
+}
+
+function captureLocalOfflineDraft(
+  ydoc: Y.Doc,
+  baseDocGeneration: number,
+  serverDocGeneration: number,
+): QuarantinedDraftSnapshot {
+  const title = ydoc.getText("title").toString();
+  const proseText = ydoc.getXmlFragment("default").toString();
+  const blocksMap = ydoc.getMap<string>("blocks");
+  const order = ydoc.getArray<string>("blockOrder").toArray();
+  const blocksJson = order
+    .map((id) => blocksMap.get(id))
+    .filter((v): v is string => typeof v === "string");
+  return {
+    baseDocGeneration,
+    serverDocGeneration,
+    title,
+    proseText,
+    blocksJson,
+    capturedAt: new Date().toISOString(),
+  };
 }
 
 /**
- * Cookie-authenticated WebSocket Yjs sync client with offline edit buffering,
- * quarantine detection, and clean 4403 revocation stop.
+ * Cookie-authenticated WebSocket Yjs sync client with generation-tagged offline edit buffering,
+ * fail-closed quarantine on docGeneration mismatch (e.g. revision restore while offline),
+ * and clean 4403 revocation stop.
  */
 export class PageRoomClient {
   readonly ydoc: Y.Doc;
   private ws: WebSocket | null = null;
   private docGeneration = 1;
   private pendingLocalUpdates = 0;
-  private bufferedDeltas: Uint8Array[] = [];
+  private bufferedDeltas: BufferedOfflineDelta[] = [];
   private closedPermanently = false;
   private reconnectTimer: number | null = null;
   private reconnectAttempt = 0;
@@ -226,7 +279,7 @@ export class PageRoomClient {
   }
 
   connect(): void {
-    if (this.closedPermanently) return;
+    if (this.closedPermanently || this.connectionState === "quarantined") return;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -248,17 +301,46 @@ export class PageRoomClient {
         return;
       }
       if (msg.type === "sync_init" && typeof msg.yjsUpdateBase64 === "string") {
+        const serverGen = typeof msg.docGeneration === "number" ? msg.docGeneration : 1;
+
+        // Astra #3: Check generation of any buffered offline deltas BEFORE rewriting docGeneration!
+        const mismatched = this.bufferedDeltas.find((d) => d.baseDocGeneration !== serverGen);
+        if (mismatched) {
+          const snapshot = captureLocalOfflineDraft(
+            this.ydoc,
+            mismatched.baseDocGeneration,
+            serverGen,
+          );
+          // Do NOT transmit stale-generation offline deltas to the server!
+          this.bufferedDeltas = [];
+          this.closedPermanently = true;
+          this.callbacks.onQuarantinedDraft?.(snapshot);
+          this.setState(
+            "quarantined",
+            `Page was restored (gen ${mismatched.baseDocGeneration} → gen ${serverGen}) while offline. Copy, reapply, or discard your draft.`,
+          );
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+
         const bytes = base64ToUint8(msg.yjsUpdateBase64);
         if (bytes.length > 0) {
           Y.applyUpdate(this.ydoc, bytes, "remote");
         }
-        this.docGeneration = typeof msg.docGeneration === "number" ? msg.docGeneration : 1;
-        this.setState("synced");
+        this.docGeneration = serverGen;
         this.callbacks.onSyncInit({
           seq: typeof msg.seq === "number" ? msg.seq : 0,
           docGeneration: this.docGeneration,
         });
-        this.flushBufferedDeltas();
+        if (this.bufferedDeltas.length > 0) {
+          this.flushBufferedDeltas();
+        } else {
+          this.setState("synced");
+        }
         return;
       }
       if (msg.type === "yjs_ack") {
@@ -275,6 +357,7 @@ export class PageRoomClient {
         return;
       }
       if (msg.type === "yjs_broadcast" && typeof msg.updateBase64 === "string") {
+        if (this.connectionState === "quarantined") return;
         Y.applyUpdate(this.ydoc, base64ToUint8(msg.updateBase64), "remote");
         if (typeof msg.docGeneration === "number") this.docGeneration = msg.docGeneration;
         this.callbacks.onRemoteYjsApplied();
@@ -287,6 +370,15 @@ export class PageRoomClient {
           this.closedPermanently = true;
           this.setState("revoked", "Your access to this page was revoked.");
         } else {
+          const expectedGen =
+            typeof msg.expectedDocGeneration === "number"
+              ? msg.expectedDocGeneration
+              : this.docGeneration + 1;
+          this.callbacks.onQuarantinedDraft?.(
+            captureLocalOfflineDraft(this.ydoc, this.docGeneration, expectedGen),
+          );
+          this.bufferedDeltas = [];
+          this.closedPermanently = true;
           this.setState("quarantined", `${code}: ${message}`);
         }
         return;
@@ -309,7 +401,7 @@ export class PageRoomClient {
         return;
       }
       if (this.closedPermanently || this.connectionState === "quarantined") return;
-      this.setState(this.pendingLocalUpdates > 0 ? "offline" : "reconnecting");
+      this.setState("offline");
       this.scheduleReconnect();
     });
 
@@ -350,39 +442,41 @@ export class PageRoomClient {
 
   private handleLocalYDocUpdate = (update: Uint8Array, origin: unknown): void => {
     if (origin === "remote" || origin === "init") return;
+    if (this.connectionState === "quarantined" || this.connectionState === "revoked") return;
+
+    const authoredGeneration = this.docGeneration;
     this.pendingLocalUpdates += 1;
     this.callbacks.onPendingLocalCount(this.pendingLocalUpdates);
 
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.connectionState !== "quarantined") {
-      this.sendYjsUpdate(update);
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.sendYjsUpdate(update, authoredGeneration);
     } else {
-      this.bufferedDeltas.push(update);
-      if (this.connectionState !== "quarantined" && this.connectionState !== "revoked") {
-        this.setState("offline");
-      }
+      this.bufferedDeltas.push({ update, baseDocGeneration: authoredGeneration });
+      this.setState("offline");
     }
   };
 
   private flushBufferedDeltas(): void {
     if (this.bufferedDeltas.length === 0) return;
-    const merged = Y.mergeUpdates(this.bufferedDeltas);
+    const baseGen = this.bufferedDeltas[0]!.baseDocGeneration;
+    const merged = Y.mergeUpdates(this.bufferedDeltas.map((d) => d.update));
     this.bufferedDeltas = [];
     // Collapse pending count to 1 merged update
     this.pendingLocalUpdates = 1;
     this.callbacks.onPendingLocalCount(1);
-    this.sendYjsUpdate(merged);
+    this.sendYjsUpdate(merged, baseGen);
   }
 
-  private sendYjsUpdate(update: Uint8Array): void {
+  private sendYjsUpdate(update: Uint8Array, baseDocGeneration: number): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      this.bufferedDeltas.push(update);
+      this.bufferedDeltas.push({ update, baseDocGeneration });
       return;
     }
     this.ws.send(
       JSON.stringify({
         type: "yjs_update",
         updateBase64: uint8ToBase64(update),
-        baseDocGeneration: this.docGeneration,
+        baseDocGeneration,
         opId: `yjs_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
       }),
     );

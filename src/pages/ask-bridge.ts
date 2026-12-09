@@ -96,16 +96,30 @@ export function buildPageAskWakePrompt(
 
 /**
  * Coordinates live Page Ask delivery from PageAuthorityStore -> admitted hq2d sessions,
- * honoring permission/attach/busy safety and driving exact task status transitions
- * (`waiting_to_deliver` -> `claimed` -> `answered` / `failed`) with zero Board leakage.
+ * serializing all operations per sessionId so delivery, turn-end settlement, queue flush,
+ * and unavailability transitions NEVER race, and honoring permission/attach/busy safety
+ * with zero Board leakage.
  */
 export class PageAskBridge {
   private readonly seenAttempts = new Set<string>();
   private readonly queuedBySession = new Map<string, PostCommitDispatchIntent[]>();
   private readonly activeBySession = new Map<string, ActiveClaimedAsk[]>();
-  private readonly flushingSessions = new Set<string>();
+  private readonly sessionChains = new Map<string, Promise<void>>();
 
   constructor(private readonly deps: PageAskBridgeDeps) {}
+
+  /** Serializes all state transitions for a given sessionId on a single FIFO promise chain. */
+  private enqueueSessionOp(sessionId: string, fn: () => Promise<void>): Promise<void> {
+    const prev = this.sessionChains.get(sessionId) ?? Promise.resolve();
+    const run = prev.catch(() => {}).then(fn);
+    const tail = run.finally(() => {
+      if (this.sessionChains.get(sessionId) === tail) {
+        this.sessionChains.delete(sessionId);
+      }
+    });
+    this.sessionChains.set(sessionId, tail);
+    return run;
+  }
 
   async handleDispatchIntents(intents: PostCommitDispatchIntent[]): Promise<void> {
     for (const intent of intents) {
@@ -118,8 +132,11 @@ export class PageAskBridge {
     if (this.seenAttempts.has(attemptKey)) return;
     this.seenAttempts.add(attemptKey);
 
-    const session = this.deps.findSessionForRecipient(intent.recipientId, intent.recipientHandle);
-    if (!session) {
+    const initialSession = this.deps.findSessionForRecipient(
+      intent.recipientId,
+      intent.recipientHandle,
+    );
+    if (!initialSession) {
       await this.safeMarkFailed(
         intent.pageId,
         intent.taskId,
@@ -129,37 +146,50 @@ export class PageAskBridge {
       return;
     }
 
-    if (session.kind === "work") {
-      await this.safeMarkFailed(
-        intent.pageId,
-        intent.taskId,
-        intent.attemptId,
-        "Ephemeral work sessions cannot receive Living Page Asks.",
-      );
-      return;
-    }
-
-    const unavailReason = this.getHardUnavailableReason(session);
-    if (unavailReason) {
-      if (session.remoteDisconnected) {
-        await this.safeRecordDisconnected(intent.pageId, intent.taskId);
+    await this.enqueueSessionOp(initialSession.id, async () => {
+      const session = this.deps.getSessionById(initialSession.id);
+      if (!session) {
+        await this.safeMarkFailed(
+          intent.pageId,
+          intent.taskId,
+          intent.attemptId,
+          `Target agent session "${intent.recipientHandle}" not found.`,
+        );
+        return;
       }
-      await this.safeMarkFailed(intent.pageId, intent.taskId, intent.attemptId, unavailReason);
-      return;
-    }
 
-    if (!this.canDeliverNow(session)) {
-      const q = this.queuedBySession.get(session.id) ?? [];
-      q.push(intent);
-      this.queuedBySession.set(session.id, q);
-      this.deps.log?.(
-        "info",
-        `page.ask.queued task=${intent.taskId} session=${session.id} status=${session.status} attached=${session.attachedClients}`,
-      );
-      return;
-    }
+      if (session.kind === "work") {
+        await this.safeMarkFailed(
+          intent.pageId,
+          intent.taskId,
+          intent.attemptId,
+          "Ephemeral work sessions cannot receive Living Page Asks.",
+        );
+        return;
+      }
 
-    await this.deliverNow(session, intent);
+      const unavailReason = this.getHardUnavailableReason(session);
+      if (unavailReason) {
+        if (session.remoteDisconnected) {
+          await this.safeRecordDisconnected(intent.pageId, intent.taskId);
+        }
+        await this.safeMarkFailed(intent.pageId, intent.taskId, intent.attemptId, unavailReason);
+        return;
+      }
+
+      if (!this.canDeliverNow(session)) {
+        const q = this.queuedBySession.get(session.id) ?? [];
+        q.push(intent);
+        this.queuedBySession.set(session.id, q);
+        this.deps.log?.(
+          "info",
+          `page.ask.queued task=${intent.taskId} session=${session.id} status=${session.status} attached=${session.attachedClients}`,
+        );
+        return;
+      }
+
+      await this.deliverNowUnlocked(session, intent);
+    });
   }
 
   private getHardUnavailableReason(session: AskBridgeSessionInfo): string | null {
@@ -187,7 +217,7 @@ export class PageAskBridge {
     return true;
   }
 
-  private async deliverNow(
+  private async deliverNowUnlocked(
     session: AskBridgeSessionInfo,
     intent: PostCommitDispatchIntent,
   ): Promise<void> {
@@ -242,35 +272,47 @@ export class PageAskBridge {
 
   /**
    * Called when an agent's turn finishes (protocol `onTurnCompleted` or interactive `Stop` hook).
-   * Any claimed Ask that was NOT answered during the turn transitions to `failed` ("ended without answering").
+   * Atomically settles unanswered claimed tasks FIRST, then flushes the next queued Ask in the
+   * exact same serialized per-session critical section.
    */
   async onSessionTurnEnded(sessionId: string): Promise<void> {
-    const active = this.activeBySession.get(sessionId);
-    if (active && active.length > 0) {
-      this.activeBySession.delete(sessionId);
-      for (const item of active) {
-        const latest = await this.deps.getTaskState(item.pageId, item.taskId).catch(() => null);
-        if (!latest) continue;
-        if (latest.attemptId !== item.attemptId) continue;
-        if (latest.status === "answered" || latest.status === "cancelled" || latest.status === "failed") {
-          continue;
+    await this.enqueueSessionOp(sessionId, async () => {
+      const active = this.activeBySession.get(sessionId);
+      if (active && active.length > 0) {
+        this.activeBySession.delete(sessionId);
+        for (const item of active) {
+          const latest = await this.deps.getTaskState(item.pageId, item.taskId).catch(() => null);
+          if (!latest) continue;
+          if (latest.attemptId !== item.attemptId) continue;
+          if (
+            latest.status === "answered" ||
+            latest.status === "cancelled" ||
+            latest.status === "failed"
+          ) {
+            continue;
+          }
+          await this.safeMarkFailed(
+            item.pageId,
+            item.taskId,
+            item.attemptId,
+            "Agent session ended without answering.",
+          );
         }
-        await this.safeMarkFailed(
-          item.pageId,
-          item.taskId,
-          item.attemptId,
-          "Agent session ended without answering.",
-        );
       }
-    }
-    await this.flushQueuedForSession(sessionId);
+      await this.flushQueuedUnlocked(sessionId);
+    });
   }
 
   /**
    * Called when a session becomes idle/detached so any queued (`waiting_to_deliver`) Asks deliver safely.
    */
   async flushQueuedForSession(sessionId: string): Promise<void> {
-    if (this.flushingSessions.has(sessionId)) return;
+    await this.enqueueSessionOp(sessionId, async () => {
+      await this.flushQueuedUnlocked(sessionId);
+    });
+  }
+
+  private async flushQueuedUnlocked(sessionId: string): Promise<void> {
     const queue = this.queuedBySession.get(sessionId);
     if (!queue || queue.length === 0) return;
     const session = this.deps.getSessionById(sessionId);
@@ -301,15 +343,10 @@ export class PageAskBridge {
 
     if (!this.canDeliverNow(session)) return;
 
-    this.flushingSessions.add(sessionId);
-    try {
-      const next = queue.shift();
-      if (queue.length === 0) this.queuedBySession.delete(sessionId);
-      if (next) {
-        await this.deliverNow(session, next);
-      }
-    } finally {
-      this.flushingSessions.delete(sessionId);
+    const next = queue.shift();
+    if (queue.length === 0) this.queuedBySession.delete(sessionId);
+    if (next) {
+      await this.deliverNowUnlocked(session, next);
     }
   }
 
@@ -321,23 +358,25 @@ export class PageAskBridge {
     reason: string,
     opts?: { disconnected?: boolean },
   ): Promise<void> {
-    const active = this.activeBySession.get(sessionId) ?? [];
-    this.activeBySession.delete(sessionId);
-    const queued = this.queuedBySession.get(sessionId) ?? [];
-    this.queuedBySession.delete(sessionId);
+    await this.enqueueSessionOp(sessionId, async () => {
+      const active = this.activeBySession.get(sessionId) ?? [];
+      this.activeBySession.delete(sessionId);
+      const queued = this.queuedBySession.get(sessionId) ?? [];
+      this.queuedBySession.delete(sessionId);
 
-    for (const item of active) {
-      if (opts?.disconnected) {
-        await this.safeRecordDisconnected(item.pageId, item.taskId);
+      for (const item of active) {
+        if (opts?.disconnected) {
+          await this.safeRecordDisconnected(item.pageId, item.taskId);
+        }
+        await this.safeMarkFailed(item.pageId, item.taskId, item.attemptId, reason);
       }
-      await this.safeMarkFailed(item.pageId, item.taskId, item.attemptId, reason);
-    }
-    for (const intent of queued) {
-      if (opts?.disconnected) {
-        await this.safeRecordDisconnected(intent.pageId, intent.taskId);
+      for (const intent of queued) {
+        if (opts?.disconnected) {
+          await this.safeRecordDisconnected(intent.pageId, intent.taskId);
+        }
+        await this.safeMarkFailed(intent.pageId, intent.taskId, intent.attemptId, reason);
       }
-      await this.safeMarkFailed(intent.pageId, intent.taskId, intent.attemptId, reason);
-    }
+    });
   }
 
   private removeActive(sessionId: string, taskId: string, attemptId: string): void {

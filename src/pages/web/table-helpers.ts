@@ -142,9 +142,50 @@ export function coerceCellValueForColumn(
 
 export interface TablePastePatch {
   upsertRows: Array<{ rowId: string; cells: Record<string, unknown> }>;
-  updateCells: Array<{ rowId: string; colId: string; value: unknown }>;
+  updateCells: Array<{ rowId: string; colId: string; value: unknown; expectedVersion?: number }>;
   deleteRowIds?: string[];
+  deleteRowsIfUnmodified?: Array<{
+    rowId: string;
+    expectedCellVersions: Record<string, number>;
+  }>;
   summary?: string;
+}
+
+/**
+ * Stamps a paste undo patch with exact post-paste cell versions from the authority response
+ * so Undo reverts ONLY cells whose version still matches (preserving later concurrent edits
+ * including edits to newly pasted rows).
+ */
+export function buildVersionedPasteUndoPatch(
+  plan: TablePastePlan,
+  postPasteTable: TableData,
+  insertedRowIds: string[],
+): TablePastePatch {
+  const versionedUpdateCells = plan.undoPatch.updateCells.map((entry) => {
+    const curVer = postPasteTable.rows[entry.rowId]?.cells[entry.colId]?.version;
+    return {
+      ...entry,
+      ...(typeof curVer === "number" ? { expectedVersion: curVer } : {}),
+    };
+  });
+
+  const deleteRowsIfUnmodified = insertedRowIds.map((rowId) => {
+    const row = postPasteTable.rows[rowId];
+    const expectedCellVersions: Record<string, number> = {};
+    if (row) {
+      for (const [colId, cell] of Object.entries(row.cells)) {
+        expectedCellVersions[colId] = cell.version;
+      }
+    }
+    return { rowId, expectedCellVersions };
+  });
+
+  return {
+    upsertRows: [],
+    updateCells: versionedUpdateCells,
+    deleteRowsIfUnmodified,
+    summary: plan.undoPatch.summary,
+  };
 }
 
 export interface TablePastePlan {
