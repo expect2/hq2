@@ -21,6 +21,7 @@ import {
 } from "../../plugins/slack/src/secrets.js";
 import {
   SlackApiClient,
+  SlackApiError,
   type SlackChannelSummary,
 } from "../../plugins/slack/src/socket-mode.js";
 import type {
@@ -78,6 +79,14 @@ interface SlackPluginRpcState {
   channelMappings?: SlackChannelMapping[];
   teamLinks?: SlackTeamLink[];
   agentIdentities?: SlackAgentIdentity[];
+}
+
+function isSlackAppNotFoundError(err: unknown): boolean {
+  if (err instanceof SlackApiError && err.slackError === "app_not_found") {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\bapp_not_found\b/i.test(msg);
 }
 
 export function classifySlackProvisioningError(
@@ -833,44 +842,70 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
             enableDmSocketMode: false,
           });
           let createdId: { appId: string; credentials: { clientId: string; clientSecret: string } } | null = null;
-          if (existing?.appId && existing?.clientId) {
-            const secretRes = await deps.client
-              .call<{ clientSecret: string | null }>("plugin.rpc", {
+          let allowRecreateExisting = false;
+          if (existing?.appId) {
+            if (!existing.clientId) {
+              out(
+                `Preserving existing Slack app ${existing.appId} for @${member.name} (missing clientId; refusing to allocate a duplicate Slack app).`,
+              );
+              continue;
+            }
+            let clientSecret: string | null = null;
+            try {
+              const secretRes = await deps.client.call<{ clientSecret: string | null }>("plugin.rpc", {
                 pluginId: "slack",
                 method: "slack.getPendingAgentClientSecret",
                 params: { agentKey },
-              })
-              .catch(() => ({ clientSecret: null }));
-            if (secretRes?.clientSecret) {
-              try {
-                if (configAccessToken) {
-                  await api.updateAppManifest(configAccessToken, existing.appId, idManifest);
-                } else {
-                  await deps.client.call("plugin.rpc", {
-                    pluginId: "slack",
-                    method: "slack.updateIdentityApp",
-                    params: { appId: existing.appId, manifest: idManifest },
-                  });
-                }
-                createdId = {
-                  appId: existing.appId,
-                  credentials: {
-                    clientId: existing.clientId,
-                    clientSecret: secretRes.clientSecret,
-                  },
-                };
-                out(`Reusing existing Slack app ${existing.appId} for @${member.name} (updated redirect URL).`);
-              } catch (updateErr) {
+              });
+              clientSecret = secretRes?.clientSecret ?? null;
+            } catch (secretErr) {
+              const msg = secretErr instanceof Error ? secretErr.message : String(secretErr);
+              out(
+                `Secret storage temporarily unavailable for @${member.name} (${redactSecretsInText(msg)}). Preserved existing Slack app ${existing.appId} without creating a duplicate.`,
+              );
+              continue;
+            }
+            if (!clientSecret) {
+              out(
+                `Stored client secret unavailable for existing Slack app ${existing.appId} (@${member.name}). Preserved existing app without creating a duplicate.`,
+              );
+              continue;
+            }
+            try {
+              if (configAccessToken) {
+                await api.updateAppManifest(configAccessToken, existing.appId, idManifest);
+              } else {
+                await deps.client.call("plugin.rpc", {
+                  pluginId: "slack",
+                  method: "slack.updateIdentityApp",
+                  params: { appId: existing.appId, manifest: idManifest },
+                });
+              }
+              createdId = {
+                appId: existing.appId,
+                credentials: {
+                  clientId: existing.clientId,
+                  clientSecret,
+                },
+              };
+              out(`Reusing existing Slack app ${existing.appId} for @${member.name} (updated redirect URL).`);
+            } catch (updateErr) {
+              if (isSlackAppNotFoundError(updateErr)) {
+                out(
+                  `Existing Slack app ${existing.appId} for @${member.name} was deleted (app_not_found); recreating cleanly.`,
+                );
+                allowRecreateExisting = true;
+              } else {
                 const msg = updateErr instanceof Error ? updateErr.message : String(updateErr);
                 out(
-                  `Could not update existing Slack app ${existing.appId} for @${member.name} (${redactSecretsInText(msg)}).`,
+                  `Could not update existing Slack app ${existing.appId} for @${member.name} (${redactSecretsInText(msg)}). Preserved existing app without creating a duplicate.`,
                 );
                 continue;
               }
             }
           }
 
-          if (!createdId) {
+          if (!createdId && (!existing?.appId || allowRecreateExisting)) {
             try {
               if (configAccessToken) {
                 createdId = await api.createAppFromManifest(configAccessToken, idManifest);
@@ -927,6 +962,10 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
               out(`Skipped @${member.name} app creation (${redactSecretsInText(msg)}).`);
               continue;
             }
+          }
+
+          if (!createdId) {
+            continue;
           }
 
           // 5. 1-click localhost OAuth with strict workspace binding
@@ -1218,15 +1257,36 @@ export async function runSlackPersonasSyncWizard(deps: SlackWizardDeps): Promise
       });
 
       let created: { appId: string; credentials: { clientId: string; clientSecret: string } } | null = null;
-      if (identity.appId && identity.clientId) {
-        const secretRes = await deps.client
-          .call<{ clientSecret: string | null }>("plugin.rpc", {
+      let allowRecreateExisting = false;
+      if (identity.appId) {
+        if (!identity.clientId) {
+          out(
+            `Preserving existing Slack app ${identity.appId} for @${identity.agentName} (missing clientId; refusing to allocate a duplicate Slack app).`,
+          );
+          continue;
+        }
+        let clientSecret: string | null = null;
+        try {
+          const secretRes = await deps.client.call<{ clientSecret: string | null }>("plugin.rpc", {
             pluginId: "slack",
             method: "slack.getPendingAgentClientSecret",
             params: { agentKey: identity.agentKey },
-          })
-          .catch(() => ({ clientSecret: null }));
-        if (secretRes?.clientSecret) {
+          });
+          clientSecret = secretRes?.clientSecret ?? null;
+        } catch (secretErr) {
+          const msg = secretErr instanceof Error ? secretErr.message : String(secretErr);
+          out(
+            `Secret storage temporarily unavailable for @${identity.agentName} (${redactSecretsInText(msg)}). Preserved existing Slack app ${identity.appId} without creating a duplicate.`,
+          );
+          continue;
+        }
+        if (!clientSecret) {
+          out(
+            `Stored client secret unavailable for existing Slack app ${identity.appId} (@${identity.agentName}). Preserved existing app without creating a duplicate.`,
+          );
+          continue;
+        }
+        try {
           await deps.client.call("plugin.rpc", {
             pluginId: "slack",
             method: "slack.updateIdentityApp",
@@ -1236,14 +1296,27 @@ export async function runSlackPersonasSyncWizard(deps: SlackWizardDeps): Promise
             appId: identity.appId,
             credentials: {
               clientId: identity.clientId,
-              clientSecret: secretRes.clientSecret,
+              clientSecret,
             },
           };
           out(`Reusing existing Slack app ${identity.appId} for @${identity.agentName} (updated redirect URL).`);
+        } catch (updateErr) {
+          if (isSlackAppNotFoundError(updateErr)) {
+            out(
+              `Existing Slack app ${identity.appId} for @${identity.agentName} was deleted (app_not_found); recreating cleanly.`,
+            );
+            allowRecreateExisting = true;
+          } else {
+            const msg = updateErr instanceof Error ? updateErr.message : String(updateErr);
+            out(
+              `Could not update existing Slack app ${identity.appId} for @${identity.agentName} (${redactSecretsInText(msg)}). Preserved existing app without creating a duplicate.`,
+            );
+            continue;
+          }
         }
       }
 
-      if (!created) {
+      if (!created && (!identity.appId || allowRecreateExisting)) {
         try {
           created = await deps.client.call<{
             appId: string;
@@ -1292,6 +1365,10 @@ export async function runSlackPersonasSyncWizard(deps: SlackWizardDeps): Promise
           }
           throw createErr;
         }
+      }
+
+      if (!created) {
+        continue;
       }
 
       const flow = oauthServer.createFlow({

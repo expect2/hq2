@@ -97,6 +97,8 @@ export interface SlackTeamLink {
   slackChannelName?: string;
   linkedAt: string;
   lastHistoryTs?: string;
+  /** Durable migration cutover boundary (messages with ts <= cutoverAfterTs are ignored). Distinct from lastHistoryTs! */
+  cutoverAfterTs?: string;
   transport?: SlackBridgeTransport;
   /** True when migrating an existing deployed cloud-sync mapping until the operator confirms cloud sync is disabled. */
   pausedAwaitingCloudDisable?: boolean;
@@ -141,14 +143,28 @@ export interface SlackThreadBinding {
   updatedAt: string;
 }
 
+export type SlackInboundDeliveryStatus =
+  | "queued"
+  | "awaiting_parent"
+  | "submitting"
+  | "delivered"
+  | "uncertain";
+
 export interface SlackInboundDelivery {
   slackChannelId: string;
   ts: string;
   threadTs?: string;
   eventId?: string;
-  status: "submitting" | "delivered" | "uncertain";
+  userId?: string;
+  teamId?: string;
+  text?: string;
+  boardChannel?: string;
+  teamIdRef?: string;
+  idempotencyKey?: string;
+  status: SlackInboundDeliveryStatus;
   hq2MessageId?: string;
   hq2ThreadId?: string;
+  createdAt?: string;
   updatedAt: string;
 }
 

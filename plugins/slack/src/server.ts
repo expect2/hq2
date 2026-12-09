@@ -77,6 +77,7 @@ export interface SlackPluginRuntimeDeps {
   digestCheckIntervalMs?: number;
   initialReconnectMs?: number;
   maxReconnectMs?: number;
+  socketAckBudgetMs?: number;
   readStdin?: () => Promise<string>;
 }
 
@@ -195,6 +196,7 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
           slackChannelName: typeof item.slackChannelName === "string" ? item.slackChannelName : undefined,
           linkedAt: typeof item.linkedAt === "string" ? item.linkedAt : new Date().toISOString(),
           lastHistoryTs: typeof item.lastHistoryTs === "string" ? item.lastHistoryTs : undefined,
+          cutoverAfterTs: typeof item.cutoverAfterTs === "string" ? item.cutoverAfterTs : undefined,
           transport:
             item.transport === "cloud_sync" || item.transport === "local_socket"
               ? item.transport
@@ -294,6 +296,13 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
   }
   const processedSlackEvents = trimBoundedRecord(rawProcessed, MAX_PROCESSED_SLACK_EVENTS);
 
+  const validInboundStatuses = new Set<import("./types.js").SlackInboundDeliveryStatus>([
+    "queued",
+    "awaiting_parent",
+    "submitting",
+    "delivered",
+    "uncertain",
+  ]);
   const rawInbound: Record<string, SlackInboundDelivery> = {};
   if (
     obj.inboundDeliveries &&
@@ -306,16 +315,24 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
       if (
         typeof item.slackChannelId === "string" &&
         typeof item.ts === "string" &&
-        (item.status === "submitting" || item.status === "delivered" || item.status === "uncertain")
+        typeof item.status === "string" &&
+        validInboundStatuses.has(item.status as import("./types.js").SlackInboundDeliveryStatus)
       ) {
         rawInbound[k] = {
           slackChannelId: item.slackChannelId,
           ts: item.ts,
           threadTs: typeof item.threadTs === "string" ? item.threadTs : undefined,
           eventId: typeof item.eventId === "string" ? item.eventId : undefined,
-          status: item.status,
+          userId: typeof item.userId === "string" ? item.userId : undefined,
+          teamId: typeof item.teamId === "string" ? item.teamId : undefined,
+          text: typeof item.text === "string" ? item.text : undefined,
+          boardChannel: typeof item.boardChannel === "string" ? item.boardChannel : undefined,
+          teamIdRef: typeof item.teamIdRef === "string" ? item.teamIdRef : undefined,
+          idempotencyKey: typeof item.idempotencyKey === "string" ? item.idempotencyKey : undefined,
+          status: item.status as import("./types.js").SlackInboundDeliveryStatus,
           hq2MessageId: typeof item.hq2MessageId === "string" ? item.hq2MessageId : undefined,
           hq2ThreadId: typeof item.hq2ThreadId === "string" ? item.hq2ThreadId : undefined,
+          createdAt: typeof item.createdAt === "string" ? item.createdAt : undefined,
           updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : new Date().toISOString(),
         };
       }
@@ -576,6 +593,7 @@ export function createSlackPluginRuntime(
     now,
     getConfig: () => config,
     saveConfig,
+    socketAckBudgetMs: deps?.socketAckBudgetMs,
   });
 
   const socketClient = new SlackSocketModeClient({
@@ -2399,8 +2417,13 @@ export function createSlackPluginRuntime(
     await reconcilePendingInteractions();
     if (config.slackUserId && Object.keys(config.teamLinks ?? {}).length > 0) {
       await bridge.catchUpLinkedChannels();
-    } else if (Object.keys(config.threadBindings ?? {}).length > 0) {
-      await bridge.replayOutboundBoundThreads();
+    } else {
+      if (Object.keys(config.inboundDeliveries ?? {}).length > 0) {
+        await bridge.drainInboundInbox({ includeUncertain: true });
+      }
+      if (Object.keys(config.threadBindings ?? {}).length > 0) {
+        await bridge.replayOutboundBoundThreads();
+      }
     }
 
     const intervalMs = Math.max(50, deps?.digestCheckIntervalMs ?? 60_000);
