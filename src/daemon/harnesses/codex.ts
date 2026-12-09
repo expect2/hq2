@@ -263,6 +263,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       "hq2 send",
       "hq2 broadcast",
       "hq2 decision",
+      "hq2 page",
       "vercel board",
     ];
     const rulesParts: string[] = isWork
@@ -300,6 +301,19 @@ export class CodexHarnessAdapter implements HarnessAdapter {
       };
     }
 
+    // Incremental native hq2 HTTP MCP wiring for persistent Codex sessions (never work helpers)
+    const attachMcp = !isWork && Boolean(ctx.hq2Mcp);
+    if (attachMcp && ctx.hq2Mcp) {
+      configOverrides.mcp_servers = {
+        [ctx.hq2Mcp.serverName]: {
+          url: ctx.hq2Mcp.url,
+          http_headers: {
+            Authorization: `Bearer ${ctx.hq2Mcp.token}`,
+          },
+        },
+      };
+    }
+
     return {
       transport: "persistent-codex-app-server",
       argv: [this.binary, "app-server", ...serverArgs],
@@ -318,6 +332,9 @@ export class CodexHarnessAdapter implements HarnessAdapter {
         ...(Object.keys(configOverrides).length > 0 ? { config: configOverrides } : {}),
         ...(isWork ? { deniedCommandPrefixes: workDeniedCommands } : {}),
       },
+      ...(attachMcp && ctx.hq2Mcp?.onDriverRetired
+        ? { onDriverRetired: ctx.hq2Mcp.onDriverRetired }
+        : {}),
     };
   }
 

@@ -34,6 +34,7 @@ export function getHq2Paths(home = getHq2Home()) {
     statePath: join(home, "state.json"),
     workspacePath: join(home, "workspace.json"),
     artifactsDir: join(home, "artifacts"),
+    pagesDir: join(home, "pages"),
     configPath: join(home, "config.json"),
     pidPath: join(home, "hq2d.pid"),
     logPath: join(home, "hq2d.log"),
