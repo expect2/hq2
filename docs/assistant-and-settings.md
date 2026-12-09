@@ -41,20 +41,54 @@ Open **Activity → NEEDS YOU** and select the assistant’s request. For code e
 
 ## Settings
 
-Press `S` in the sidebar, pick **Settings** at the bottom of the sidebar, or type `/settings`. Settings opens on Appearance.
+Press `S` in the sidebar, pick **Settings** at the bottom of the sidebar, or type `/settings` (or `/ranking` to jump straight to Point person). All hq2 settings live in one unified **Settings** menu — every setting configurable from the CLI is also editable directly inside `/settings`, staying in sync with CLI commands, precedence rules, and secret storage.
 
 | Section | What it holds |
 | --- | --- |
-| **Assistant** | Assistant harness, model and effort; hq2 Code Edits; hq2 Source Repo; Bug Report Repo; Default Harness for new agents |
+| **Assistant** | Assistant harness, model and effort; hq2 Code Edits; hq2 Source Repo; Bug Report Repo; Default Harness for new agents; Antigravity & Grok auto-approve; Custom callsign pool |
 | **Agent prompt** | Inspect any agent's full rendered system prompt, edit user/repo `agent-system-prompt.md` overrides, reset to default, or restart running agents to apply |
-| **Appearance** | Theme, mouse support, reduced motion |
-| **Board** | Vercel login, team scope, board name or URL, global or repo config |
-| **Teams** | Every team with its helper settings; `↵` opens that team's [Team settings](#team-settings) |
+| **Point person** | Criteria order, arbitrary model-family priority ordering (`←→` pick, `[` / `]` or `Shift+←→` move), small-model tokens, and live roster + active quota coverage preview |
+| **Quota** | Quota handling on/off, warning threshold %, reset buffer seconds, team `[quota]` notice toggle, auto-resume after reset |
+| **Notifications** | Push notifications on/off, macOS banner, per-agent rate limit, `ntfy` server, `ntfy` topic, write-only `ntfy` bearer token replacement, and per-agent allow/revoke toggles |
+| **Appearance** | Theme, mouse support, reduced motion, local analytics toggle, Review viewer surface (`viewer` / `browser` / default), and `ide2` binary path |
+| **Board** | Two tabs (`Ctrl+T`): **Connection** (Vercel login, team scope, board name or URL, global or repo config) and **Routing & Sync** (Board polling interval, chatter limit, paired external human IDs/handles & trusted sync principals, Slack-synced channels) |
+| **Teams** | Every team (`↵` opens [Team settings](#team-settings)) and every group chat (`←→` cycles manual point person override) |
 | **Templates** | Cooperation templates (added into system prompt) and system templates grouped by Agent System Prompt, Messages Sent to Agents, and Board Notices |
-| **Plugins** | Installed plugins |
+| **Plugins** | Two tabs (`Ctrl+T`): **Installed** (install/enable/disable/remove plugins) and **Approvals & Slack** (plugin approvals live switch, team allowlist, and Slack paired user ID, daily digest time, and Slack ↔ Board channel mappings when the Slack plugin is enabled) |
 | **Hosts** | Remote SSH hosts ([Remote SSH Hosts](./remote-hosts.md)) |
 
-Use `↑↓` and `↵` to open a section, `esc` to go back to the list, and `esc` again to close. Values that cycle change with `←→` (or `space` for on/off).
+Use `↑↓` and `↵` to open a section, `Ctrl+T` to switch sub-tabs inside **Board** and **Plugins**, `esc` to go back to the list, and `esc` again to close. Values that cycle change with `←→` (or `space` for on/off).
+
+### Complete Settings Inventory
+
+Every preference in hq2 is reachable in `/settings` and maps 1:1 to its CLI command, storage file, and precedence rules:
+
+| Preference | `/settings` Path | CLI Command | Save File & Precedence |
+| --- | --- | --- | --- |
+| Assistant harness, model, effort, code-edit policy, source repo, bug repo | **Assistant** | `hq2 assistant set-harness` / `hq2 config` | `~/.hq2/config.json` (global, operator-only) |
+| Default harness for new agents | **Assistant → Default Harness** | `hq2 config` (`defaultHarness`) | `~/.hq2/config.json` (global) |
+| Antigravity & Grok auto-approve hq2 MCP tools (global) | **Assistant → Antigravity & Grok** | `hq2 config` (`agyAutoApproveHq2Tools`) | `~/.hq2/config.json` (global; overridden per-team in Team Settings) |
+| Custom callsign pool | **Assistant → Custom Callsigns** | `hq2 config` (`callsigns`) | `~/.hq2/config.json` (global; empty reverts to built-in 73-name pool) |
+| Agent system prompt template | **Agent prompt** | `hq2 prompt edit` / `hq2 prompt reset` | `<repo>/.hq2/templates/system/agent-system-prompt.md` > `~/.hq2/templates/system/agent-system-prompt.md` > built-in |
+| Point-person ranking (criteria, arbitrary family order, small-model tokens) | **Point person** (`/ranking`) | Workspace RPC `workspace.updatePointPersonRanking` | `~/.hq2/workspace.json` (per-conversation manual override always wins) |
+| Quota handling, warning %, reset buffer, team notice, auto-resume | **Quota** | `hq2 quota` / `~/.hq2/config.json` (`quota.*`) | `~/.hq2/config.json` (global) |
+| Notifications enabled, macOS banner, max/hr, `ntfy` server/topic, write-only `ntfy` token | **Notifications** | `hq2 notify setup` (`--server`, `--topic`, `--token`, `--max-per-hour`, `--no-macos`) | `~/.hq2/config.json` (global; token is write-only in UI, never echoed) |
+| Per-agent push notification allow/revoke | **Notifications → Agent allowlist** | `hq2 notify allow <agent>` / `hq2 notify revoke <agent>` | `~/.hq2/state.json` (per-session) |
+| Theme, mouse support, reduced motion | **Appearance** | Env: `HQ2_THEME`, `HQ2_MOUSE`, `HQ2_REDUCED_MOTION` | Env > `~/.hq2/tui.json` (client-local, never sent to `hq2d`) |
+| Local-only analytics | **Appearance → Local analytics** | `hq2 analytics on` / `off` (`HQ2_ANALYTICS`) | `HQ2_ANALYTICS` env > `~/.hq2/config.json` |
+| Review viewer surface (`viewer` / `browser` / default) | **Appearance → Review viewer** | `hq2 config viewer-surface` (`HQ2_VIEWER_SURFACE`) | `HQ2_VIEWER_SURFACE` env > `~/.config/hq2/viewer.json` (blocked in Preview mode) |
+| `ide2` binary path | **Appearance → ide2 binary** | `hq2 config ide2-bin` (`HQ2_IDE2_BIN` / `IDE2_BIN`) | `HQ2_IDE2_BIN` / `IDE2_BIN` env > `~/.config/hq2/viewer.json` (blocked in Preview mode) |
+| Board connection (Vercel login, team scope, board name/URL) | **Board → Connection** | `hq2 board setup` / `hq2 board login` | `<repo>/.hq2/config.json` > `~/.hq2/config.json` |
+| Board polling interval & chatter limit | **Board → Routing & Sync** | `~/.hq2/config.json` (`board.pollIntervalMs`, `chatterLimit.*`) | `~/.hq2/config.json` (global; live-reloaded by `boardRouter`) |
+| Paired external humans (`<principal>::<actor>`) & trusted sync principals | **Board → Routing & Sync** | `hq2 config paired-humans` | `~/.hq2/config.json` (global, operator-only) |
+| Slack-synced Board channels | **Board → Routing & Sync** | `hq2 config slack-channels` | `~/.hq2/config.json` (global, operator-only) |
+| Team helpers, effort, per-harness helper models, agy/grok override, manual point person, cooperation mode, team context | **Teams → `<team>`** (`/team-settings`) | `hq2 team settings`, `hq2 team mode`, `hq2 team context`, `workspace.setPointPerson` | `~/.hq2/state.json` + `~/.hq2/workspace.json` |
+| Group chat manual point person | **Teams → `group · <name>`** | `workspace.setPointPerson` | `~/.hq2/workspace.json` |
+| Cooperation & system templates | **Templates** | `hq2 template edit` / `reset` | `<repo>/.hq2/templates/` > `~/.hq2/templates/` > built-in |
+| Installed plugins (install, enable/disable, remove) | **Plugins → Installed** | `hq2 plugin install` / `enable` / `disable` / `remove` | `~/.hq2/plugins/lock.json` |
+| Plugin / phone approvals switch & team allowlist | **Plugins → Approvals & Slack** | `hq2 config plugin-approvals` | `~/.hq2/config.json` (global, operator-only) |
+| Slack plugin paired user, daily digest, channel mappings | **Plugins → Approvals & Slack** | `hq2 x slack setup` / `hq2 x slack channels add\|remove` | Plugin storage (`~/.hq2/plugins/storage/slack.json`, `0600`); bot/app tokens stay in Keychain/`0600` secret store |
+| Remote SSH hosts | **Hosts** | `hq2 host add` / `remove` | `~/.hq2/config.json` (`hosts`) |
 
 ### Agent prompt
 
@@ -87,6 +121,9 @@ Each row in Settings → Teams shows the team's helpers per agent, helper effort
 - **Helpers per agent** — how many open helpers each agent in the team may keep at once (`default (10)`, configurable from `1` to `20`).
 - **Helper default effort** — default reasoning effort for new helpers (`inherit (owner)` or `low` / `medium` / `high` / `xhigh` / `max`).
 - **Helper model (`<harness>`)** — optional per-harness default model for new helpers (one row per harness in the team; leave empty to inherit the owner's model).
+- **Manual point person** — pin a specific team member as point person or choose `auto (ranking)`.
+- **Cooperation mode** — choose a team cooperation template (`jam`, `delivery`, `spotlight`, etc.) or `none`.
+- **Team context** — shared team instructions injected into every member's system prompt.
 
 Helpers can never run `hq2 spawn` themselves. Keys: `↑↓ move  ←→ toggle  ↵ save  esc cancel`.
 
@@ -127,15 +164,15 @@ While one is set, Settings shows that value as `pinned by HQ2_…` and won't cha
 
 When a harness nears or hits its usage limit, hq2 tells the team instead of letting the agent stall.
 
-- At 90% use, hq2 posts a `[quota warning]` notice in the team.
-- When the limit is hit, the agent shows as `out of quota`. hq2 posts a `[quota]` notice with the reset time and suggests teammates who can take over. After the reset, hq2 wakes the agent again.
+- At the configured warning threshold (default `90%`), hq2 posts a `[quota warning]` notice in the team without shifting point-person coverage.
+- When the limit is hit, the agent shows as `out of quota`. If it was the team's point person, the next ranked available teammate covers automatically (shown as `point person · covering` in Members and `<cover> answers · covering for <designated>` in the composer), and hq2 includes a one-line handoff note in the deduplicated `[quota]` notice. If every running teammate is unavailable, unaddressed messages are held durably across restarts until a member recovers. After the reset, hq2 probes recovery and restores the original point person once confirmed.
 
 ```bash
 hq2 quota                        # current limits, reset times and waiting agents
 hq2 quota clear claude           # clear a limit now and resume its agents (--no-resume to skip)
 ```
 
-The `quota` block in `~/.hq2/config.json` can turn this off or change it: `enabled`, `warningThresholdPct`, `resetBufferSeconds`, `notifyTeamChannel`, `autoResumeOnReset`.
+All five quota preferences (`enabled`, `warningThresholdPct`, `resetBufferSeconds`, `notifyTeamChannel`, `autoResumeOnReset`) are editable in **Settings → Quota** and saved to `~/.hq2/config.json`.
 
 ---
 

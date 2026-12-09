@@ -390,6 +390,8 @@ export class Hq2Daemon {
   >();
   /** Tracks last effective point-person session ID per conversation to emit at most one transition notice per handoff. */
   private readonly lastEffectivePointPersonByConv = new Map<string, string>();
+  /** Prevents overlapping reconcile passes from double-sending a held role message while delivery is awaiting ack. */
+  private readonly inFlightHeldMessageKeys = new Set<string>();
   private roleReconcileInFlight = false;
   private roleReconcilePending = false;
   private readonly preToolUseSince = new Map<string, number>();
@@ -1729,6 +1731,12 @@ export class Hq2Daemon {
         ntfyTopic: this.config.notifications?.ntfy?.topic,
         hasToken: Boolean(this.config.notifications?.ntfy?.token),
       },
+      boardPollIntervalMs: this.config.board?.pollIntervalMs ?? 2_000,
+      chatterLimit: {
+        maxWakeups: this.config.chatterLimit?.maxWakeups ?? 8,
+        windowMs: this.config.chatterLimit?.windowMs ?? 5 * 60_000,
+      },
+      ...(this.config.callsigns?.length ? { callsigns: [...this.config.callsigns] } : {}),
       workspace: this.workspaceStore.getSnapshotState(),
       artifacts: this.getMergedArtifacts(),
       previewMode: this.previewMode || undefined,
@@ -1850,6 +1858,7 @@ export class Hq2Daemon {
       harnessQuotas: this.getMergedHarnessQuotas(),
       probingQuotaKeys: this.getMergedProbingQuotaKeys(),
       disconnectedHosts: this.getDisconnectedHostAliases(),
+      deferRoleRoutingToHub: this.hostAlias !== "local",
       assistantSession: this.getAssistantSession(),
       onAmbiguousMention: (text) => this.broadcast({ type: "notice", level: "warn", text }),
       onGuestReinvited: (threadId, profile) => {
@@ -2286,14 +2295,19 @@ export class Hq2Daemon {
           const target = details.effective;
           if (!target) continue;
 
-          while (heldList.length > 0) {
+          let cursor = 0;
+          while (cursor < heldList.length) {
             // Re-check target eligibility before each item in case it changed mid-drain
             const liveDetails = this.resolvePointPersonForConversation(convId);
             const liveTarget = liveDetails.effective;
             if (!liveTarget) break;
 
-            const item = heldList[0]!;
+            const item = heldList[cursor]!;
             const key = this.roleAssignmentKey(convId, item.sourceMessageId);
+            if (this.inFlightHeldMessageKeys.has(key)) {
+              cursor += 1;
+              continue;
+            }
             const existing = this.state.roleMessageAssignments?.[key];
             if (
               existing?.status === "dispatched" ||
@@ -2301,13 +2315,21 @@ export class Hq2Daemon {
                 existing.sessionId !== liveTarget.id &&
                 this.isRoleAssigneeCurrentlyEligible(existing.sessionId))
             ) {
-              heldList.shift();
+              heldList.splice(cursor, 1);
               stateChanged = true;
               continue;
             }
 
-            heldList.shift();
-            stateChanged = true;
+            // Keep `item` durable in `unassignedRoleQueue[convId]` on disk alongside the
+            // `"reserved"` assignment until `sendWakeupToSession` acknowledges delivery/queueing!
+            const assignments = (this.state.roleMessageAssignments ??= {});
+            assignments[key] = {
+              sessionId: liveTarget.id,
+              status: "reserved",
+              updatedAt: new Date().toISOString(),
+            };
+            this.pruneRoleMessageAssignments();
+            this.inFlightHeldMessageKeys.add(key);
             this.saveState();
 
             const event: WakeupEvent = {
@@ -2332,22 +2354,44 @@ export class Hq2Daemon {
               roleConversationId: convId,
             };
 
-            let deliveredOrQueued = false;
+            let sendRes:
+              | {
+                  delivered: boolean;
+                  steered?: boolean;
+                  queued: boolean;
+                  rejected?: boolean;
+                  alreadyClaimed?: "delivering" | "delivered" | "queued";
+                }
+              | undefined;
             try {
-              const res = await this.sendWakeupToSession(liveTarget.id, event);
-              deliveredOrQueued = Boolean(
-                res.delivered || res.queued || res.alreadyClaimed || res.rejected,
-              );
+              sendRes = await this.sendWakeupToSession(liveTarget.id, event);
             } catch {
-              deliveredOrQueued = false;
+              sendRes = undefined;
+            } finally {
+              this.inFlightHeldMessageKeys.delete(key);
             }
 
-            if (!deliveredOrQueued) {
-              // Target became unavailable before accepting delivery — restore item in arrival order and retry next pass
-              heldList.unshift(item);
+            const accepted = Boolean(
+              sendRes &&
+                (sendRes.delivered || sendRes.queued || sendRes.alreadyClaimed || sendRes.rejected),
+            );
+            if (!accepted) {
+              // Target failed before accepting delivery — release reservation and keep item durable in queue
+              this.releaseRoleReservationIfUnstarted(liveTarget.id, event);
               this.saveState();
               break;
             }
+
+            // Delivery/queueing acknowledged: mark dispatched when delivered/rejected, then remove from held queue!
+            if (sendRes?.delivered || sendRes?.rejected || sendRes?.alreadyClaimed === "delivered") {
+              this.markRoleWakeupDispatched(liveTarget.id, event);
+            }
+            const idxToRemove = heldList.findIndex((h) => h.sourceMessageId === item.sourceMessageId);
+            if (idxToRemove >= 0) {
+              heldList.splice(idxToRemove, 1);
+            }
+            stateChanged = true;
+            this.saveState();
           }
 
           if (heldList.length === 0) {
@@ -4097,8 +4141,39 @@ export class Hq2Daemon {
         delete nextConfig.notifications;
       } else {
         const prevNotif = existingGlobal.notifications ?? {};
+        let nextNtfy = prevNotif.ntfy ? { ...prevNotif.ntfy } : undefined;
+        if (params.notifications.ntfy) {
+          const patch = params.notifications.ntfy;
+          const server =
+            patch.server !== undefined
+              ? patch.server?.trim()
+                ? normalizeNtfyServer(patch.server)
+                : undefined
+              : nextNtfy?.server;
+          const topic =
+            patch.topic !== undefined
+              ? patch.topic?.trim() || undefined
+              : nextNtfy?.topic;
+          // Write-only token semantics: undefined or "" leaves stored token intact; null clears it; non-empty updates it.
+          const token =
+            patch.token === null
+              ? undefined
+              : typeof patch.token === "string" && patch.token.trim()
+                ? patch.token.trim()
+                : nextNtfy?.token;
+          if (topic) {
+            nextNtfy = {
+              ...(server ? { server } : {}),
+              topic,
+              ...(token ? { token } : {}),
+            };
+          } else if (patch.topic !== undefined) {
+            nextNtfy = undefined;
+          }
+        }
         const mergedNotif = {
           ...prevNotif,
+          ...(nextNtfy ? { provider: "ntfy" as const, ntfy: nextNtfy } : {}),
           ...(params.notifications.enabled !== undefined
             ? { enabled: Boolean(params.notifications.enabled) }
             : {}),
@@ -4121,13 +4196,76 @@ export class Hq2Daemon {
               }
             : {}),
         };
+        if (!nextNtfy && params.notifications.ntfy?.topic !== undefined) {
+          delete mergedNotif.ntfy;
+          delete mergedNotif.provider;
+        }
         nextConfig.notifications = mergedNotif;
+      }
+    }
+
+    if (params.board !== undefined) {
+      if (params.board === null) {
+        if (nextConfig.board) delete nextConfig.board.pollIntervalMs;
+      } else if (params.board.pollIntervalMs !== undefined) {
+        const nextBoard = { ...(existingGlobal.board ?? {}) };
+        if (params.board.pollIntervalMs === null) {
+          delete nextBoard.pollIntervalMs;
+        } else {
+          nextBoard.pollIntervalMs = Math.max(
+            500,
+            Math.min(60_000, Math.round(Number(params.board.pollIntervalMs))),
+          );
+        }
+        nextConfig.board = nextBoard;
+      }
+    }
+
+    if (params.chatterLimit !== undefined) {
+      if (params.chatterLimit === null) {
+        delete nextConfig.chatterLimit;
+      } else {
+        const prevChatter = existingGlobal.chatterLimit ?? { maxWakeups: 8, windowMs: 5 * 60_000 };
+        nextConfig.chatterLimit = {
+          maxWakeups:
+            params.chatterLimit.maxWakeups !== undefined
+              ? Math.max(1, Math.min(100, Math.round(Number(params.chatterLimit.maxWakeups))))
+              : prevChatter.maxWakeups,
+          windowMs:
+            params.chatterLimit.windowMs !== undefined
+              ? Math.max(10_000, Math.min(3_600_000, Math.round(Number(params.chatterLimit.windowMs))))
+              : prevChatter.windowMs,
+        };
+      }
+    }
+
+    if (params.callsigns !== undefined) {
+      if (params.callsigns === null) {
+        delete nextConfig.callsigns;
+      } else {
+        const cleaned = [
+          ...new Set(
+            params.callsigns
+              .map((c) => sanitizeAgentName(String(c)))
+              .filter(Boolean),
+          ),
+        ];
+        if (cleaned.length === 0) {
+          delete nextConfig.callsigns;
+        } else {
+          nextConfig.callsigns = cleaned;
+        }
       }
     }
 
     saveGlobalHq2Config(nextConfig, this.hq2Home);
     this.config = loadHq2Config({ hq2Home: this.hq2Home });
     this.quotaManager.setConfig(this.config.quota);
+    this.boardRouter.setConfig(this.config.board);
+    this.boardRouter.setChatterLimit(
+      this.config.chatterLimit?.maxWakeups ?? 8,
+      this.config.chatterLimit?.windowMs ?? 5 * 60_000,
+    );
     if (!this.isAnalyticsEnabled()) {
       this.clearPendingAnalyticsState();
     }
@@ -9867,10 +10005,10 @@ export class Hq2Daemon {
         session.activeBoardThreadId = cleanThreadId;
         session.activeBoardThreadIds = activeThreadIds;
         session.activeBoardChannel = cleanChannel;
-        this.markRoleWakeupDispatched(session.id, effectiveEvent);
         await this.protocolManager.sendMessage(session, promptText, {
           source: { kind: "board", channel: ch, label: effectiveEvent.reason },
         });
+        this.markRoleWakeupDispatched(session.id, effectiveEvent);
         recordBoardWakeupObserved();
         this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
         this.saveState();
@@ -9884,20 +10022,20 @@ export class Hq2Daemon {
         session.activeBoardThreadId = cleanThreadId;
         session.activeBoardThreadIds = activeThreadIds;
         session.activeBoardChannel = cleanChannel;
-        this.markRoleWakeupDispatched(session.id, effectiveEvent);
         this.saveState();
         this.broadcast({ type: "session.updated", session });
         await this.protocolManager.sendMessage(session, promptText, {
           source: { kind: "board", channel: ch, label: effectiveEvent.reason },
         });
+        this.markRoleWakeupDispatched(session.id, effectiveEvent);
         recordBoardWakeupObserved();
         this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
         this.saveState();
         return { delivered: true, queued: false };
       }
 
-      this.markRoleWakeupDispatched(session.id, effectiveEvent);
       await this.tmux.sendText(session.tmuxSession, promptText, true);
+      this.markRoleWakeupDispatched(session.id, effectiveEvent);
       session.status = "working";
       session.statusDetail = `Wakeup: ${effectiveEvent.threadId}`;
       session.activeBoardThreadId = cleanThreadId;
@@ -14638,6 +14776,8 @@ export class Hq2Daemon {
         );
       case "session.setAutoApprove":
         return this.setSessionAutoApprove(String(p.target), Boolean(p.enabled));
+      case "session.setNotificationsAllowed":
+        return this.setNotificationsAllowed(String(p.target ?? ""), Boolean(p.allowed));
       case "session.queueManage":
         return this.manageSessionQueue(
           String(p.target),

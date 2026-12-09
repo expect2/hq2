@@ -151,6 +151,8 @@ function createTestDaemon(
     sentLog?: Array<{ session: string; text: string }>;
     boardPosts?: Array<{ channel: string; text: string }>;
     boardConfigured?: boolean;
+    tmux?: TmuxController;
+    hostAlias?: string;
   },
 ) {
   const boardPosts = opts?.boardPosts ?? [];
@@ -198,7 +200,8 @@ function createTestDaemon(
 
   const daemon = new Hq2Daemon({
     hq2Home: home,
-    tmux: makeFakeTmux(opts?.sentLog),
+    hostAlias: opts?.hostAlias,
+    tmux: opts?.tmux ?? makeFakeTmux(opts?.sentLog),
     boardRouter,
     enableBoardPolling: false,
     enablePlugins: false,
@@ -910,5 +913,219 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
     // Second reconcile causes zero extra deliveries
     await daemon.reconcileRoleAssignmentsAndHeldQueue();
     expect(sentLog).toHaveLength(1);
+  });
+
+  it("Regression A50#5: held role message stays durable on disk until delivery ack and recovers after mid-drain crash", async () => {
+    const home = makeTempHome();
+    const { team, fable, neon, astra } = makeTrio();
+    seedState(home, { teams: [team], sessions: [fable, neon, astra] });
+
+    let releaseSend!: () => void;
+    let sendStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      sendStarted = resolve;
+    });
+    const sendGate = new Promise<void>((resolve) => {
+      releaseSend = resolve;
+    });
+
+    const slowTmux = makeFakeTmux();
+    slowTmux.sendText = async () => {
+      sendStarted();
+      await sendGate;
+    };
+
+    const { daemon: daemon1 } = createTestDaemon(home, { tmux: slowTmux });
+    await daemon1.start({ listenSocket: false });
+
+    const futureReset = new Date(Date.now() + 60 * 60_000).toISOString();
+    await daemon1.handleSessionQuotaSignal(
+      fable.id,
+      { severity: "exhausted", harness: "claude", bucket: "fable", resetsAt: futureReset, message: "limit" },
+      {},
+    );
+    await daemon1.handleSessionQuotaSignal(
+      neon.id,
+      { severity: "exhausted", harness: "agy", resetsAt: futureReset, message: "limit" },
+      {},
+    );
+    await daemon1.handleSessionQuotaSignal(
+      astra.id,
+      { severity: "exhausted", harness: "codex", resetsAt: futureReset, message: "limit" },
+      {},
+    );
+
+    const convId = teamConversationId(team.id);
+    const msg: BoardMessage = {
+      id: "msg_crash_mid_drain",
+      channel: team.boardChannel,
+      text: "Must survive a crash mid-drain",
+      createdAt: new Date().toISOString(),
+      by: { handle: "meir" },
+    };
+    daemon1.boardRouter.evaluateWakeups(
+      [msg],
+      daemon1.getSnapshot().sessions,
+      daemon1.getSnapshot().teams,
+      Date.now(),
+      daemon1.buildWorkspaceRoutingContext(),
+    );
+    expect(daemon1.getHeldRoleQueue(convId).map((m) => m.sourceMessageId)).toEqual(["msg_crash_mid_drain"]);
+
+    // Recover Astra; drain starts and blocks inside tmux.sendText before acknowledgment.
+    const clearPromise = daemon1.clearHarnessQuota("codex", "local", { resume: false });
+    await startedPromise;
+
+    // Inspect disk state while delivery is still unacknowledged: held message MUST still be durable!
+    const midCrashDisk = JSON.parse(readFileSync(join(home, "state.json"), "utf8")) as Hq2DaemonState;
+    expect(midCrashDisk.unassignedRoleQueue?.[convId]?.map((m) => m.sourceMessageId)).toEqual([
+      "msg_crash_mid_drain",
+    ]);
+
+    // Copy disk state into a fresh home simulating an abrupt crash right before ack
+    const crashedHome = makeTempHome("hq2-crash-copy-");
+    writeFileSync(join(crashedHome, "state.json"), JSON.stringify(midCrashDisk, null, 2), "utf8");
+
+    // Unblock daemon1 so cleanup finishes cleanly
+    releaseSend();
+    await clearPromise;
+
+    // Boot fresh daemon2 from the pre-ack crash snapshot -> drains once to Astra!
+    const sentLog2: Array<{ session: string; text: string }> = [];
+    const { daemon: daemon2 } = createTestDaemon(crashedHome, { sentLog: sentLog2 });
+    await daemon2.start({ listenSocket: false });
+
+    expect(sentLog2).toHaveLength(1);
+    expect(sentLog2[0]!.session).toBe(astra.tmuxSession);
+    expect(sentLog2[0]!.text).toContain("Must survive a crash mid-drain");
+    expect(daemon2.getHeldRoleQueue(convId)).toHaveLength(0);
+  });
+
+  it("Regression A50#6: pre-acceptance protocol transport failure rolls back reservation so retry succeeds", async () => {
+    const home = makeTempHome();
+    const { team, fable, neon } = makeTrio();
+    const protoFable: AgentSession = { ...fable, runtimeMode: "protocol", status: "completed" };
+    const protoNeon: AgentSession = { ...neon, runtimeMode: "protocol", status: "completed" };
+    seedState(home, { teams: [team], sessions: [protoFable, protoNeon] });
+
+    const { daemon } = createTestDaemon(home);
+    await daemon.start({ listenSocket: false });
+
+    const calls: string[] = [];
+    let shouldFail = true;
+    const protoMgr = (daemon as unknown as {
+      protocolManager: {
+        isBusy: (id: string) => boolean;
+        isDraining: (id: string) => boolean;
+        sendMessage: (session: AgentSession, prompt: string) => Promise<void>;
+      };
+    }).protocolManager;
+    protoMgr.isBusy = () => false;
+    protoMgr.isDraining = () => false;
+    protoMgr.sendMessage = async (_session: AgentSession, prompt: string) => {
+      calls.push(prompt);
+      if (shouldFail) {
+        shouldFail = false;
+        throw new Error("transport disconnected before accept");
+      }
+    };
+
+    const convId = teamConversationId(team.id);
+    const event = {
+      id: "wake_retry_proto_1",
+      channel: team.boardChannel,
+      threadId: "msg_retry_proto_1",
+      messageId: "msg_retry_proto_1",
+      author: "meir",
+      summary: "Retryable prompt",
+      reason: "human_reply" as const,
+      isHuman: true,
+      addressedToRole: true,
+      roleConversationId: convId,
+      receivedAt: new Date().toISOString(),
+    };
+
+    // First attempt fails before transport acceptance -> must throw & NOT stick as dispatched
+    await expect(daemon.sendWakeupToSession(protoFable.id, event)).rejects.toThrow(
+      /transport disconnected before accept/i,
+    );
+    expect(calls).toHaveLength(1);
+
+    // Retry with same sourceMessageId succeeds!
+    const retryRes = await daemon.sendWakeupToSession(protoFable.id, event);
+    expect(retryRes.delivered).toBe(true);
+    expect(calls).toHaveLength(2);
+
+    // Third attempt after acceptance is rejected as already claimed (no duplicate!)
+    const dupRes = await daemon.sendWakeupToSession(protoFable.id, event);
+    expect(dupRes.delivered).toBe(false);
+    expect(dupRes.alreadyClaimed).toBe("delivered");
+    expect(calls).toHaveLength(2);
+  });
+
+  it("Regression A50#7: split-host remote daemon defers unaddressed role routing to hub while preserving explicit mentions", async () => {
+    const hubHome = makeTempHome("hq2-hub-");
+    const remoteHome = makeTempHome("hq2-remote-");
+    const { team, fable, neon } = makeTrio();
+    const remoteNeon: AgentSession = { ...neon, host: "builder", status: "completed" };
+
+    seedState(hubHome, { teams: [team], sessions: [fable] });
+    seedState(remoteHome, { teams: [team], sessions: [remoteNeon] });
+
+    const { daemon: hubDaemon } = createTestDaemon(hubHome, { hostAlias: "local" });
+    const { daemon: remoteDaemon } = createTestDaemon(remoteHome, { hostAlias: "builder" });
+    await hubDaemon.start({ listenSocket: false });
+    await remoteDaemon.start({ listenSocket: false });
+
+    // 1. Remote daemon defers unaddressed team post to hub (zero local wakeups, zero local held queue)
+    const unaddressed: BoardMessage = {
+      id: "msg_split_unaddressed",
+      channel: team.boardChannel,
+      text: "Who owns this split-host task?",
+      createdAt: new Date().toISOString(),
+      by: { handle: "meir" },
+    };
+    const remoteCtx = remoteDaemon.buildWorkspaceRoutingContext();
+    expect(remoteCtx.deferRoleRoutingToHub).toBe(true);
+    const remoteWakeups = remoteDaemon.boardRouter.evaluateWakeups(
+      [unaddressed],
+      remoteDaemon.getSnapshot().sessions,
+      remoteDaemon.getSnapshot().teams,
+      Date.now(),
+      remoteCtx,
+    );
+    expect(remoteWakeups).toHaveLength(0);
+    expect(remoteDaemon.getHeldRoleQueue(teamConversationId(team.id))).toHaveLength(0);
+
+    // 2. Hub evaluates merged sessions (local + remote) and chooses ONE single assignee
+    const hubCtx = hubDaemon.buildWorkspaceRoutingContext();
+    expect(hubCtx.deferRoleRoutingToHub).toBe(false);
+    const hubWakeups = hubDaemon.boardRouter.evaluateWakeups(
+      [unaddressed],
+      [...hubDaemon.getSnapshot().sessions, remoteNeon],
+      hubDaemon.getSnapshot().teams,
+      Date.now(),
+      hubCtx,
+    );
+    expect(hubWakeups).toHaveLength(1);
+    expect(hubWakeups[0]!.sessionId).toBe(fable.id);
+
+    // 3. Explicit @mention on remote daemon still routes locally to remoteNeon!
+    const explicitRemote: BoardMessage = {
+      id: "msg_split_mention",
+      channel: team.boardChannel,
+      text: "@neon please check builder disk space",
+      createdAt: new Date().toISOString(),
+      by: { handle: "meir" },
+    };
+    const remoteMentionWakeups = remoteDaemon.boardRouter.evaluateWakeups(
+      [explicitRemote],
+      remoteDaemon.getSnapshot().sessions,
+      remoteDaemon.getSnapshot().teams,
+      Date.now(),
+      remoteCtx,
+    );
+    expect(remoteMentionWakeups).toHaveLength(1);
+    expect(remoteMentionWakeups[0]!.sessionId).toBe(remoteNeon.id);
   });
 });

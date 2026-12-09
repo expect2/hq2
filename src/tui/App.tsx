@@ -215,6 +215,21 @@ export interface Hq2TuiBackend {
   setPluginApprovals?(
     params: import("../shared/protocol.js").SetPluginApprovalsParams,
   ): Promise<import("../shared/protocol.js").PluginApprovalConfig>;
+  setPairedHumans?(
+    params: import("../shared/protocol.js").SetPairedHumansParams,
+  ): Promise<{ actorIds: string[]; handles: string[]; trustedPrincipals: string[] }>;
+  setSlackSyncedChannels?(
+    params: import("../shared/protocol.js").SetSlackSyncedChannelsParams,
+  ): Promise<{ channels: string[] }>;
+  setNotificationsAllowed?(
+    target: string,
+    allowed: boolean,
+  ): Promise<{ updatedSessions: Array<{ id: string; label: string }>; allowed: boolean }>;
+  runPluginCli?(
+    subcommand: string,
+    args: string[],
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }>;
+  setPointPerson?(conversationId: string, sessionId: string | null): Promise<void>;
   updatePointPersonRanking?(
     patch: Partial<import("../shared/workspace.js").PointPersonRankingConfig>,
   ): Promise<import("../shared/workspace.js").PointPersonRankingConfig>;

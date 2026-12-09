@@ -55,6 +55,8 @@ export interface WorkspaceRoutingContext {
   probingQuotaKeys?: ReadonlySet<string> | readonly string[];
   /** Remote host aliases currently disconnected/offline. */
   disconnectedHosts?: ReadonlySet<string>;
+  /** True on non-hub remote daemons: defer unaddressed team/group role routing to the hub so split teams have one authority. */
+  deferRoleRoutingToHub?: boolean;
   assistantSession?: AgentSession;
   onAmbiguousMention?: (message: string) => void;
   onGuestReinvited?: (threadId: string, profile: string) => void;
@@ -275,9 +277,9 @@ export class BoardRouter {
   private readonly directHttp: DirectBoardHttpClient;
   private readonly tokenProvider: () => string | undefined;
   private readonly useDirectHttp: boolean;
-  private readonly chatterMaxWakeups: number;
-  private readonly chatterWindowMs: number;
-  private readonly pollIntervalMs: number;
+  private chatterMaxWakeups: number;
+  private chatterWindowMs: number;
+  private pollIntervalMs: number;
   private readonly threadListCacheMs: number;
   private readonly threadListCache = new Map<string, { at: number; result: BoardThreadSummary[] }>();
   private readonly threadListInFlight = new Map<string, Promise<BoardThreadSummary[]>>();
@@ -317,6 +319,9 @@ export class BoardRouter {
     const prevTarget = resolveBoardTarget(this.boardConfig);
     const nextTarget = resolveBoardTarget(boardConfig);
     this.boardConfig = boardConfig;
+    if (boardConfig?.pollIntervalMs !== undefined && Number.isFinite(boardConfig.pollIntervalMs)) {
+      this.pollIntervalMs = Math.max(500, Math.round(boardConfig.pollIntervalMs));
+    }
     if (cwd) this.cwd = cwd;
     if (
       prevTarget.flagsString !== nextTarget.flagsString ||
@@ -332,6 +337,15 @@ export class BoardRouter {
       this.cursor = undefined;
       this.lastMessageAtMs = 0;
       this.lastFullSyncAtMs = 0;
+    }
+  }
+
+  setChatterLimit(maxWakeups?: number, windowMs?: number): void {
+    if (maxWakeups !== undefined && Number.isFinite(maxWakeups)) {
+      this.chatterMaxWakeups = Math.max(1, Math.round(maxWakeups));
+    }
+    if (windowMs !== undefined && Number.isFinite(windowMs)) {
+      this.chatterWindowMs = Math.max(10_000, Math.round(windowMs));
     }
   }
 
@@ -1536,6 +1550,9 @@ export class BoardRouter {
         }
 
         if (resolved.mode === "waiting_point_person" && convId) {
+          if (workspace.deferRoleRoutingToHub) {
+            continue;
+          }
           const author = msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "human";
           const trimmedText = msg.text.trim();
           workspace.onWaitingRoleMessage?.({
@@ -1557,6 +1574,9 @@ export class BoardRouter {
         const reason: WakeupEvent["reason"] =
           resolved.mode === "mention" || resolved.mode === "all" ? "mention" : "human_reply";
         const isRoleAddressed = resolved.mode === "point_person" && Boolean(convId);
+        if (isRoleAddressed && workspace.deferRoleRoutingToHub) {
+          continue;
+        }
         for (const targetSession of resolved.recipients) {
           const event = makeEvent(reason);
           if (isRoleAddressed && convId) {

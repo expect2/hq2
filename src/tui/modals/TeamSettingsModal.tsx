@@ -6,6 +6,7 @@ import {
   EFFORT_LEVELS,
   MAX_MAX_HELPERS_PER_AGENT,
   MIN_MAX_HELPERS_PER_AGENT,
+  type AgentSession,
   type EphemeralEffortSetting,
   type HarnessId,
   type Team,
@@ -33,6 +34,15 @@ export interface TeamSettingsModalProps {
   activeHelpersCount?: number;
   /** Effective global setting for Antigravity hq2 MCP tool auto-approval (default: true). */
   globalAgyAutoApproveHq2Tools?: boolean;
+  /** Persistent team members (enables manual point person selector when `onSetPointPerson` is provided). */
+  teamMembers?: AgentSession[];
+  /** Current manual point person override session ID for this team (undefined = auto ranking). */
+  pointPersonOverrideId?: string;
+  /** Available cooperation-model template names (enables cooperation mode selector). */
+  availableTemplates?: string[];
+  onSetPointPerson?(sessionId: string | null): Promise<void>;
+  onUpdateTeamTemplate?(templateName: string | null): Promise<void>;
+  onUpdateTeamContext?(context: string): Promise<void>;
   onSave(params: UpdateTeamSettingsParams): Promise<void>;
   onClose(): void;
 }
@@ -151,8 +161,60 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
   const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Optional trailing fields (always placed AFTER `harnesses` so existing indices 0..4+harnesses never shift).
+  const hasPointPersonField = Boolean(props.onSetPointPerson);
+  const pointPersonChoices = useMemo<Array<{ id: string | null; label: string }>>(() => {
+    const members = props.teamMembers ?? [];
+    return [
+      { id: null, label: "auto (ranking)" },
+      ...members.map((m) => ({ id: m.id, label: m.name })),
+    ];
+  }, [props.teamMembers]);
+  const initPpIdx = Math.max(
+    0,
+    pointPersonChoices.findIndex((c) => c.id === (props.pointPersonOverrideId ?? null)),
+  );
+  const [ppIdx, setPpIdx] = useState(initPpIdx);
+  const ppIdxRef = useRef(initPpIdx);
+
+  const hasTemplateField = Boolean(props.onUpdateTeamTemplate);
+  const templateChoices = useMemo<Array<string | null>>(() => {
+    const names = Array.from(
+      new Set([
+        ...(props.availableTemplates ?? []),
+        ...(props.team.templateName ? [props.team.templateName] : []),
+      ]),
+    );
+    return [null, ...names];
+  }, [props.availableTemplates, props.team.templateName]);
+  const initTmplIdx = Math.max(
+    0,
+    templateChoices.indexOf(props.team.templateName ?? null),
+  );
+  const [tmplIdx, setTmplIdx] = useState(initTmplIdx);
+  const tmplIdxRef = useRef(initTmplIdx);
+
+  const hasContextField = Boolean(props.onUpdateTeamContext);
+  const [contextText, setContextText] = useState(props.team.context ?? "");
+  const contextTextRef = useRef(props.team.context ?? "");
+  const contextInputRef = useRef<InputRenderable | null>(null);
+  const getLiveContextText = () =>
+    contextInputRef.current && !contextInputRef.current.isDestroyed && contextInputRef.current.focused
+      ? contextInputRef.current.value
+      : contextTextRef.current;
+
   const cyclerCount = 5;
-  const fieldCount = cyclerCount + harnesses.length;
+  const ppRowIdx = hasPointPersonField ? cyclerCount + harnesses.length : -1;
+  const tmplRowIdx = hasTemplateField ? cyclerCount + harnesses.length + (hasPointPersonField ? 1 : 0) : -1;
+  const contextRowIdx = hasContextField
+    ? cyclerCount + harnesses.length + (hasPointPersonField ? 1 : 0) + (hasTemplateField ? 1 : 0)
+    : -1;
+  const fieldCount =
+    cyclerCount +
+    harnesses.length +
+    (hasPointPersonField ? 1 : 0) +
+    (hasTemplateField ? 1 : 0) +
+    (hasContextField ? 1 : 0);
 
   const moveFocus = (next: number) => {
     const norm = ((next % fieldCount) + fieldCount) % fieldCount;
@@ -190,8 +252,27 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
     setAgyIdx(norm);
   };
 
+  const cyclePointPerson = (delta: number) => {
+    const n = pointPersonChoices.length;
+    if (n === 0) return;
+    const norm = ((ppIdxRef.current + delta) % n + n) % n;
+    ppIdxRef.current = norm;
+    setPpIdx(norm);
+  };
+
+  const cycleTemplate = (delta: number) => {
+    const n = templateChoices.length;
+    if (n === 0) return;
+    const norm = ((tmplIdxRef.current + delta) % n + n) % n;
+    tmplIdxRef.current = norm;
+    setTmplIdx(norm);
+  };
+
   useKeyboard((key) => {
-    const onTextRow = focusedRef.current >= cyclerCount;
+    const f = focusedRef.current;
+    const isHarnessInput = f >= cyclerCount && f < cyclerCount + harnesses.length;
+    const isContextInput = hasContextField && f === contextRowIdx;
+    const onTextRow = isHarnessInput || isContextInput;
     if (key.name === "escape") {
       key.preventDefault();
       props.onClose();
@@ -199,31 +280,49 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
     }
     if (key.name === "up" || (!onTextRow && key.sequence === "k")) {
       key.preventDefault();
-      moveFocus(focusedRef.current - 1);
+      moveFocus(f - 1);
       return;
     }
     if (key.name === "down" || key.name === "tab" || (!onTextRow && key.sequence === "j")) {
       key.preventDefault();
-      moveFocus(focusedRef.current + 1);
+      moveFocus(f + 1);
       return;
     }
     if (!onTextRow && key.name === "left") {
       key.preventDefault();
-      if (focusedRef.current === 0) cycleSub(-1);
-      else if (focusedRef.current === 1) cycleEph(-1);
-      else if (focusedRef.current === 2) cycleMax(-1);
-      else if (focusedRef.current === 3) cycleEff(-1);
-      else cycleAgy(-1);
+      if (f === 0) cycleSub(-1);
+      else if (f === 1) cycleEph(-1);
+      else if (f === 2) cycleMax(-1);
+      else if (f === 3) cycleEff(-1);
+      else if (f === 4) cycleAgy(-1);
+      else if (hasPointPersonField && f === ppRowIdx) cyclePointPerson(-1);
+      else if (hasTemplateField && f === tmplRowIdx) cycleTemplate(-1);
       return;
     }
     if (!onTextRow && (key.name === "right" || key.name === "space")) {
       key.preventDefault();
-      if (focusedRef.current === 0) cycleSub(1);
-      else if (focusedRef.current === 1) cycleEph(1);
-      else if (focusedRef.current === 2) cycleMax(1);
-      else if (focusedRef.current === 3) cycleEff(1);
-      else cycleAgy(1);
+      if (f === 0) cycleSub(1);
+      else if (f === 1) cycleEph(1);
+      else if (f === 2) cycleMax(1);
+      else if (f === 3) cycleEff(1);
+      else if (f === 4) cycleAgy(1);
+      else if (hasPointPersonField && f === ppRowIdx) cyclePointPerson(1);
+      else if (hasTemplateField && f === tmplRowIdx) cycleTemplate(1);
       return;
+    }
+    if (isContextInput && !contextInputRef.current?.focused) {
+      if (key.name === "backspace") {
+        const next = getLiveContextText().slice(0, -1);
+        contextTextRef.current = next;
+        setContextText(next);
+        return;
+      }
+      if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta && key.name !== "return" && key.name !== "kpenter") {
+        const next = `${getLiveContextText()}${key.sequence}`;
+        contextTextRef.current = next;
+        setContextText(next);
+        return;
+      }
     }
     if ((key.name === "return" || key.name === "kpenter") && !submittingRef.current) {
       key.preventDefault();
@@ -243,8 +342,15 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
         const raw = (modelValuesRef.current[h] ?? "").trim();
         ephemeralModels[h] = raw ? raw : null;
       }
-      void props
-        .onSave({
+      const nextPointPersonId = pointPersonChoices[ppIdxRef.current]?.id ?? null;
+      const prevPointPersonId = props.pointPersonOverrideId ?? null;
+      const nextTemplateName = templateChoices[tmplIdxRef.current] ?? null;
+      const prevTemplateName = props.team.templateName ?? null;
+      const nextContext = getLiveContextText().trim();
+      const prevContext = (props.team.context ?? "").trim();
+
+      const run = async () => {
+        await props.onSave({
           target: props.team.id,
           subagents,
           ephemeralSubagents,
@@ -252,7 +358,19 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
           ephemeralEffort,
           ...(includeAgy ? { agyAutoApproveHq2Tools } : {}),
           ...(harnesses.length > 0 ? { ephemeralModels } : {}),
-        })
+        });
+        if (props.onSetPointPerson && nextPointPersonId !== prevPointPersonId) {
+          await props.onSetPointPerson(nextPointPersonId);
+        }
+        if (props.onUpdateTeamTemplate && nextTemplateName !== prevTemplateName) {
+          await props.onUpdateTeamTemplate(nextTemplateName);
+        }
+        if (props.onUpdateTeamContext && nextContext !== prevContext) {
+          await props.onUpdateTeamContext(nextContext);
+        }
+      };
+
+      void run()
         .then(() => props.onClose())
         .catch((err) => {
           submittingRef.current = false;
@@ -345,6 +463,39 @@ export function TeamSettingsModal(props: TeamSettingsModalProps) {
           width={innerW}
         />
       )}
+
+      {hasPointPersonField ? (
+        <FieldRow label="Manual point person" labelWidth={labelW} focused={focused === ppRowIdx}>
+          <CycleValue
+            value={pointPersonChoices[ppIdx]?.label ?? "auto (ranking)"}
+            focused={focused === ppRowIdx}
+            width={valueW}
+          />
+        </FieldRow>
+      ) : null}
+      {hasTemplateField ? (
+        <FieldRow label="Cooperation mode" labelWidth={labelW} focused={focused === tmplRowIdx}>
+          <CycleValue
+            value={templateChoices[tmplIdx] ?? "none"}
+            focused={focused === tmplRowIdx}
+            width={valueW}
+          />
+        </FieldRow>
+      ) : null}
+      {hasContextField ? (
+        <InputFieldRow
+          label="Team context"
+          labelWidth={labelW}
+          focused={focused === contextRowIdx}
+          value={contextText}
+          onChange={(next) => {
+            contextTextRef.current = next;
+            setContextText(next);
+          }}
+          placeholder="(shared team instructions)"
+          inputRef={contextInputRef}
+        />
+      ) : null}
 
       <Note
         text="Board replies, posts, messages and artifacts by Antigravity & Grok. Everything else still asks."

@@ -868,10 +868,25 @@ export interface UpdateHq2ConfigParams {
   notifications?: {
     enabled?: boolean;
     macosBanner?: boolean;
+    ntfy?: {
+      server?: string | null;
+      topic?: string | null;
+      /** Write-only replacement token: undefined or "" leaves stored token intact; null clears it; non-empty updates it. */
+      token?: string | null;
+    };
     rateLimit?: {
       maxPerHour?: number;
     };
   } | null;
+  board?: {
+    pollIntervalMs?: number | null;
+  } | null;
+  chatterLimit?: {
+    maxWakeups?: number;
+    windowMs?: number;
+  } | null;
+  /** Custom agent callsign pool (null or empty array resets to the built-in 73-name pool). */
+  callsigns?: string[] | null;
 }
 
 export interface RosterPresetMember {
@@ -1051,6 +1066,15 @@ export interface DaemonSnapshot {
     ntfyTopic?: string;
     hasToken?: boolean;
   };
+  /** Effective Board polling interval in ms (default 2000). */
+  boardPollIntervalMs?: number;
+  /** Effective Board anti-loop chatter limit (default 8 wakeups per 300000ms). */
+  chatterLimit?: {
+    maxWakeups: number;
+    windowMs: number;
+  };
+  /** Custom callsign pool when configured in config.json. */
+  callsigns?: string[];
   defaultHarness?: HarnessId;
   /** Operator-configured `ide2` binary path from daemon launch settings (`--ide2-bin` or `HQ2_IDE2_BIN`), read-only. */
   ide2Bin?: string;

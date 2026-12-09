@@ -8583,16 +8583,14 @@ export function WorkspaceApp({
 
       {dialog?.kind === "team-settings" ? (() => {
         const liveTeam = snapshot.teams.find((t) => t.id === dialog.team.id) ?? dialog.team;
-        const teamHarnesses = Array.from(
-          new Set(
-            snapshot.sessions
-              .filter((s) => s.teamId === liveTeam.id && s.kind !== "work" && s.kind !== "assistant")
-              .map((s) => s.harness),
-          ),
+        const teamMembers = snapshot.sessions.filter(
+          (s) => s.teamId === liveTeam.id && s.kind !== "work" && s.kind !== "assistant",
         );
+        const teamHarnesses = Array.from(new Set(teamMembers.map((s) => s.harness)));
         const activeHelpersCount = snapshot.sessions.filter(
           (s) => s.kind === "work" && Boolean(s.work) && s.teamId === liveTeam.id && s.work!.state !== "done",
         ).length;
+        const teamConvId = teamConversationId(liveTeam.id);
         return (
           <Backdrop>
             <TeamSettingsModal
@@ -8600,6 +8598,33 @@ export function WorkspaceApp({
               teamHarnesses={teamHarnesses}
               activeHelpersCount={activeHelpersCount}
               globalAgyAutoApproveHq2Tools={snapshot.agyAutoApproveHq2Tools}
+              teamMembers={teamMembers}
+              pointPersonOverrideId={workspace.pointPersonByConversation[teamConvId]}
+              availableTemplates={templates.map((t) => t.name)}
+              onSetPointPerson={
+                backend.setPointPerson
+                  ? async (sessionId) => {
+                      dialogActedRef.current = true;
+                      await backend.setPointPerson!(teamConvId, sessionId);
+                    }
+                  : undefined
+              }
+              onUpdateTeamTemplate={
+                backend.updateTeamTemplate
+                  ? async (templateName) => {
+                      dialogActedRef.current = true;
+                      await backend.updateTeamTemplate!(liveTeam.id, templateName);
+                    }
+                  : undefined
+              }
+              onUpdateTeamContext={
+                backend.updateTeamContext
+                  ? async (context) => {
+                      dialogActedRef.current = true;
+                      await backend.updateTeamContext!(liveTeam.id, context);
+                    }
+                  : undefined
+              }
               onSave={async (params) => {
                 dialogActedRef.current = true;
                 if (!backend.updateTeamSettings) {
