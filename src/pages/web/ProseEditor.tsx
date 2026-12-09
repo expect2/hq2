@@ -45,6 +45,7 @@ export interface StructuredBlocksContextValue {
   actorId: string;
   canEdit: boolean;
   onAskRows: (tableId: string, rowIds: string[]) => void;
+  onCellDraftDirtyChange: (cellKey: string, dirty: boolean) => void;
   onRefreshPage: () => Promise<void>;
 }
 
@@ -74,6 +75,7 @@ function StructuredBlockNodeView(props: NodeViewProps): React.ReactElement {
           actorId={ctx.actorId}
           canEdit={ctx.canEdit}
           onAskRows={ctx.onAskRows}
+          onCellDraftDirtyChange={ctx.onCellDraftDirtyChange}
           onRefreshPage={ctx.onRefreshPage}
         />
       </NodeViewWrapper>

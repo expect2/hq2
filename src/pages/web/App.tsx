@@ -58,9 +58,17 @@ export function LivingPageApp({
   const shellRef = useRef<HTMLDivElement | null>(null);
   const topbarRef = useRef<HTMLElement | null>(null);
   const composerDirtyRef = useRef(false);
+  const activeCellDraftsRef = useRef<Set<string>>(new Set());
   const handleComposerDirtyChange = useCallback((dirty: boolean) => {
     composerDirtyRef.current = dirty;
     setHasUnsavedComposerDraft(dirty);
+  }, []);
+  const handleCellDraftDirtyChange = useCallback((cellKey: string, dirty: boolean) => {
+    if (dirty) {
+      activeCellDraftsRef.current.add(cellKey);
+    } else {
+      activeCellDraftsRef.current.delete(cellKey);
+    }
   }, []);
 
   // Keep --lp-topbar-h in sync with actual wrapped topbar height (critical at 420px Mac viewer width)
@@ -101,6 +109,7 @@ export function LivingPageApp({
       computePageDirtyState({
         pendingLocalUpdates: pendingLocalRef.current,
         hasUnsavedComposerDraft: composerDirtyRef.current,
+        activeCellDraftCount: activeCellDraftsRef.current.size,
         connectionState: connectionStateRef.current,
       });
     return () => {
@@ -337,9 +346,10 @@ export function LivingPageApp({
         setRailTab("asks");
         setDrawerOpen(true);
       },
+      onCellDraftDirtyChange: handleCellDraftDirtyChange,
       onRefreshPage: refreshPage,
     }),
-    [actorId, blocksById, canEdit, pageId, refreshPage, room.ydoc],
+    [actorId, blocksById, canEdit, handleCellDraftDirtyChange, pageId, refreshPage, room.ydoc],
   );
 
   const badge = connectionBadge(connectionState);

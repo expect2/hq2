@@ -24,6 +24,7 @@ interface TableBlockViewProps {
   actorId: string;
   canEdit: boolean;
   onAskRows: (tableId: string, rowIds: string[]) => void;
+  onCellDraftDirtyChange?: (cellKey: string, dirty: boolean) => void;
   onRefreshPage: () => Promise<void>;
 }
 
@@ -32,31 +33,49 @@ interface TableRowItem {
   row: TableRow;
 }
 
+interface CellCommitMeta {
+  baseVersion?: number;
+  baseUpdatedBy?: string;
+}
+
 interface EditableCellInputProps {
+  tableId: string;
   col: TableColumn;
   rowId: string;
-  rowIdx: number;
   colIdx: number;
-  value: unknown;
+  cell: TableCell | undefined;
   canEdit: boolean;
-  onCommit: (rowId: string, col: TableColumn, value: unknown) => void;
-  onPaste: (e: React.ClipboardEvent<HTMLElement>, rowIdx: number, colIdx: number) => void;
+  onCommit: (rowId: string, col: TableColumn, value: unknown, meta?: CellCommitMeta) => void;
+  onPaste: (e: React.ClipboardEvent<HTMLElement>, rowId: string, colIdx: number) => void;
+  onCellDraftDirtyChange?: (cellKey: string, dirty: boolean) => void;
 }
 
 /**
- * Stable focus-preserving table cell input: never unmounts on unrelated room events,
- * and only syncs external value changes when the input is not actively focused.
+ * Stable focus-preserving table cell input:
+ * - Never unmounts on unrelated room events.
+ * - Tracks explicit `isDirtyRef` (only set inside `onChange`), so blurring an untouched cell sends
+ *   ZERO writes and remote edits appear immediately while untouched.
+ * - Captures `baseVersion` / `baseUpdatedBy` at edit start so concurrent edits preserve 3-way
+ *   conflicts at the authority instead of overwriting teammates' saved edits.
+ * - Reports active uncommitted drafts synchronously via `onCellDraftDirtyChange` so
+ *   `window.__hq2Dirty()` and the macOS viewer guard protect in-progress typing.
  */
 function EditableCellInput({
+  tableId,
   col,
   rowId,
-  rowIdx,
   colIdx,
-  value,
+  cell,
   canEdit,
   onCommit,
   onPaste,
+  onCellDraftDirtyChange,
 }: EditableCellInputProps): React.ReactElement {
+  const value = cell?.value;
+  const cellVersion = cell?.version ?? 0;
+  const cellUpdatedBy = cell?.updatedBy;
+  const cellKey = `${tableId}:${rowId}:${col.colId}`;
+
   const stringVal =
     col.type === "number"
       ? typeof value === "number"
@@ -67,13 +86,30 @@ function EditableCellInput({
         : String(value);
 
   const [draft, setDraft] = useState(stringVal);
-  const focusedRef = useRef(false);
+  const isDirtyRef = useRef(false);
+  const baseVersionRef = useRef<number>(cellVersion);
+  const baseUpdatedByRef = useRef<string | undefined>(cellUpdatedBy);
+  const dirtyCallbackRef = useRef(onCellDraftDirtyChange);
+  dirtyCallbackRef.current = onCellDraftDirtyChange;
 
+  // Keep draft and causal base synced with incoming room updates ONLY while the user hasn't typed.
   useEffect(() => {
-    if (!focusedRef.current) {
+    if (!isDirtyRef.current) {
       setDraft(stringVal);
+      baseVersionRef.current = cellVersion;
+      baseUpdatedByRef.current = cellUpdatedBy;
     }
-  }, [stringVal]);
+  }, [cellUpdatedBy, cellVersion, stringVal]);
+
+  // Ensure unmounting an edited cell clears its dirty registration.
+  useEffect(() => {
+    return () => {
+      if (isDirtyRef.current) {
+        isDirtyRef.current = false;
+        dirtyCallbackRef.current?.(cellKey, false);
+      }
+    };
+  }, [cellKey]);
 
   return (
     <input
@@ -82,48 +118,80 @@ function EditableCellInput({
       value={draft}
       disabled={!canEdit}
       onFocus={() => {
-        focusedRef.current = true;
+        if (!isDirtyRef.current) {
+          baseVersionRef.current = cellVersion;
+          baseUpdatedByRef.current = cellUpdatedBy;
+        }
       }}
-      onChange={(e) => setDraft(e.target.value)}
-      onPaste={(e) => onPaste(e, rowIdx, colIdx)}
+      onChange={(e) => {
+        if (!isDirtyRef.current) {
+          isDirtyRef.current = true;
+          dirtyCallbackRef.current?.(cellKey, true);
+        }
+        setDraft(e.target.value);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && isDirtyRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+          isDirtyRef.current = false;
+          dirtyCallbackRef.current?.(cellKey, false);
+          setDraft(stringVal);
+          baseVersionRef.current = cellVersion;
+          baseUpdatedByRef.current = cellUpdatedBy;
+        }
+      }}
+      onPaste={(e) => onPaste(e, rowId, colIdx)}
       onBlur={(e) => {
-        focusedRef.current = false;
+        if (!isDirtyRef.current) return;
+        const commitMeta: CellCommitMeta = {
+          baseVersion: baseVersionRef.current,
+          baseUpdatedBy: baseUpdatedByRef.current,
+        };
         if (col.type === "number") {
           const next = e.target.value.trim() === "" ? null : Number(e.target.value);
-          if (next !== value && (next === null || Number.isFinite(next))) {
-            onCommit(rowId, col, next);
+          if (next === null || Number.isFinite(next)) {
+            onCommit(rowId, col, next, commitMeta);
           }
-        } else if (e.target.value !== String(value ?? "")) {
-          onCommit(rowId, col, e.target.value);
+        } else {
+          onCommit(rowId, col, e.target.value, commitMeta);
         }
+        isDirtyRef.current = false;
+        dirtyCallbackRef.current?.(cellKey, false);
       }}
     />
   );
 }
 
 interface TableDataCellViewProps {
+  tableId: string;
   col: TableColumn;
   colIdx: number;
   rowId: string;
-  rowIdx: number;
   cell: TableCell | undefined;
   canEdit: boolean;
-  onCommit: (rowId: string, col: TableColumn, value: unknown) => void;
-  onPaste: (e: React.ClipboardEvent<HTMLElement>, rowIdx: number, colIdx: number) => void;
+  onCommit: (rowId: string, col: TableColumn, value: unknown, meta?: CellCommitMeta) => void;
+  onPaste: (e: React.ClipboardEvent<HTMLElement>, rowId: string, colIdx: number) => void;
+  onCellDraftDirtyChange?: (cellKey: string, dirty: boolean) => void;
 }
 
 function TableDataCellView({
+  tableId,
   col,
   colIdx,
   rowId,
-  rowIdx,
   cell,
   canEdit,
   onCommit,
   onPaste,
+  onCellDraftDirtyChange,
 }: TableDataCellViewProps): React.ReactElement {
   const val = cell?.value;
   const conflicts = cell?.conflicts;
+  const commitMeta: CellCommitMeta = {
+    baseVersion: cell?.version ?? 0,
+    baseUpdatedBy: cell?.updatedBy,
+  };
 
   let control: React.ReactNode;
   if (col.type === "checkbox") {
@@ -132,7 +200,7 @@ function TableDataCellView({
         type="checkbox"
         checked={Boolean(val)}
         disabled={!canEdit}
-        onChange={(e) => onCommit(rowId, col, e.target.checked)}
+        onChange={(e) => onCommit(rowId, col, e.target.checked, commitMeta)}
       />
     );
   } else if (col.type === "status" && col.options && col.options.length > 0) {
@@ -141,7 +209,7 @@ function TableDataCellView({
         className="lp-cell-input"
         value={typeof val === "string" ? val : ""}
         disabled={!canEdit}
-        onChange={(e) => onCommit(rowId, col, e.target.value)}
+        onChange={(e) => onCommit(rowId, col, e.target.value, commitMeta)}
       >
         {col.options.map((opt) => (
           <option key={opt} value={opt}>
@@ -153,14 +221,15 @@ function TableDataCellView({
   } else {
     control = (
       <EditableCellInput
+        tableId={tableId}
         col={col}
         rowId={rowId}
-        rowIdx={rowIdx}
         colIdx={colIdx}
-        value={val}
+        cell={cell}
         canEdit={canEdit}
         onCommit={onCommit}
         onPaste={onPaste}
+        onCellDraftDirtyChange={onCellDraftDirtyChange}
       />
     );
   }
@@ -184,6 +253,7 @@ export function TableBlockView({
   actorId,
   canEdit,
   onAskRows,
+  onCellDraftDirtyChange,
   onRefreshPage,
 }: TableBlockViewProps): React.ReactElement {
   const { table } = block;
@@ -235,7 +305,7 @@ export function TableBlockView({
   }, [visibleRowIds]);
 
   const commitCellEdit = useCallback(
-    (rowId: string, col: TableColumn, value: unknown) => {
+    (rowId: string, col: TableColumn, value: unknown, meta?: CellCommitMeta) => {
       if (!canEdit) return;
       applyBrowserYjsTableCellEdit(ydoc, {
         tableId: table.tableId,
@@ -243,6 +313,8 @@ export function TableBlockView({
         colId: col.colId,
         value,
         authorId: actorId,
+        ...(typeof meta?.baseVersion === "number" ? { baseVersion: meta.baseVersion } : {}),
+        ...(meta?.baseUpdatedBy !== undefined ? { baseUpdatedBy: meta.baseUpdatedBy } : {}),
       });
     },
     [actorId, canEdit, table.tableId, ydoc],
@@ -251,7 +323,7 @@ export function TableBlockView({
   const handleCellPaste = useCallback(
     (
       e: React.ClipboardEvent<HTMLElement>,
-      rowIdx: number,
+      rowId: string,
       colIdx: number,
     ) => {
       if (!canEdit) return;
@@ -262,22 +334,61 @@ export function TableBlockView({
       if (!isRectangular) return;
       const matrix = parseSpreadsheetPaste(rawText, rawHtml);
       if (matrix.length === 0 || (matrix.length === 1 && (matrix[0]?.length ?? 0) <= 1)) return;
+      const visibleStartIdx = visibleRowIds.indexOf(rowId);
+      if (visibleStartIdx < 0) return;
       e.preventDefault();
-      const plan = buildSpreadsheetPastePlan(table, rowIdx, colIdx, matrix);
+      // Bind paste strictly to currently visible rowIds + freeze each target cell's expectedVersion!
+      const plan = buildSpreadsheetPastePlan(
+        table,
+        visibleStartIdx,
+        colIdx,
+        matrix,
+        undefined,
+        visibleRowIds,
+      );
       setPastePlan(plan);
     },
-    [canEdit, table],
+    [canEdit, table, visibleRowIds],
   );
+
+  const stalePreviewTargets = useMemo(() => {
+    if (!pastePlan) return [];
+    return pastePlan.applyPatch.updateCells.filter((u) => {
+      if (u.expectedVersion === undefined) return false;
+      const curVer = table.rows[u.rowId]?.cells[u.colId]?.version ?? 0;
+      return curVer !== u.expectedVersion;
+    });
+  }, [pastePlan, table.rows]);
 
   const applyPastePlan = useCallback(async () => {
     if (!pastePlan || busy) return;
     setBusy(true);
     try {
       const res = await pageApi.batchTablePatch(pageId, table.tableId, pastePlan.applyPatch);
-      const versionedUndo = buildVersionedPasteUndoPatch(pastePlan, res.table, res.insertedRowIds);
-      setLastPasteUndo(versionedUndo);
+      const versionedUndo = buildVersionedPasteUndoPatch(
+        pastePlan,
+        res.table,
+        res.insertedRowIds,
+        res.appliedCellVersions,
+      );
+      const hasAppliedChanges =
+        versionedUndo.updateCells.length > 0 || (versionedUndo.deleteRowsIfUnmodified?.length ?? 0) > 0;
+      setLastPasteUndo(hasAppliedChanges ? versionedUndo : null);
       setPastePlan(null);
-      setStatusNote("Paste applied. Press Cmd/Ctrl+Z to undo.");
+      if (res.skippedCells.length > 0) {
+        const preserved = res.skippedCells
+          .map((c) => `${c.rowId}.${c.colId} (now ${JSON.stringify(c.currentValue)})`)
+          .join(", ");
+        setStatusNote(
+          `Preserved ${res.skippedCells.length} cell(s) changed while preview was open: ${preserved}.${
+            res.updatedCells > 0 || res.insertedRowIds.length > 0
+              ? ` Applied ${res.updatedCells} cell(s) and ${res.insertedRowIds.length} row(s).`
+              : ""
+          }`,
+        );
+      } else {
+        setStatusNote("Paste applied. Press Cmd/Ctrl+Z to undo.");
+      }
       await onRefreshPage();
     } catch (err) {
       setStatusNote(err instanceof Error ? err.message : "Failed to apply paste.");
@@ -481,6 +592,13 @@ export function TableBlockView({
               Coercion notes: {pastePlan.warnings.slice(0, 3).join(" · ")}
             </div>
           ) : null}
+          {stalePreviewTargets.length > 0 ? (
+            <div className="lp-cell-conflict">
+              Changed since preview opened ({stalePreviewTargets.length} cell
+              {stalePreviewTargets.length === 1 ? "" : "s"} will be preserved):{" "}
+              {stalePreviewTargets.map((u) => `${u.rowId}.${u.colId}`).join(", ")}
+            </div>
+          ) : null}
           <div className="lp-card-actions">
             <button
               type="button"
@@ -599,14 +717,15 @@ export function TableBlockView({
                   return (
                     <td key={cell.id}>
                       <TableDataCellView
+                        tableId={table.tableId}
                         col={entry.col}
                         colIdx={entry.colIdx}
                         rowId={row.original.rowId}
-                        rowIdx={row.index}
                         cell={row.original.row.cells[entry.col.colId]}
                         canEdit={canEdit}
                         onCommit={commitCellEdit}
                         onPaste={handleCellPaste}
+                        onCellDraftDirtyChange={onCellDraftDirtyChange}
                       />
                     </td>
                   );

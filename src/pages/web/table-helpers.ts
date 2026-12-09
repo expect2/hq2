@@ -5,18 +5,20 @@ export type ConnectionState = "connecting" | "synced" | "reconnecting" | "offlin
 export interface DirtyStateInput {
   pendingLocalUpdates: number;
   hasUnsavedComposerDraft: boolean;
+  activeCellDraftCount?: number;
   connectionState: ConnectionState;
 }
 
 /**
  * Explicit dirty predicate wired to `window.__hq2Dirty` for the macOS hq2-viewer hook.
- * Returns true ONLY when local edits are unsynced, a composer has unsaved text, or the
- * session is quarantined and needs export/reload.
+ * Returns true ONLY when local edits are unsynced, a composer or active table cell has an
+ * uncommitted draft, or the session is quarantined and needs export/reload.
  */
 export function computePageDirtyState(input: DirtyStateInput): boolean {
   return (
     input.pendingLocalUpdates > 0 ||
     input.hasUnsavedComposerDraft ||
+    (input.activeCellDraftCount ?? 0) > 0 ||
     input.connectionState === "quarantined"
   );
 }
@@ -153,21 +155,33 @@ export interface TablePastePatch {
 
 /**
  * Stamps a paste undo patch with exact post-paste cell versions from the authority response
- * so Undo reverts ONLY cells whose version still matches (preserving later concurrent edits
- * including edits to newly pasted rows).
+ * so Undo reverts ONLY cells that actually applied and whose version still matches
+ * (preserving skipped cells and later concurrent edits including edits to newly pasted rows).
  */
 export function buildVersionedPasteUndoPatch(
   plan: TablePastePlan,
   postPasteTable: TableData,
   insertedRowIds: string[],
+  appliedCellVersions?: Array<{ rowId: string; colId: string; version: number }>,
 ): TablePastePatch {
-  const versionedUpdateCells = plan.undoPatch.updateCells.map((entry) => {
-    const curVer = postPasteTable.rows[entry.rowId]?.cells[entry.colId]?.version;
-    return {
-      ...entry,
-      ...(typeof curVer === "number" ? { expectedVersion: curVer } : {}),
-    };
-  });
+  const appliedMap = appliedCellVersions
+    ? new Map(appliedCellVersions.map((c) => [`${c.rowId}::${c.colId}`, c.version]))
+    : null;
+
+  const versionedUpdateCells: Array<{ rowId: string; colId: string; value: unknown; expectedVersion?: number }> = [];
+  for (const entry of plan.undoPatch.updateCells) {
+    if (appliedMap) {
+      const appliedVer = appliedMap.get(`${entry.rowId}::${entry.colId}`);
+      if (appliedVer === undefined) continue; // Skipped during Apply — never undo!
+      versionedUpdateCells.push({ ...entry, expectedVersion: appliedVer });
+    } else {
+      const curVer = postPasteTable.rows[entry.rowId]?.cells[entry.colId]?.version;
+      versionedUpdateCells.push({
+        ...entry,
+        ...(typeof curVer === "number" ? { expectedVersion: curVer } : {}),
+      });
+    }
+  }
 
   const deleteRowsIfUnmodified = insertedRowIds.map((rowId) => {
     const row = postPasteTable.rows[rowId];
@@ -188,6 +202,12 @@ export function buildVersionedPasteUndoPatch(
   };
 }
 
+export interface TablePastePreviewCellDetail {
+  prevValue: unknown;
+  nextValue: unknown;
+  expectedVersion: number;
+}
+
 export interface TablePastePlan {
   rowsToAddCount: number;
   cellsToUpdateCount: number;
@@ -196,6 +216,7 @@ export interface TablePastePlan {
     action: "update" | "add";
     rowId: string;
     cells: Record<string, unknown>;
+    cellDetails?: Record<string, TablePastePreviewCellDetail>;
   }>;
   applyPatch: TablePastePatch;
   undoPatch: TablePastePatch;
@@ -203,6 +224,9 @@ export interface TablePastePlan {
 
 /**
  * Builds an atomic rectangular paste plan + single-step atomic Undo patch for a TableData block.
+ * When `targetRowOrder` (the user's currently visible filtered/sorted rowIds) is provided, targets
+ * strictly those frozen visible rowIds — never hidden rows or shared `table.rowOrder` indices —
+ * and captures each target cell's `expectedVersion` at preview time.
  */
 export function buildSpreadsheetPastePlan(
   table: TableData,
@@ -211,9 +235,11 @@ export function buildSpreadsheetPastePlan(
   matrix: string[][],
   generateRowId: (index: number) => string = (i) =>
     `row_paste_${Date.now().toString(36)}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+  targetRowOrder?: string[],
 ): TablePastePlan {
+  const effectiveRowOrder = targetRowOrder ?? table.rowOrder;
   const warnings: string[] = [];
-  const updateCells: Array<{ rowId: string; colId: string; value: unknown }> = [];
+  const updateCells: Array<{ rowId: string; colId: string; value: unknown; expectedVersion?: number }> = [];
   const restoreCells: Array<{ rowId: string; colId: string; value: unknown }> = [];
   const upsertRows: Array<{ rowId: string; cells: Record<string, unknown> }> = [];
   const insertedRowIds: string[] = [];
@@ -222,22 +248,40 @@ export function buildSpreadsheetPastePlan(
   for (let r = 0; r < matrix.length; r++) {
     const srcRow = matrix[r] ?? [];
     const targetRowIdx = startRowIdx + r;
-    const existingRowId = table.rowOrder[targetRowIdx];
+    const existingRowId = effectiveRowOrder[targetRowIdx];
 
     if (existingRowId && table.rows[existingRowId]) {
       const existingRow = table.rows[existingRowId]!;
       const previewCellMap: Record<string, unknown> = {};
+      const cellDetails: Record<string, TablePastePreviewCellDetail> = {};
       for (let c = 0; c < srcRow.length; c++) {
         const col = table.columns[startColIdx + c];
         if (!col) continue;
         const coerced = coerceCellValueForColumn(srcRow[c] ?? "", col);
         if (!coerced.ok && coerced.warning) warnings.push(coerced.warning);
-        const prevVal = existingRow.cells[col.colId]?.value ?? null;
-        updateCells.push({ rowId: existingRowId, colId: col.colId, value: coerced.value });
+        const prevCell = existingRow.cells[col.colId];
+        const prevVal = prevCell?.value ?? null;
+        const expectedVersion = prevCell?.version ?? 0;
+        updateCells.push({
+          rowId: existingRowId,
+          colId: col.colId,
+          value: coerced.value,
+          expectedVersion,
+        });
         restoreCells.push({ rowId: existingRowId, colId: col.colId, value: prevVal });
         previewCellMap[col.colId] = coerced.value;
+        cellDetails[col.colId] = {
+          prevValue: prevVal,
+          nextValue: coerced.value,
+          expectedVersion,
+        };
       }
-      previewRows.push({ action: "update", rowId: existingRowId, cells: previewCellMap });
+      previewRows.push({
+        action: "update",
+        rowId: existingRowId,
+        cells: previewCellMap,
+        cellDetails,
+      });
     } else {
       const newRowId = generateRowId(r);
       const cellMap: Record<string, unknown> = {};

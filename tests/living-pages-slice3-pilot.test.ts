@@ -21,8 +21,12 @@ import {
 } from "../src/pages/index.js";
 import {
   buildSpreadsheetPastePlan,
+  buildVersionedPasteUndoPatch,
+  computePageDirtyState,
+  computePersonalTableRowOrder,
   parseSpreadsheetPaste,
 } from "../src/pages/web/table-helpers.js";
+import { applyBrowserYjsTableCellEdit } from "../src/pages/web/yjs-cell.js";
 import type { AgentSession, Team } from "../src/shared/protocol.js";
 
 const ADA: PageActor = { actorId: "human:ada", kind: "human", handle: "ada", displayName: "Ada" };
@@ -1349,5 +1353,228 @@ describe("Living Pages Slice 3 — E2E Two-Human / Two-Harness Pilot Gates", () 
     expect(stateBatch).toEqual(stateIndiv);
     expect(stateCodeMode).toEqual(stateIndiv);
     expect(stateCodeMode.values.filter((r) => r.status === "verified")).toHaveLength(10);
+  });
+
+  it("A77@1 Table Editing Regressions — edit-start baseVersion 3-way conflict, synchronous cell-draft dirty predicate, visible-rowId filtered/sorted paste, and version-guarded paste preview + applied-only Undo", async () => {
+    // 1. Synchronous activeCellDraftCount in computePageDirtyState
+    expect(
+      computePageDirtyState({
+        pendingLocalUpdates: 0,
+        hasUnsavedComposerDraft: false,
+        activeCellDraftCount: 0,
+        connectionState: "synced",
+      }),
+    ).toBe(false);
+    expect(
+      computePageDirtyState({
+        pendingLocalUpdates: 0,
+        hasUnsavedComposerDraft: false,
+        activeCellDraftCount: 1,
+        connectionState: "synced",
+      }),
+    ).toBe(true);
+
+    // 2. Edit-start baseVersion preserves concurrent single-value conflict even after peer sync arrived
+    const dir = makeTempDir("hq2-s3-a77-reg-");
+    const store = new PageAuthorityStore({ dataDir: dir });
+    const now = "2026-12-09T10:00:00Z";
+    const page = await store.createPrivatePage(ADA, {
+      workspaceId: "ws-a77",
+      title: "Table Regressions",
+      initialBlocks: [
+        {
+          blockId: "blk-t",
+          type: "table",
+          table: {
+            tableId: "tbl-reg",
+            title: "Milestones",
+            columns: [
+              { colId: "item", name: "Item", type: "text" },
+              { colId: "owner", name: "Owner", type: "text" },
+              { colId: "score", name: "Score", type: "number" },
+            ],
+            rows: {
+              r1: {
+                rowId: "r1",
+                cells: {
+                  item: { value: "Zulu", version: 1, updatedAt: now, updatedBy: ADA.actorId },
+                  owner: { value: "Unassigned", version: 1, updatedAt: now, updatedBy: ADA.actorId },
+                  score: { value: 10, version: 1, updatedAt: now, updatedBy: ADA.actorId },
+                },
+                createdAt: now,
+                createdBy: ADA.actorId,
+                updatedAt: now,
+                updatedBy: ADA.actorId,
+              },
+              r2: {
+                rowId: "r2",
+                cells: {
+                  item: { value: "Bravo", version: 1, updatedAt: now, updatedBy: ADA.actorId },
+                  owner: { value: "Unassigned", version: 1, updatedAt: now, updatedBy: ADA.actorId },
+                  score: { value: 20, version: 1, updatedAt: now, updatedBy: ADA.actorId },
+                },
+                createdAt: now,
+                createdBy: ADA.actorId,
+                updatedAt: now,
+                updatedBy: ADA.actorId,
+              },
+              r3: {
+                rowId: "r3",
+                cells: {
+                  item: { value: "Alpha", version: 1, updatedAt: now, updatedBy: ADA.actorId },
+                  owner: { value: "Unassigned", version: 1, updatedAt: now, updatedBy: ADA.actorId },
+                  score: { value: 30, version: 1, updatedAt: now, updatedBy: ADA.actorId },
+                },
+                createdAt: now,
+                createdBy: ADA.actorId,
+                updatedAt: now,
+                updatedBy: ADA.actorId,
+              },
+            },
+            rowOrder: ["r1", "r2", "r3"],
+          },
+        },
+      ],
+    });
+    await store.addHumanMember(ADA, page.pageId, {
+      actorId: BEN.actorId,
+      handle: BEN.handle,
+      role: "editor",
+    });
+
+    // Ada starts editing r1.score at baseVersion=1 while Ben commits 15 (bumping server version to 2)
+    const adaDoc = new Y.Doc();
+    const initYjs = store.getYjsState(ADA, page.pageId);
+    Y.applyUpdate(adaDoc, initYjs.update, "init");
+
+    const benDoc = new Y.Doc();
+    Y.applyUpdate(benDoc, initYjs.update, "init");
+    const benUpdate = await new Promise<Uint8Array>((resolveUpd) => {
+      benDoc.once("update", (u: Uint8Array) => resolveUpd(u));
+      applyBrowserYjsTableCellEdit(benDoc, {
+        tableId: "tbl-reg",
+        rowId: "r1",
+        colId: "score",
+        value: 15,
+        authorId: BEN.actorId,
+        baseVersion: 1,
+        baseUpdatedBy: ADA.actorId,
+      });
+    });
+    const benCommitted = await store.applyHumanYjsUpdate(BEN, {
+      pageId: page.pageId,
+      update: benUpdate,
+      baseDocGeneration: initYjs.docGeneration,
+      opId: "ben-score-15",
+    });
+    // Ben's sync arrives in Ada's Y.Doc BEFORE Ada blurs her active draft ("12")
+    Y.applyUpdate(adaDoc, benCommitted.committedUpdate, "remote");
+
+    // Ada blurs her real draft ("12") with explicit edit-start baseVersion=1 & baseUpdatedBy=human:ada
+    const adaUpdate = await new Promise<Uint8Array>((resolveUpd) => {
+      adaDoc.once("update", (u: Uint8Array) => resolveUpd(u));
+      applyBrowserYjsTableCellEdit(adaDoc, {
+        tableId: "tbl-reg",
+        rowId: "r1",
+        colId: "score",
+        value: 12,
+        authorId: ADA.actorId,
+        baseVersion: 1,
+        baseUpdatedBy: ADA.actorId,
+      });
+    });
+    await store.applyHumanYjsUpdate(ADA, {
+      pageId: page.pageId,
+      update: adaUpdate,
+      baseDocGeneration: initYjs.docGeneration,
+      opId: "ada-score-12",
+    });
+
+    const afterConflict = (
+      store.pageRead(ADA, { pageId: page.pageId }).blocks[0] as TableBlock
+    ).table.rows.r1!.cells.score!;
+    const choices = new Set([afterConflict.value, ...(afterConflict.conflicts ?? []).map((c) => c.value)]);
+    expect(choices.has(15)).toBe(true);
+    expect(choices.has(12)).toBe(true);
+
+    // 3. Visible-rowId paste planning under filter ("Bravo" -> r2) and sort (ascending -> r3 first)
+    const tblCurrent = (store.pageRead(ADA, { pageId: page.pageId }).blocks[0] as TableBlock).table;
+    const filteredVisible = computePersonalTableRowOrder(tblCurrent, { filterText: "Bravo" });
+    expect(filteredVisible).toEqual(["r2"]);
+    const filteredPlan = buildSpreadsheetPastePlan(
+      tblCurrent,
+      0,
+      0,
+      parseSpreadsheetPaste("Review ready\tAda"),
+      undefined,
+      filteredVisible,
+    );
+    expect(filteredPlan.applyPatch.updateCells.every((c) => c.rowId === "r2")).toBe(true);
+    expect(filteredPlan.applyPatch.updateCells.every((c) => c.expectedVersion === 1)).toBe(true);
+    const filteredApplied = await store.humanBatchTablePatch(
+      ADA,
+      page.pageId,
+      "tbl-reg",
+      filteredPlan.applyPatch,
+    );
+    expect(filteredApplied.table.rows.r1!.cells.item!.value).toBe("Zulu"); // hidden row untouched!
+    expect(filteredApplied.table.rows.r2!.cells.item!.value).toBe("Review ready");
+    expect(filteredApplied.table.rows.r2!.cells.owner!.value).toBe("Ada");
+
+    const sortedVisible = computePersonalTableRowOrder(filteredApplied.table, {
+      sortBy: { colId: "item", desc: false },
+    });
+    expect(sortedVisible[0]).toBe("r3"); // "Alpha" first
+    const sortedPlan = buildSpreadsheetPastePlan(
+      filteredApplied.table,
+      0,
+      0,
+      parseSpreadsheetPaste("Alpha updated\tAda"),
+      undefined,
+      sortedVisible,
+    );
+    expect(sortedPlan.applyPatch.updateCells.every((c) => c.rowId === "r3")).toBe(true);
+
+    // 4. Version-guarded paste preview preserves concurrent teammate edit on r1.owner & scopes Undo to applied cells only
+    const previewPlan = buildSpreadsheetPastePlan(
+      filteredApplied.table,
+      0,
+      0,
+      parseSpreadsheetPaste("Zulu updated\tAda"),
+      undefined,
+      filteredApplied.table.rowOrder,
+    );
+    // Ben concurrently saves "Ben" on r1.owner BEFORE Ada clicks Apply!
+    await store.humanEditTableCell(BEN, page.pageId, {
+      tableId: "tbl-reg",
+      rowId: "r1",
+      colId: "owner",
+      value: "Ben",
+    });
+
+    const guardedApply = await store.humanBatchTablePatch(
+      ADA,
+      page.pageId,
+      "tbl-reg",
+      previewPlan.applyPatch,
+    );
+    expect(guardedApply.table.rows.r1!.cells.item!.value).toBe("Zulu updated"); // unconflicted cell applied
+    expect(guardedApply.table.rows.r1!.cells.owner!.value).toBe("Ben"); // Ben's concurrent edit preserved!
+    expect(guardedApply.skippedCells).toHaveLength(1);
+    expect(guardedApply.skippedCells[0]!.rowId).toBe("r1");
+    expect(guardedApply.skippedCells[0]!.colId).toBe("owner");
+
+    // Applied-only Undo reverts ONLY r1.item and never touches skipped r1.owner
+    const appliedOnlyUndo = buildVersionedPasteUndoPatch(
+      previewPlan,
+      guardedApply.table,
+      guardedApply.insertedRowIds,
+      guardedApply.appliedCellVersions,
+    );
+    expect(appliedOnlyUndo.updateCells).toHaveLength(1);
+    expect(appliedOnlyUndo.updateCells[0]!.colId).toBe("item");
+    const undone = await store.humanBatchTablePatch(ADA, page.pageId, "tbl-reg", appliedOnlyUndo);
+    expect(undone.table.rows.r1!.cells.item!.value).toBe("Zulu");
+    expect(undone.table.rows.r1!.cells.owner!.value).toBe("Ben");
   });
 });

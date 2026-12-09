@@ -398,9 +398,12 @@ async function runBrowserSuite(browserType, browserName) {
       { timeout: 8_000 },
     );
 
-    // 5b. Ada inserts an inline Callout -> verify Ben renders it in matching block order
+    // 5b. Ada inserts an inline Callout -> wait for BOTH tabs to render it before comparing block order
     await adaPage.click('.lp-toolbar-btn:has-text("+ Callout")');
-    await benPage.waitForSelector('.ProseMirror [data-block-type="callout"]', { timeout: 8_000 });
+    await Promise.all([
+      adaPage.waitForSelector('.ProseMirror [data-block-type="callout"]', { timeout: 8_000 }),
+      benPage.waitForSelector('.ProseMirror [data-block-type="callout"]', { timeout: 8_000 }),
+    ]);
     const adaOrder = await adaPage.evaluate(() =>
       Array.from(document.querySelectorAll(".ProseMirror [data-block-id]")).map((el) => el.getAttribute("data-block-id")),
     );
