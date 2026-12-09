@@ -190,7 +190,6 @@ interface FakeHostOptions {
   }) => Promise<SlackBoardMessage | null> | SlackBoardMessage | null;
   pendingInteractions?: import("../plugins/slack/src/types.js").SlackPendingInteractionItem[];
   threadsById?: Record<string, { root: SlackBoardMessage; replies: SlackBoardMessage[] }>;
-  boardListThreads?: (channel: string) => Promise<SlackBoardMessage[]>;
 }
 
 function createFakeHost(options?: FakeHostOptions) {
@@ -238,7 +237,6 @@ function createFakeHost(options?: FakeHostOptions) {
     async boardReadThread(threadId) {
       return options?.threadsById?.[threadId] ?? null;
     },
-    ...(options?.boardListThreads ? { boardListThreads: options.boardListThreads } : {}),
     async boardPost(params) {
       boardPosts.push(params);
       if (options?.onBoardPost) {
@@ -4652,7 +4650,7 @@ describe("Slack Phase 1 — Unified Minimal-Setup Integration", () => {
             return new Response(
               JSON.stringify({
                 ok: true,
-                messages: [{ ts: "10.000001", user: "U_OP", text: "Last cloud-synced msg" }],
+                messages: [{ ts: "10.000000", user: "U_OP", text: "Last cloud-synced msg" }],
               }),
               { status: 200 },
             );
@@ -4698,18 +4696,18 @@ describe("Slack Phase 1 — Unified Minimal-Setup Integration", () => {
       await runtime.activate();
       cleanups.push(() => runtime.dispose());
 
-      // Unpause sets durable cutoverAfterTs = "10.000001" AND lastHistoryTs = "10.000001"
+      // Unpause freezes durable cutoverAfterTs strictly at confirmation timestamp "10.000000" (0µs fudge!)
       await runtime.bridge.setChannelTransport("hq/cut", "local_socket", {
         confirmCloudDisabled: true,
       });
-      expect(runtime.getConfig().teamLinks?.["t-cut"]?.cutoverAfterTs).toBe("10.000001");
-      expect(runtime.getConfig().teamLinks?.["t-cut"]?.lastHistoryTs).toBe("10.000001");
+      expect(runtime.getConfig().teamLinks?.["t-cut"]?.cutoverAfterTs).toBe("10.000000");
+      expect(runtime.getConfig().teamLinks?.["t-cut"]?.lastHistoryTs).toBe("10.000000");
 
-      // Pre-cutover messages (<= 10.000001, including numeric test "2.000001" < "10.000001"!) MUST be silently dropped
+      // Pre-cutover messages (<= 10.000000, including numeric test "2.000001" < "10.000000"!) MUST be silently dropped
       await runtime.handleEventsApi({
         team_id: "T_CUT",
         event_id: "EvCutEq",
-        event: { type: "message", channel: "C_CUT", user: "U_OP", ts: "10.000001", text: "At cutover boundary" },
+        event: { type: "message", channel: "C_CUT", user: "U_OP", ts: "10.000000", text: "At cutover boundary" },
       });
       await runtime.handleEventsApi({
         team_id: "T_CUT",
@@ -4725,7 +4723,7 @@ describe("Slack Phase 1 — Unified Minimal-Setup Integration", () => {
         event: { type: "message", channel: "C_CUT", user: "U_OP", ts: "12.000001", text: "Post-cutover msg 12" },
       });
       expect(runtime.getConfig().teamLinks?.["t-cut"]?.lastHistoryTs).toBe("12.000001");
-      expect(runtime.getConfig().teamLinks?.["t-cut"]?.cutoverAfterTs).toBe("10.000001");
+      expect(runtime.getConfig().teamLinks?.["t-cut"]?.cutoverAfterTs).toBe("10.000000");
 
       await runtime.handleEventsApi({
         team_id: "T_CUT",
@@ -6043,92 +6041,119 @@ describe("Slack Phase 1 — Unified Minimal-Setup Integration", () => {
       expect(host.boardReplies).toHaveLength(2);
     });
 
-    it("3. bound=false with authoritative boardListThreads: auto-binds exact slack_source root (never loose text match) and drains pending reply ONCE", async () => {
-      const secretStore = new MemorySecretStore({
-        botToken: "xoxb-hub-cp3",
-        appToken: "xapp-1-hub-cp3",
-      });
-      const cloudRootId = "msg_cloud_root_300";
-      const cloudRootTs = "10.000001";
+    it.each(["root", "reply-only"] as const)(
+      "3. bound=false (%s): Phase 1 defers automatic Board listing lookup and keeps unbound pre-cutover clarifications awaiting_parent until manual hq2 slack thread link",
+      async (kind) => {
+        const secretStore = new MemorySecretStore({
+          botToken: "xoxb-hub-cp3",
+          appToken: "xapp-1-hub-cp3",
+        });
+        const cloudRootId = "msg_cloud_root_300";
+        const cloudRootTs = "10.000001";
 
-      const api = new SlackApiClient({
-        fetchImpl: (async () =>
-          new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/cp3", messages: [] }), {
-            status: 200,
-          })) as unknown as typeof fetch,
-      });
+        const api = new SlackApiClient({
+          fetchImpl: (async () =>
+            new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/cp3", messages: [] }), {
+              status: 200,
+            })) as unknown as typeof fetch,
+        });
 
-      const host = createFakeHost({
-        initialStorage: {
-          "slack:config:v1": {
-            slackUserId: "U_OP",
-            workspaceTeamId: "T_CP3",
-            channelMappings: [],
-            digestEnabled: false,
-            activeCards: {},
-            teamLinks: {
-              "t-cp3": {
-                teamId: "t-cp3",
-                teamName: "cp3",
-                boardChannel: "hq/cp3",
-                slackChannelId: "C_CP3",
-                linkedAt: "2026-12-09T09:00:00.000Z",
-                transport: "local_socket",
-                cutoverAfterTs: "20.000000",
-                lastHistoryTs: "20.000000",
+        const host = createFakeHost({
+          initialStorage: {
+            "slack:config:v1": {
+              slackUserId: "U_OP",
+              workspaceTeamId: "T_CP3",
+              channelMappings: [],
+              digestEnabled: false,
+              activeCards: {},
+              teamLinks: {
+                "t-cp3": {
+                  teamId: "t-cp3",
+                  teamName: "cp3",
+                  boardChannel: "hq/cp3",
+                  slackChannelId: "C_CP3",
+                  linkedAt: "2026-12-09T09:00:00.000Z",
+                  transport: "local_socket",
+                  cutoverAfterTs: "20.000000",
+                  lastHistoryTs: "20.000000",
+                },
               },
             },
           },
-        },
-        boardListThreads: async () => [
-          {
-            id: "msg_unrelated_same_text",
-            channel: "hq/cp3",
-            text: "Cloud root 300",
-            createdAt: "2026-12-09T07:00:00.000Z",
+          threadsById:
+            kind === "root"
+              ? {
+                  [cloudRootId]: {
+                    root: {
+                      id: cloudRootId,
+                      channel: "hq/cp3",
+                      text: "Cloud root 300",
+                      createdAt: "2026-12-09T08:00:00.000Z",
+                      labels: { slack_source: `C_CP3:${cloudRootTs}` },
+                    },
+                    replies: [],
+                  },
+                }
+              : {
+                  // reply-only ID resolves to a different root ID (invalid manual link target!)
+                  candidate_reply: {
+                    root: {
+                      id: "different_board_root",
+                      channel: "hq/cp3",
+                      text: "Different root",
+                      createdAt: "2026-12-09T08:00:00.000Z",
+                    },
+                    replies: [],
+                  },
+                },
+        });
+
+        const runtime = createSlackPluginRuntime(host.ctx, {
+          secretStore,
+          api,
+          webSocketFactory: (url) => new FakeWebSocket(url),
+        });
+        await runtime.activate();
+        cleanups.push(() => runtime.dispose());
+
+        await runtime.handleEventsApi({
+          team_id: "T_CP3",
+          event_id: `EvCp3_${kind}`,
+          event: {
+            type: "message",
+            channel: "C_CP3",
+            user: "U_OP",
+            ts: "21.000001",
+            thread_ts: cloudRootTs,
+            text: "Held pre-cutover clarification",
           },
-          {
-            id: cloudRootId,
-            channel: "hq/cp3",
-            text: "Cloud root 300",
-            createdAt: "2026-12-09T08:00:00.000Z",
-            labels: { slack_source: `C_CP3:${cloudRootTs}` },
-          },
-        ],
-      });
+        });
 
-      const runtime = createSlackPluginRuntime(host.ctx, {
-        secretStore,
-        api,
-        webSocketFactory: (url) => new FakeWebSocket(url),
-      });
-      await runtime.activate();
-      cleanups.push(() => runtime.dispose());
+        // Both root and reply-only scenarios stay pending with ZERO automatic dispatch until operator repair!
+        expect(host.boardPosts).toHaveLength(0);
+        expect(host.boardReplies).toHaveLength(0);
+        expect(runtime.getConfig().inboundDeliveries?.["C_CP3:21.000001"]?.status).toBe("awaiting_parent");
+        expect(runtime.getConfig().teamLinks?.["t-cp3"]?.lastCoverageGap).toContain(
+          `hq2 slack thread link C_CP3 ${cloudRootTs}`,
+        );
 
-      await runtime.handleEventsApi({
-        team_id: "T_CP3",
-        event_id: "EvCp3Auto",
-        event: {
-          type: "message",
-          channel: "C_CP3",
-          user: "U_OP",
-          ts: "21.000001",
-          thread_ts: cloudRootTs,
-          text: "Auto-recovered clarification",
-        },
-      });
-
-      expect(host.boardPosts).toHaveLength(0);
-      expect(host.boardReplies).toHaveLength(1);
-      expect(host.boardReplies[0]).toMatchObject({
-        threadId: cloudRootId,
-        text: "Auto-recovered clarification",
-      });
-      expect(runtime.getConfig().threadBindings?.[`C_CP3:${cloudRootTs}`]?.hq2ThreadId).toBe(cloudRootId);
-      expect(runtime.getConfig().teamLinks?.["t-cp3"]?.lastCoverageGap ?? "").not.toContain(
-        "Unbound pre-cutover",
-      );
-    });
+        if (kind === "root") {
+          const linkRes = await runtime.handleCli(["thread", "link", "C_CP3", cloudRootTs, cloudRootId]);
+          expect(linkRes.exitCode).toBe(0);
+          expect(host.boardReplies).toHaveLength(1);
+          expect(host.boardReplies[0]).toMatchObject({
+            threadId: cloudRootId,
+            text: "Held pre-cutover clarification",
+          });
+        } else {
+          // Linking a reply-only ID fails closed and keeps clarification pending!
+          const badRes = await runtime.handleCli(["thread", "link", "C_CP3", cloudRootTs, "candidate_reply"]);
+          expect(badRes.exitCode).toBe(1);
+          expect(host.boardReplies).toHaveLength(0);
+          expect(runtime.getConfig().inboundDeliveries?.["C_CP3:21.000001"]?.status).toBe("awaiting_parent");
+        }
+      },
+    );
   });
 
   describe("Pass 9 — A61@8 Millisecond Cutover Ceiling, In-Flight Live Wait & bindExistingThread Validation", () => {
@@ -6427,6 +6452,214 @@ describe("Slack Phase 1 — Unified Minimal-Setup Integration", () => {
       });
       expect(sameRes.binding.hq2ThreadId).toBe("msg_existing_bv_1");
       expect(sameRes.drainedCount).toBe(0);
+    });
+  });
+
+  describe("Pass 10 — A61@9 Strict Zero-Fudge Cutover (SAME_MS) & Concurrent Binding Race (BIND_RACE)", () => {
+    it("1. SAME_MS: freezes cutoverAfterTs strictly at 20.100000 (0µs fudge) and delivers same-ms live root 20.100500 once even when overlapping history scan sees it", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-sms",
+        appToken: "xapp-1-hub-sms",
+      });
+
+      let historySeen!: () => void;
+      let resumeHistory!: () => void;
+      const historySeenP = new Promise<void>((r) => {
+        historySeen = r;
+      });
+      const historyResumeGate = new Promise<void>((r) => {
+        resumeHistory = r;
+      });
+      let holdFirst = true;
+
+      const ts = "20.100500";
+      const api = new SlackApiClient({
+        fetchImpl: (async (input: string | URL) => {
+          const method = String(input).split("/").pop() ?? "";
+          if (method === "conversations.history") {
+            if (holdFirst) {
+              holdFirst = false;
+              historySeen();
+              await historyResumeGate;
+            }
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                messages: [{ ts, user: "U_OP", text: "first local message" }],
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/sms", messages: [] }), {
+            status: 200,
+          });
+        }) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP",
+            workspaceTeamId: "T_SMS",
+            connector: "slack/acme",
+            channelMappings: [
+              { slackChannel: "#sms", boardChannel: "hq/sms", transport: "cloud_sync" },
+            ],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              "t-sms": {
+                teamId: "t-sms",
+                teamName: "sms",
+                boardChannel: "hq/sms",
+                slackChannelId: "C_SMS",
+                linkedAt: "2026-12-09T09:00:00.000Z",
+                transport: "local_socket",
+                pausedAwaitingCloudDisable: true,
+              },
+            },
+          },
+        },
+      });
+
+      let ws: FakeWebSocket | null = null;
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        now: () => 20_100, // Exact recorded confirmation timestamp: 20.100000
+        webSocketFactory: (url) => {
+          ws = new FakeWebSocket(url);
+          return ws;
+        },
+      });
+      await runtime.activate();
+      cleanups.push(() => runtime.dispose());
+      await flush();
+
+      const upgrading = runtime.bridge.setChannelTransport("hq/sms", "local_socket", {
+        confirmCloudDisabled: true,
+      });
+      await historySeenP;
+
+      // Same-millisecond post-confirmation live root 20.100500 arrives while history is open
+      ws!.receiveFrame({
+        envelope_id: "env-same-ms-1",
+        type: "events_api",
+        payload: {
+          team_id: "T_SMS",
+          event_id: "EvSameMs1",
+          event: {
+            type: "message",
+            channel: "C_SMS",
+            user: "U_OP",
+            ts,
+            text: "first local message",
+          },
+        },
+      });
+
+      resumeHistory();
+      await upgrading;
+      await flush(30);
+
+      expect(runtime.getConfig().teamLinks?.["t-sms"]?.cutoverAfterTs).toBe("20.100000");
+      expect(ws!.sent).toContain(JSON.stringify({ envelope_id: "env-same-ms-1" }));
+      expect(host.boardPosts.map((p) => p.text)).toEqual(["first local message"]);
+      expect(runtime.getConfig().inboundDeliveries?.[`C_SMS:${ts}`]?.status).toBe("delivered");
+    });
+
+    it("2. BIND_RACE: preserves the first confirmed binding when a slower concurrent bindExistingThread finishes reading a different valid root", async () => {
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-br",
+        appToken: "xapp-1-hub-br",
+      });
+      const api = new SlackApiClient({
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/br", messages: [] }), {
+            status: 200,
+          })) as unknown as typeof fetch,
+      });
+
+      let slowReadStarted!: () => void;
+      let resumeSlowRead!: () => void;
+      const slowReadStartedP = new Promise<void>((r) => {
+        slowReadStarted = r;
+      });
+      const slowReadGate = new Promise<void>((r) => {
+        resumeSlowRead = r;
+      });
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP",
+            workspaceTeamId: "T_BR",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              "t-br": {
+                teamId: "t-br",
+                teamName: "br",
+                boardChannel: "hq/br",
+                slackChannelId: "C_BR",
+                linkedAt: "2026-12-09T09:00:00.000Z",
+                transport: "local_socket",
+                cutoverAfterTs: "20.000000",
+              },
+            },
+          },
+        },
+      });
+
+      // Override boardReadThread to pause only "alternate" while letting "confirmed-first" complete immediately
+      host.ctx.boardReadThread = async (id: string) => {
+        if (id === "alternate") {
+          slowReadStarted();
+          await slowReadGate;
+        }
+        return {
+          root: {
+            id,
+            channel: "hq/br",
+            text: id,
+            createdAt: "2026-12-09T08:00:00.000Z",
+          },
+          replies: [],
+        };
+      };
+
+      const runtime = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await runtime.activate();
+      cleanups.push(() => runtime.dispose());
+
+      const bind = (hq2ThreadId: string) =>
+        runtime.bridge.bindExistingThread({
+          slackChannelId: "C_BR",
+          rootThreadTs: "10.100000",
+          hq2ThreadId,
+        });
+
+      const latePromise = bind("alternate").then(
+        () => "accepted",
+        () => "conflict",
+      );
+      await slowReadStartedP;
+
+      // Faster command commits "confirmed-first" while "alternate" is still awaiting boardReadThread!
+      await bind("confirmed-first");
+
+      // Release slow read -> "alternate" MUST detect conflict on re-read and preserve "confirmed-first"!
+      resumeSlowRead();
+      const outcome = await latePromise;
+      expect(outcome).toBe("conflict");
+      expect(runtime.getConfig().threadBindings?.["C_BR:10.100000"]?.hq2ThreadId).toBe(
+        "confirmed-first",
+      );
     });
   });
 });

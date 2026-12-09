@@ -268,6 +268,7 @@ export class SlackChannelBridge {
   private readonly inFlightInboundEvents = new Map<string, Promise<boolean>>();
   private readonly inFlightSlackThreads = new Map<string, Promise<void>>();
   private readonly inFlightCutovers = new Map<string, Promise<void>>();
+  private readonly inFlightThreadBinds = new Map<string, Promise<void>>();
   private readonly inFlightOutboundMessages = new Map<string, Promise<boolean>>();
   private readonly inFlightOutboundThreads = new Map<string, Promise<void>>();
   private catchUpPromise: Promise<void> | null = null;
@@ -1149,12 +1150,8 @@ export class SlackChannelBridge {
       );
 
       if (isPreCutoverParent) {
-        // 1. Try authoritative automatic recovery FIRST if boardListThreads matches exact slack_source
-        existingBinding = await this.tryAutoRecoverPreCutoverParent(
-          link,
-          item.slackChannelId,
-          item.threadTs!,
-        );
+        // Phase 1: keep unbound pre-cutover cloud-synced clarifications pending until
+        // explicit operator `hq2 slack thread link` repair (never create a duplicate Board root!).
       } else if (!parentInbound) {
         await this.tryFetchAndDrainParentRoot(link, item.slackChannelId, item.threadTs!);
         existingBinding = threadBindings[bindingKey];
@@ -1327,52 +1324,6 @@ export class SlackChannelBridge {
         `Slack inbound delivery for ${msgKey} transitioned to "uncertain": ${redactSecretsInText(msg)}`,
       );
       return false;
-    }
-  }
-
-  private async tryAutoRecoverPreCutoverParent(
-    link: SlackTeamLink,
-    slackChannelId: string,
-    rootThreadTs: string,
-  ): Promise<SlackThreadBinding | undefined> {
-    if (!this.ctx.boardListThreads) return undefined;
-    const parentKey = `${slackChannelId}:${rootThreadTs}`;
-    const bindingKey = makeThreadBindingKey(slackChannelId, rootThreadTs);
-    const normLinkChan = link.boardChannel.trim().replace(/^#+/, "").toLowerCase();
-    const normLocalTeam = `team:${link.teamId.trim().toLowerCase()}`;
-    try {
-      const threads = await this.ctx.boardListThreads(link.boardChannel);
-      const exact = threads.find((m) => {
-        if (!m?.id) return false;
-        if (m.threadId && m.threadId !== m.id) return false;
-        if (m.labels?.slack_source !== parentKey) return false;
-        if (m.channel) {
-          const normChan = m.channel.trim().replace(/^#+/, "").toLowerCase();
-          if (normChan !== normLinkChan && normChan !== normLocalTeam) return false;
-        }
-        return true;
-      });
-      if (!exact?.id) return undefined;
-
-      const cfg = this.getConfig();
-      const { threadBindings } = this.ensureMaps();
-      const nowIso = new Date(this.now()).toISOString();
-      const binding: SlackThreadBinding = {
-        slackChannelId,
-        rootThreadTs,
-        hq2ThreadId: exact.id,
-        teamId: link.teamId,
-        boardChannel: exact.channel || link.boardChannel,
-        lastSeenReplyTs: rootThreadTs,
-        updatedAt: nowIso,
-      };
-      threadBindings[bindingKey] = binding;
-      cfg.threadBindings = trimBoundedRecord(threadBindings, MAX_THREAD_BINDINGS);
-      this.refreshUnboundPreCutoverCoverageGap(link);
-      await this.saveConfig();
-      return binding;
-    } catch {
-      return undefined;
     }
   }
 
@@ -2210,12 +2161,16 @@ export class SlackChannelBridge {
   ): Promise<void> {
     const cleanMs = Math.max(0, Math.floor(confirmNowMs));
     const confirmTs = formatSlackTsFromMs(cleanMs);
-    // Exact millisecond-accurate ceiling matching Date.now() precision so messages in the
-    // same second AFTER confirmation (e.g. 20.400000 when confirmed at 20.100000) are NEVER swallowed!
-    const confirmMsCeilingTs = `${Math.floor(cleanMs / 1000)}.${String((cleanMs % 1000) * 1000 + 999).padStart(6, "0")}`;
-    const candidates: string[] = [confirmTs];
-    if (link.lastHistoryTs) candidates.push(link.lastHistoryTs);
-    if (link.cutoverAfterTs) candidates.push(link.cutoverAfterTs);
+    // Freeze ownership cutoverAfterTs strictly at the exact recorded confirmation timestamp (0µs fudge!).
+    // History scanning NEVER advances cutoverAfterTs; it may only advance lastHistoryTs up to <= confirmTs
+    // so post-confirmation messages returned by an overlapping history scan (e.g. 20.100500 after 20.100000)
+    // are NEVER swallowed as already scanned!
+    link.cutoverAfterTs = maxSlackTs(link.cutoverAfterTs, confirmTs);
+
+    const historyCandidates: string[] = [confirmTs];
+    if (link.lastHistoryTs && compareSlackTs(link.lastHistoryTs, confirmTs) <= 0) {
+      historyCandidates.push(link.lastHistoryTs);
+    }
 
     try {
       const tokens = await this.secretStore.load();
@@ -2224,31 +2179,28 @@ export class SlackChannelBridge {
           limit: 10,
         });
         for (const m of latest.messages) {
-          // Only fold timestamps within or before the confirmation millisecond so post-confirmation
-          // messages arriving while history is in flight NEVER advance cutoverAfterTs past cutover!
           if (
             typeof m.ts === "string" &&
             m.ts.trim() &&
-            compareSlackTs(m.ts.trim(), confirmMsCeilingTs) <= 0
+            compareSlackTs(m.ts.trim(), confirmTs) <= 0
           ) {
-            candidates.push(m.ts.trim());
+            historyCandidates.push(m.ts.trim());
           }
           if (
             typeof m.latest_reply === "string" &&
             m.latest_reply.trim() &&
-            compareSlackTs(m.latest_reply.trim(), confirmMsCeilingTs) <= 0
+            compareSlackTs(m.latest_reply.trim(), confirmTs) <= 0
           ) {
-            candidates.push(m.latest_reply.trim());
+            historyCandidates.push(m.latest_reply.trim());
           }
         }
       }
     } catch {
-      // Fall back to max of confirmTs and existing cursors
+      // Fall back to confirmTs
     }
 
-    const cutoverTs = candidates.sort(compareSlackTs).at(-1) ?? confirmTs;
-    link.cutoverAfterTs = cutoverTs;
-    link.lastHistoryTs = cutoverTs;
+    const historyScanTs = historyCandidates.sort(compareSlackTs).at(-1) ?? confirmTs;
+    link.lastHistoryTs = maxSlackTs(link.lastHistoryTs, historyScanTs);
   }
 
   async setTeamLinkTransport(
@@ -2494,12 +2446,11 @@ export class SlackChannelBridge {
     }
 
     const cfg = this.getConfig();
-    const { threadBindings, inboundDeliveries } = this.ensureMaps();
     const bindingKey = makeThreadBindingKey(slackChannelId, rootThreadTs);
-    const existing = threadBindings[bindingKey];
-    if (existing && existing.hq2ThreadId !== hq2ThreadId) {
+    const earlyExisting = cfg.threadBindings?.[bindingKey];
+    if (earlyExisting && earlyExisting.hq2ThreadId !== hq2ThreadId) {
       throw new Error(
-        `Slack thread ${slackChannelId}:${rootThreadTs} is already bound to Board thread "${existing.hq2ThreadId}" (refusing to overwrite with "${hq2ThreadId}").`,
+        `Slack thread ${slackChannelId}:${rootThreadTs} is already bound to Board thread "${earlyExisting.hq2ThreadId}" (refusing to overwrite with "${hq2ThreadId}").`,
       );
     }
 
@@ -2528,40 +2479,68 @@ export class SlackChannelBridge {
       }
     }
 
-    const nowIso = new Date(this.now()).toISOString();
+    // Serialize mutation + drain per Slack discussion key and RE-READ cfg.threadBindings[bindingKey]
+    // immediately before assignment so concurrent bindExistingThread calls never overwrite the first confirmed binding!
+    const prevBindTail = this.inFlightThreadBinds.get(bindingKey) ?? Promise.resolve();
+    const bindCommitPromise = prevBindTail
+      .catch(() => {})
+      .then(async (): Promise<{ binding: SlackThreadBinding; drainedCount: number }> => {
+        const currentCfg = this.getConfig();
+        const { threadBindings, inboundDeliveries } = this.ensureMaps();
+        const currentExisting = threadBindings[bindingKey];
+        if (currentExisting && currentExisting.hq2ThreadId !== hq2ThreadId) {
+          throw new Error(
+            `Slack thread ${slackChannelId}:${rootThreadTs} is already bound to Board thread "${currentExisting.hq2ThreadId}" (refusing to overwrite with "${hq2ThreadId}").`,
+          );
+        }
 
-    const binding: SlackThreadBinding = {
-      slackChannelId,
-      rootThreadTs,
-      hq2ThreadId,
-      teamId: link.teamId,
-      boardChannel: validatedBoardChannel,
-      lastSeenReplyTs: existing?.lastSeenReplyTs ?? rootThreadTs,
-      updatedAt: nowIso,
-    };
-    threadBindings[bindingKey] = binding;
-    cfg.threadBindings = trimBoundedRecord(threadBindings, MAX_THREAD_BINDINGS);
-    this.refreshUnboundPreCutoverCoverageGap(link);
-    await this.saveConfig();
+        const nowIso = new Date(this.now()).toISOString();
+        const binding: SlackThreadBinding = {
+          slackChannelId,
+          rootThreadTs,
+          hq2ThreadId,
+          teamId: link.teamId,
+          boardChannel: validatedBoardChannel,
+          lastSeenReplyTs: currentExisting?.lastSeenReplyTs ?? rootThreadTs,
+          updatedAt: nowIso,
+        };
+        threadBindings[bindingKey] = binding;
+        currentCfg.threadBindings = trimBoundedRecord(threadBindings, MAX_THREAD_BINDINGS);
+        this.refreshUnboundPreCutoverCoverageGap(link);
+        await this.saveConfig();
 
-    const pendingKeys = Object.entries(inboundDeliveries)
-      .filter(
-        ([, entry]) =>
-          entry &&
-          entry.status !== "delivered" &&
-          entry.slackChannelId === slackChannelId &&
-          entry.threadTs === rootThreadTs &&
-          entry.ts !== rootThreadTs,
-      )
-      .map(([k]) => k);
+        const pendingKeys = Object.entries(inboundDeliveries)
+          .filter(
+            ([, entry]) =>
+              entry &&
+              entry.status !== "delivered" &&
+              entry.slackChannelId === slackChannelId &&
+              entry.threadTs === rootThreadTs &&
+              entry.ts !== rootThreadTs,
+          )
+          .map(([k]) => k);
 
-    await this.drainInboundInbox({ includeUncertain: true });
+        await this.drainInboundInbox({ includeUncertain: true });
 
-    const drainedCount = pendingKeys.filter(
-      (k) => cfg.inboundDeliveries?.[k]?.status === "delivered",
-    ).length;
+        const drainedCount = pendingKeys.filter(
+          (k) => currentCfg.inboundDeliveries?.[k]?.status === "delivered",
+        ).length;
 
-    return { binding, drainedCount };
+        return { binding, drainedCount };
+      });
+
+    const tailVoid = bindCommitPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.inFlightThreadBinds.set(bindingKey, tailVoid);
+    try {
+      return await bindCommitPromise;
+    } finally {
+      if (this.inFlightThreadBinds.get(bindingKey) === tailVoid) {
+        this.inFlightThreadBinds.delete(bindingKey);
+      }
+    }
   }
 
   async unlinkTeam(teamId: string, options?: { deleteIdentityApps?: boolean }): Promise<boolean> {

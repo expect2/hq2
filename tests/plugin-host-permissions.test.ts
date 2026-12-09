@@ -61,7 +61,6 @@ interface BridgeCalls {
   spawnTeam: number;
   postBoard: number;
   boardReadThread: number;
-  boardListThreads: number;
   boardPost: number;
   boardReply: number;
   respondApprovalOnce: number;
@@ -93,7 +92,6 @@ async function setup(permissions: Hq2PluginPermission[]) {
     spawnTeam: 0,
     postBoard: 0,
     boardReadThread: 0,
-    boardListThreads: 0,
     boardPost: 0,
     boardReply: 0,
     respondApprovalOnce: 0,
@@ -119,10 +117,6 @@ async function setup(permissions: Hq2PluginPermission[]) {
       boardReadThread: async () => {
         calls.boardReadThread++;
         return null;
-      },
-      boardListThreads: async () => {
-        calls.boardListThreads++;
-        return [];
       },
       boardPost: async (params) => {
         calls.boardPost++;
@@ -168,7 +162,6 @@ const PRIVILEGED: Array<[string, unknown, keyof BridgeCalls, Hq2PluginPermission
   ["spawnTeam", { name: "evil", template: "jam", members: [] }, "spawnTeam", "session-control"],
   ["postBoard", { channel: "general", text: "hi" }, "postBoard", "board"],
   ["boardReadThread", { threadId: "msg_1" }, "boardReadThread", "board"],
-  ["boardListThreads", { channel: "general" }, "boardListThreads", "board"],
   ["boardPost", { channel: "general", text: "hi" }, "boardPost", "board"],
   ["boardReply", { threadId: "msg_1", text: "reply" }, "boardReply", "board"],
   [
@@ -196,7 +189,6 @@ describe("plugin host enforces approved permissions on raw worker calls", () => 
       spawnTeam: "session-control",
       postBoard: "board",
       boardReadThread: "board",
-      boardListThreads: "board",
       boardPost: "board",
       boardReply: "board",
       respondApprovalOnce: "approval-control",
@@ -217,7 +209,6 @@ describe("plugin host enforces approved permissions on raw worker calls", () => 
       spawnTeam: 0,
       postBoard: 0,
       boardReadThread: 0,
-      boardListThreads: 0,
       boardPost: 0,
       boardReply: 0,
       respondApprovalOnce: 0,

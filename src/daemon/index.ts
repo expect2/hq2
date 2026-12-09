@@ -662,7 +662,6 @@ export class Hq2Daemon {
           await this.boardRouter.postMessage({ channel, text, asProfile: "hq2", labels });
         },
         boardReadThread: (threadId, opts) => this.readBoardThread(threadId, opts),
-        boardListThreads: (channel) => this.listBoardThreads(channel),
         boardPost: (params) =>
           this.postBoardMessage(params.channel, params.text, params.labels, {
             asProfile: params.asProfile,

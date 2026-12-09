@@ -8,7 +8,6 @@ import type {
   AgentSession,
   BoardMessage,
   BoardThread,
-  BoardThreadSummary,
   CreateTeamParams,
   DaemonEvent,
   ExternalSessionCandidate,
@@ -61,7 +60,6 @@ export interface PluginHostBridge {
     threadId: string,
     options?: { tail?: number; after?: string },
   ) => Promise<BoardThread | null>;
-  boardListThreads?: (channel?: string) => Promise<BoardThreadSummary[]>;
   boardPost?: (params: {
     channel: string;
     text: string;
@@ -113,7 +111,6 @@ export const WORKER_CALL_PERMISSIONS: Readonly<Record<string, Hq2PluginPermissio
     spawnTeam: "session-control",
     postBoard: "board",
     boardReadThread: "board",
-    boardListThreads: "board",
     boardPost: "board",
     boardReply: "board",
     respondApprovalOnce: "approval-control",
@@ -785,15 +782,6 @@ export class PluginHost {
         }
         const p = params as { threadId: string; options?: { tail?: number; after?: string } };
         return await this.bridge.boardReadThread(String(p?.threadId ?? ""), p?.options);
-      }
-      case "boardListThreads": {
-        if (!this.bridge.boardListThreads) {
-          return [];
-        }
-        const p = params as { channel?: string } | undefined;
-        return await this.bridge.boardListThreads(
-          typeof p?.channel === "string" ? p.channel : undefined,
-        );
       }
       case "boardPost": {
         if (!this.bridge.boardPost) {

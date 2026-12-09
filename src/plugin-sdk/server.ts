@@ -2,7 +2,6 @@ import type {
   AgentSession,
   BoardMessage,
   BoardThread,
-  BoardThreadSummary,
   CreateTeamParams,
   DaemonEvent,
   ExternalSessionCandidate,
@@ -84,8 +83,6 @@ export interface ServerPluginContext {
     threadId: string,
     options?: { tail?: number; after?: string },
   ): Promise<BoardThread | null>;
-  /** Lists Board or local thread summaries for a channel (requires approved `"board"` permission). */
-  boardListThreads(channel?: string): Promise<BoardThreadSummary[]>;
   /** Posts a new root Board or local conversation message and returns the posted message (requires approved `"board"` permission). */
   boardPost(params: {
     channel: string;
