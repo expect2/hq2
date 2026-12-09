@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getHq2Paths } from "../shared/paths.js";
 import type {
@@ -22,6 +22,7 @@ import { TurnCliDriver } from "./protocol/turn-cli-driver.js";
 import {
   defaultSpawnProcess,
   isPrePromptFailure,
+  markPrePromptFailure,
   type InteractionResponsePayload,
   type ProtocolDriver,
   type ProtocolDriverCallbacks,
@@ -83,10 +84,21 @@ export interface ProtocolRunnerHooks {
     sessionId: string,
   ): Promise<{
     text: string;
+    assignmentId?: string;
+    sourceMessageId?: string;
     beforeWrite?(): void;
     commit(status?: "dispatched" | "uncertain"): void;
     release?(): void;
   } | null>;
+  onPrivateTurnCompleted?(
+    sessionId: string,
+    assignmentId: string,
+    info?: {
+      succeeded?: boolean;
+      hadError?: boolean;
+      interrupted?: boolean;
+    },
+  ): void;
   onQuotaSignal?(
     sessionId: string,
     signal: QuotaSignal,
@@ -116,6 +128,9 @@ export interface ProtocolRunnerHooks {
 
 interface ProtocolRuntimeEntry {
   sessionId: string;
+  /** Present ONLY on isolated private Slack assignment runtimes (`${ownerSessionId}::assign::${privateAssignmentId}`). */
+  ownerSessionId?: string;
+  privateAssignmentId?: string;
   session: AgentSession;
   driver: ProtocolDriver | null;
   driverGen: number;
@@ -127,7 +142,11 @@ interface ProtocolRuntimeEntry {
   nextSteerSeq: number;
   /** True while the next turn is being assembled (board notes are being collected). */
   draining: boolean;
-  queue: Array<QueuedPrompt & { steerOrder?: number }>;
+  queue: Array<QueuedPrompt & { steerOrder?: number; sourceMessageId?: string }>;
+  /** Source message ID currently executing on a private assignment runtime, if any. */
+  activeSourceMessageId?: string;
+  /** Source message IDs already dispatched on this private assignment runtime during this daemon lifetime. */
+  deliveredSourceMessageIds: Set<string>;
   /** Serializes concurrent native steering writes so back-to-back corrections preserve strict send order. */
   steerChain: Promise<unknown>;
   closingForAttach: boolean;
@@ -136,6 +155,10 @@ interface ProtocolRuntimeEntry {
   pendingInteractions: Map<string, PendingInteraction>;
   pendingInteractionInputs: Map<string, Record<string, unknown> | undefined>;
   pendingPermissionItemIds: Map<string, string>;
+  /** Operator-visible scoped interaction ID -> driver-native request ID (differs on private assignments). */
+  nativeInteractionIds: Map<string, string>;
+  /** Driver-native request ID -> operator-visible scoped interaction ID. */
+  scopedInteractionIds: Map<string, string>;
   autoApprovePermissions: boolean;
   allowedTools: Set<string>;
   plan: SessionPlanState | null;
@@ -166,6 +189,7 @@ interface ProtocolRuntimeEntry {
 }
 
 const MAX_MEMORY_ITEMS = 240;
+const MAX_PRIVATE_DISPATCH_RECEIPTS = 2000;
 
 class SessionItemStore {
   private items: ConversationItem[] = [];
@@ -297,10 +321,31 @@ class SessionItemStore {
  */
 export class ProtocolSessionManager {
   private readonly streamsDir: string;
+  private readonly privateStreamsDir: string;
   private readonly spawnProcess: SpawnProcessFn;
   private readonly diskReader: DiskTranscriptReader;
   private readonly stores = new Map<string, SessionItemStore>();
+  private readonly privateStores = new Map<string, SessionItemStore>();
   private readonly entries = new Map<string, ProtocolRuntimeEntry>();
+  private readonly privateEntries = new Map<string, ProtocolRuntimeEntry>();
+  private readonly privateHarnessSessionIds = new Map<string, string>();
+  private readonly persistedPrivateQueues = new Map<
+    string,
+    {
+      ownerSessionId: string;
+      assignmentId: string;
+      items: Array<QueuedPrompt & { sourceMessageId?: string }>;
+    }
+  >();
+  /**
+   * Bounded FIFO durable receipt ledger for native-dispatched private Slack instructions,
+   * keyed by `${runtimeKey}\0${sourceMessageId}` and persisted at
+   * `<privateStreamsDir>/dispatched-receipts.json` (`0o600` in `0o700` dir).
+   */
+  private readonly dispatchedPrivateReceipts = new Map<
+    string,
+    { state: "dispatched" | "uncertain"; recordedAt: string }
+  >();
 
   constructor(
     private readonly hooks: ProtocolRunnerHooks,
@@ -312,9 +357,654 @@ export class ProtocolSessionManager {
   ) {
     const paths = getHq2Paths(options?.hq2Home);
     this.streamsDir = join(paths.home, "streams");
+    this.privateStreamsDir = join(this.streamsDir, "private-assignments");
     mkdirSync(this.streamsDir, { recursive: true });
     this.spawnProcess = options?.spawnProcess ?? defaultSpawnProcess;
     this.diskReader = new DiskTranscriptReader(options?.homeDir);
+    this.loadPrivateQueuesFromDisk();
+    this.loadDispatchedPrivateReceiptsFromDisk();
+  }
+
+  private getPrivateQueuesFilePath(): string {
+    return join(this.privateStreamsDir, "pending-queues.json");
+  }
+
+  private getPrivateDispatchReceiptsFilePath(): string {
+    return join(this.privateStreamsDir, "dispatched-receipts.json");
+  }
+
+  private privateReceiptKey(runtimeKey: string, sourceMessageId: string): string {
+    return `${runtimeKey}\0${sourceMessageId}`;
+  }
+
+  private loadDispatchedPrivateReceiptsFromDisk(): void {
+    const filePath = this.getPrivateDispatchReceiptsFilePath();
+    if (!existsSync(filePath)) return;
+    try {
+      const raw = readFileSync(filePath, "utf8");
+      const parsed = JSON.parse(raw) as {
+        version?: unknown;
+        receipts?: Record<string, { state?: unknown; recordedAt?: unknown }>;
+      };
+      if (parsed?.version !== 1 || !parsed.receipts || typeof parsed.receipts !== "object") return;
+      for (const [key, rec] of Object.entries(parsed.receipts)) {
+        if (rec?.state !== "dispatched" && rec?.state !== "uncertain") continue;
+        const recordedAt =
+          typeof rec.recordedAt === "string" && rec.recordedAt.trim()
+            ? rec.recordedAt
+            : new Date().toISOString();
+        this.dispatchedPrivateReceipts.set(key, { state: rec.state, recordedAt });
+      }
+      while (this.dispatchedPrivateReceipts.size > MAX_PRIVATE_DISPATCH_RECEIPTS) {
+        const oldest = this.dispatchedPrivateReceipts.keys().next().value;
+        if (!oldest) break;
+        this.dispatchedPrivateReceipts.delete(oldest);
+      }
+    } catch {
+      // ignore corrupt receipt sidecar
+    }
+  }
+
+  private saveDispatchedPrivateReceiptsToDisk(options?: { throwOnError?: boolean }): void {
+    const filePath = this.getPrivateDispatchReceiptsFilePath();
+    if (this.dispatchedPrivateReceipts.size === 0) {
+      if (existsSync(filePath)) {
+        try {
+          unlinkSync(filePath);
+        } catch (err) {
+          if (options?.throwOnError) throw err;
+        }
+      }
+      return;
+    }
+    const receipts: Record<string, { state: "dispatched" | "uncertain"; recordedAt: string }> = {};
+    for (const [key, val] of this.dispatchedPrivateReceipts.entries()) {
+      receipts[key] = val;
+    }
+    let tmpPath: string | null = null;
+    try {
+      mkdirSync(this.privateStreamsDir, { recursive: true, mode: 0o700 });
+      try {
+        chmodSync(this.privateStreamsDir, 0o700);
+      } catch {
+        // non-fatal
+      }
+      tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+      writeFileSync(tmpPath, JSON.stringify({ version: 1, receipts }, null, 2), {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      try {
+        chmodSync(tmpPath, 0o600);
+      } catch {
+        // non-fatal
+      }
+      renameSync(tmpPath, filePath);
+      tmpPath = null;
+    } catch (err) {
+      if (tmpPath && existsSync(tmpPath)) {
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      if (options?.throwOnError) {
+        throw err;
+      }
+    }
+  }
+
+  private recordPrivateDispatchReceipt(
+    runtimeKey: string,
+    sourceMessageId: string,
+    state: "dispatched" | "uncertain",
+    options?: { throwOnError?: boolean },
+  ): void {
+    const key = this.privateReceiptKey(runtimeKey, sourceMessageId);
+    const snapshot = options?.throwOnError
+      ? [...this.dispatchedPrivateReceipts.entries()]
+      : undefined;
+    // Re-insert so recency order reflects latest update for bounded FIFO eviction
+    this.dispatchedPrivateReceipts.delete(key);
+    this.dispatchedPrivateReceipts.set(key, {
+      state,
+      recordedAt: new Date().toISOString(),
+    });
+    while (this.dispatchedPrivateReceipts.size > MAX_PRIVATE_DISPATCH_RECEIPTS) {
+      const oldest = this.dispatchedPrivateReceipts.keys().next().value;
+      if (!oldest) break;
+      this.dispatchedPrivateReceipts.delete(oldest);
+    }
+    try {
+      this.saveDispatchedPrivateReceiptsToDisk(options);
+    } catch (err) {
+      if (snapshot) {
+        this.dispatchedPrivateReceipts.clear();
+        for (const [k, v] of snapshot) {
+          this.dispatchedPrivateReceipts.set(k, v);
+        }
+      }
+      throw err;
+    }
+  }
+
+  private loadPrivateQueuesFromDisk(): void {
+    const filePath = this.getPrivateQueuesFilePath();
+    if (!existsSync(filePath)) return;
+    try {
+      const raw = readFileSync(filePath, "utf8");
+      const parsed = JSON.parse(raw) as {
+        version?: unknown;
+        queues?: Record<
+          string,
+          { ownerSessionId?: unknown; assignmentId?: unknown; items?: unknown }
+        >;
+      };
+      if (parsed?.version !== 1 || !parsed.queues || typeof parsed.queues !== "object") return;
+      for (const [key, rec] of Object.entries(parsed.queues)) {
+        if (
+          typeof rec?.ownerSessionId !== "string" ||
+          typeof rec?.assignmentId !== "string" ||
+          !Array.isArray(rec.items)
+        ) {
+          continue;
+        }
+        const items: Array<QueuedPrompt & { sourceMessageId?: string }> = [];
+        for (const q of rec.items) {
+          if (typeof q === "string" && q.trim().length > 0) {
+            items.push({ text: q });
+            continue;
+          }
+          if (
+            q &&
+            typeof q === "object" &&
+            typeof (q as QueuedPrompt).text === "string" &&
+            (q as QueuedPrompt).text.trim().length > 0
+          ) {
+            const obj = q as QueuedPrompt & { sourceMessageId?: unknown };
+            items.push({
+              text: obj.text,
+              ...(obj.source ? { source: obj.source } : {}),
+              ...(obj.queuedAt ? { queuedAt: obj.queuedAt } : {}),
+              ...(typeof obj.sourceMessageId === "string" && obj.sourceMessageId.trim()
+                ? { sourceMessageId: obj.sourceMessageId.trim() }
+                : {}),
+            });
+          }
+        }
+        if (items.length > 0) {
+          this.persistedPrivateQueues.set(key, {
+            ownerSessionId: rec.ownerSessionId,
+            assignmentId: rec.assignmentId,
+            items,
+          });
+        }
+      }
+    } catch {
+      // ignore corrupt sidecar
+    }
+  }
+
+  private savePrivateQueuesToDisk(options?: { throwOnError?: boolean }): void {
+    const queues: Record<
+      string,
+      {
+        ownerSessionId: string;
+        assignmentId: string;
+        items: Array<QueuedPrompt & { sourceMessageId?: string }>;
+      }
+    > = {};
+    // Preserve persisted queues for private runtimes not yet hydrated in this process
+    for (const [key, rec] of this.persistedPrivateQueues.entries()) {
+      if (this.privateEntries.has(key)) continue;
+      if (rec.items.length > 0) {
+        queues[key] = {
+          ownerSessionId: rec.ownerSessionId,
+          assignmentId: rec.assignmentId,
+          items: rec.items.map(({ text, source, queuedAt, sourceMessageId }) => ({
+            text,
+            ...(source ? { source } : {}),
+            ...(queuedAt ? { queuedAt } : {}),
+            ...(sourceMessageId ? { sourceMessageId } : {}),
+          })),
+        };
+      }
+    }
+    for (const [key, entry] of this.privateEntries.entries()) {
+      if (!entry.ownerSessionId || !entry.privateAssignmentId) continue;
+      if (entry.queue.length > 0) {
+        const items = entry.queue.map(({ text, source, queuedAt, sourceMessageId }) => ({
+          text,
+          ...(source ? { source } : {}),
+          ...(queuedAt ? { queuedAt } : {}),
+          ...(sourceMessageId ? { sourceMessageId } : {}),
+        }));
+        queues[key] = {
+          ownerSessionId: entry.ownerSessionId,
+          assignmentId: entry.privateAssignmentId,
+          items,
+        };
+      }
+    }
+
+    const syncPersistedCache = () => {
+      this.persistedPrivateQueues.clear();
+      for (const [key, rec] of Object.entries(queues)) {
+        this.persistedPrivateQueues.set(key, rec);
+      }
+    };
+
+    const filePath = this.getPrivateQueuesFilePath();
+    if (Object.keys(queues).length === 0) {
+      if (existsSync(filePath)) {
+        try {
+          unlinkSync(filePath);
+        } catch (err) {
+          if (options?.throwOnError) throw err;
+        }
+      }
+      syncPersistedCache();
+      return;
+    }
+    let tmpPath: string | null = null;
+    try {
+      mkdirSync(this.privateStreamsDir, { recursive: true, mode: 0o700 });
+      try {
+        chmodSync(this.privateStreamsDir, 0o700);
+      } catch {
+        // non-fatal on filesystems without chmod
+      }
+      tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+      writeFileSync(tmpPath, JSON.stringify({ version: 1, queues }, null, 2), {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      try {
+        chmodSync(tmpPath, 0o600);
+      } catch {
+        // non-fatal
+      }
+      renameSync(tmpPath, filePath);
+      tmpPath = null;
+      syncPersistedCache();
+    } catch (err) {
+      if (tmpPath && existsSync(tmpPath)) {
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      if (options?.throwOnError) {
+        throw err;
+      }
+    }
+  }
+
+  private privateRuntimeKey(sessionId: string, assignmentId: string): string {
+    return `${sessionId}::assign::${assignmentId}`;
+  }
+
+  private getPrivateStorePath(ownerSessionId: string, assignmentId: string): string {
+    const safeOwner = ownerSessionId.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const safeAssign = assignmentId.replace(/[^a-zA-Z0-9._-]/g, "_");
+    return join(this.privateStreamsDir, `${safeOwner}__${safeAssign}.items.jsonl`);
+  }
+
+  private getPrivateStore(ownerSessionId: string, assignmentId: string): SessionItemStore {
+    const key = this.privateRuntimeKey(ownerSessionId, assignmentId);
+    let store = this.privateStores.get(key);
+    if (!store) {
+      mkdirSync(this.privateStreamsDir, { recursive: true, mode: 0o700 });
+      store = new SessionItemStore(this.getPrivateStorePath(ownerSessionId, assignmentId));
+      this.privateStores.set(key, store);
+    }
+    return store;
+  }
+
+  private getStoreForEntry(entry: ProtocolRuntimeEntry): SessionItemStore {
+    if (entry.privateAssignmentId && entry.ownerSessionId) {
+      return this.getPrivateStore(entry.ownerSessionId, entry.privateAssignmentId);
+    }
+    return this.getStore(entry.sessionId);
+  }
+
+  private emitStatusChange(
+    entry: ProtocolRuntimeEntry,
+    status: SessionRuntimeStatus,
+    detail?: string,
+  ): void {
+    if (entry.privateAssignmentId) return;
+    this.hooks.onStatusChange(entry.sessionId, status, detail);
+  }
+
+  private emitSessionIdDiscovered(entry: ProtocolRuntimeEntry, hid: string): void {
+    if (entry.privateAssignmentId) {
+      this.privateHarnessSessionIds.set(entry.sessionId, hid);
+      entry.session.harnessSessionId = hid;
+      return;
+    }
+    this.hooks.onSessionIdDiscovered(entry.sessionId, hid);
+    if (hid !== entry.session.harnessSessionId) {
+      entry.session.harnessSessionId = hid;
+    }
+  }
+
+  private emitSessionPersisted(entry: ProtocolRuntimeEntry): void {
+    if (entry.privateAssignmentId) return;
+    this.hooks.onSessionPersisted(entry.sessionId);
+  }
+
+  private emitQueueChanged(entry: ProtocolRuntimeEntry): void {
+    if (entry.privateAssignmentId) return;
+    this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
+  }
+
+  private emitTurnCompleted(
+    entry: ProtocolRuntimeEntry,
+    info?: {
+      succeeded?: boolean;
+      hitQuota?: boolean;
+      hadError?: boolean;
+      interrupted?: boolean;
+      hadApiActivity?: boolean;
+      hadAssistantReply?: boolean;
+      completedAnalyticsIds?: string[];
+    },
+  ): void {
+    if (entry.privateAssignmentId && entry.ownerSessionId) {
+      this.hooks.onPrivateTurnCompleted?.(entry.ownerSessionId, entry.privateAssignmentId, {
+        succeeded: info?.succeeded,
+        hadError: info?.hadError,
+        interrupted: info?.interrupted,
+      });
+      return;
+    }
+    this.hooks.onTurnCompleted(entry.sessionId, info);
+  }
+
+  private getOrCreatePrivateEntry(
+    ownerSession: AgentSession,
+    assignmentId: string,
+  ): ProtocolRuntimeEntry {
+    const key = this.privateRuntimeKey(ownerSession.id, assignmentId);
+    const isolatedHarnessId = this.privateHarnessSessionIds.get(key);
+    // Cloned shadow session keeps `id: ownerSession.id` for HQ2_SESSION_ID ownership checks,
+    // while using strictly the assignment's own isolated `harnessSessionId` (never the public one!).
+    const isolatedSession: AgentSession = {
+      ...ownerSession,
+      harnessSessionId: isolatedHarnessId,
+      activeBoardThreadId: undefined,
+      activeBoardThreadIds: undefined,
+      activeBoardChannel: undefined,
+      queuedWakeups: [],
+    };
+    let entry = this.privateEntries.get(key);
+    if (!entry) {
+      entry = {
+        sessionId: key,
+        ownerSessionId: ownerSession.id,
+        privateAssignmentId: assignmentId,
+        session: isolatedSession,
+        driver: null,
+        driverGen: 0,
+        busy: false,
+        runSeq: 0,
+        nextSteerSeq: 0,
+        draining: false,
+        queue: (this.persistedPrivateQueues.get(key)?.items ?? []).map((q) => ({ ...q })),
+        activeSourceMessageId: undefined,
+        deliveredSourceMessageIds: new Set(),
+        steerChain: Promise.resolve(),
+        closingForAttach: false,
+        closingForStop: false,
+        pendingInteractions: new Map(),
+        pendingInteractionInputs: new Map(),
+        pendingPermissionItemIds: new Map(),
+        nativeInteractionIds: new Map(),
+        scopedInteractionIds: new Map(),
+        autoApprovePermissions: Boolean(ownerSession.autoApprovePermissions),
+        allowedTools: new Set(),
+        plan: null,
+        contextUsage: null,
+        availableCommands: [],
+        streamedAssistantInTurn: false,
+        turnHadModelActivity: false,
+        turnCompletedInRun: false,
+        activeAssistantId: null,
+        activeThinkingId: null,
+        activeThinkingStartedAt: null,
+        activeTurnAnalyticsIds: [],
+        toolsByCallId: new Map(),
+        turnFailedError: null,
+        turnQuotaExhaustedSignal: null,
+        headlessPermissionDenied: null,
+        needsAttention: null,
+      };
+      this.privateEntries.set(key, entry);
+    } else {
+      entry.session = {
+        ...isolatedSession,
+        harnessSessionId: this.privateHarnessSessionIds.get(key) ?? entry.session.harnessSessionId,
+      };
+    }
+    return entry;
+  }
+
+  /**
+   * Dispatches a private Slack assignment turn in its own isolated native conversation,
+   * driver, queue, and private JSONL transcript store (never sharing `harnessSessionId`
+   * or `${sessionId}.items.jsonl` with the persistent session's public conversation!).
+   */
+  async sendPrivateAssignmentMessage(
+    ownerSession: AgentSession,
+    assignmentId: string,
+    prompt: string,
+    options?: {
+      onBeforePromptWrite?: () => void;
+      sourceMessageId?: string;
+      /** Internal flag when draining an already-shifted head item from `entry.queue`. */
+      fromDrain?: boolean;
+    },
+  ): Promise<{
+    queued: boolean;
+    steered: boolean;
+    accepted?: boolean;
+    dispatchOutcome?: ProtocolDispatchOutcome;
+  }> {
+    const trimmed = prompt.trim();
+    if (!trimmed) return { queued: false, steered: false };
+    const entry = this.getOrCreatePrivateEntry(ownerSession, assignmentId);
+    entry.closingForAttach = false;
+    entry.closingForStop = false;
+    const sourceMessageId = options?.sourceMessageId?.trim() || undefined;
+
+    // Source-ID deduplication across durable receipt ledger, active turn, and persisted/in-memory queue
+    // (distinct sourceMessageIds with identical text remain distinct instructions!).
+    if (sourceMessageId && !options?.fromDrain) {
+      const durableReceipt = this.dispatchedPrivateReceipts.get(
+        this.privateReceiptKey(entry.sessionId, sourceMessageId),
+      );
+      if (durableReceipt?.state === "uncertain") {
+        return { queued: false, steered: false, accepted: false, dispatchOutcome: "uncertain" };
+      }
+      if (
+        durableReceipt?.state === "dispatched" ||
+        entry.activeSourceMessageId === sourceMessageId ||
+        entry.deliveredSourceMessageIds.has(sourceMessageId)
+      ) {
+        return { queued: false, steered: false, accepted: true, dispatchOutcome: "accepted" };
+      }
+      const alreadyQueued = entry.queue.some((q) => q.sourceMessageId === sourceMessageId);
+      if (alreadyQueued) {
+        if (!entry.busy && !entry.draining && entry.pendingInteractions.size === 0) {
+          await this.drainNextQueued(entry);
+        }
+        return { queued: true, steered: false, accepted: true };
+      }
+    }
+
+    const shouldQueue =
+      entry.busy ||
+      entry.pendingInteractions.size > 0 ||
+      entry.draining ||
+      (!options?.fromDrain && entry.queue.length > 0);
+    if (shouldQueue) {
+      const prevQueue = [...entry.queue];
+      const prevNextSteerSeq = entry.nextSteerSeq;
+      this.insertQueuedPrompt(entry, {
+        text: trimmed,
+        source: { kind: "human", label: `slack-private:${assignmentId}` },
+        queuedAt: new Date().toISOString(),
+        ...(sourceMessageId ? { sourceMessageId } : {}),
+      });
+      try {
+        this.savePrivateQueuesToDisk({ throwOnError: true });
+      } catch (err) {
+        // Roll back in-memory queue mutation on persistence failure so retries stay clean!
+        entry.queue = prevQueue;
+        entry.nextSteerSeq = prevNextSteerSeq;
+        throw err;
+      }
+      if (!entry.busy && !entry.draining && entry.pendingInteractions.size === 0) {
+        await this.drainNextQueued(entry);
+      }
+      return { queued: true, steered: false, accepted: true };
+    }
+
+    const prevActiveSourceId = entry.activeSourceMessageId;
+    entry.activeSourceMessageId = sourceMessageId;
+    const wrappedBeforeWrite =
+      sourceMessageId || options?.onBeforePromptWrite
+        ? () => {
+            if (sourceMessageId) {
+              try {
+                this.recordPrivateDispatchReceipt(entry.sessionId, sourceMessageId, "uncertain", {
+                  throwOnError: true,
+                });
+              } catch (err) {
+                throw markPrePromptFailure(err);
+              }
+            }
+            options?.onBeforePromptWrite?.();
+          }
+        : undefined;
+    const outcome = await this.dispatchTurn(
+      entry,
+      trimmed,
+      { kind: "human", label: `slack-private:${assignmentId}` },
+      [],
+      wrappedBeforeWrite,
+    );
+    if (outcome === "accepted") {
+      if (sourceMessageId) {
+        try {
+          this.recordPrivateDispatchReceipt(entry.sessionId, sourceMessageId, "dispatched", {
+            throwOnError: true,
+          });
+          entry.deliveredSourceMessageIds.add(sourceMessageId);
+        } catch {
+          // Retain durable `"uncertain"` receipt in memory & on disk if confirmation write fails
+          entry.activeSourceMessageId = prevActiveSourceId;
+        }
+      }
+      return { queued: false, steered: false, accepted: true, dispatchOutcome: "accepted" };
+    }
+    if (outcome === "pre_prompt_failed") {
+      entry.activeSourceMessageId = prevActiveSourceId;
+      return { queued: false, steered: false, accepted: false, dispatchOutcome: "pre_prompt_failed" };
+    }
+    entry.activeSourceMessageId = prevActiveSourceId;
+    if (sourceMessageId) {
+      this.recordPrivateDispatchReceipt(entry.sessionId, sourceMessageId, "uncertain");
+    }
+    return { queued: false, steered: false, accepted: false, dispatchOutcome: "uncertain" };
+  }
+
+  /** Operator-local / test diagnostic accessor for an isolated private assignment runtime. */
+  getPrivateAssignmentRuntime(
+    sessionId: string,
+    assignmentId: string,
+  ): {
+    runtimeKey: string;
+    harnessSessionId?: string;
+    transcriptPath: string;
+    items: ConversationItem[];
+    busy: boolean;
+    queuedCount: number;
+  } {
+    const runtimeKey = this.privateRuntimeKey(sessionId, assignmentId);
+    const entry = this.privateEntries.get(runtimeKey);
+    const store = this.privateStores.get(runtimeKey);
+    return {
+      runtimeKey,
+      harnessSessionId: this.privateHarnessSessionIds.get(runtimeKey) ?? entry?.session.harnessSessionId,
+      transcriptPath: this.getPrivateStorePath(sessionId, assignmentId),
+      items: store ? store.getItems(200) : [],
+      busy: Boolean(entry?.busy),
+      queuedCount: entry
+        ? entry.queue.length
+        : (this.persistedPrivateQueues.get(runtimeKey)?.items.length ?? 0),
+    };
+  }
+
+  hasPersistedPrivateQueues(sessionId: string): boolean {
+    for (const entry of this.privateEntries.values()) {
+      if (entry.ownerSessionId === sessionId && entry.queue.length > 0) return true;
+    }
+    for (const rec of this.persistedPrivateQueues.values()) {
+      if (rec.ownerSessionId === sessionId && rec.items.length > 0) return true;
+    }
+    return false;
+  }
+
+  async drainPrivateQueues(ownerSession: AgentSession): Promise<boolean> {
+    const assignmentIds = new Set<string>();
+    for (const rec of this.persistedPrivateQueues.values()) {
+      if (rec.ownerSessionId === ownerSession.id && rec.items.length > 0) {
+        assignmentIds.add(rec.assignmentId);
+      }
+    }
+    for (const entry of this.privateEntries.values()) {
+      if (
+        entry.ownerSessionId === ownerSession.id &&
+        entry.privateAssignmentId &&
+        entry.queue.length > 0
+      ) {
+        assignmentIds.add(entry.privateAssignmentId);
+      }
+    }
+    let drainedAny = false;
+    for (const assignmentId of assignmentIds) {
+      const entry = this.getOrCreatePrivateEntry(ownerSession, assignmentId);
+      if (
+        entry.queue.length === 0 ||
+        entry.busy ||
+        entry.draining ||
+        entry.pendingInteractions.size > 0
+      ) {
+        continue;
+      }
+      entry.closingForAttach = false;
+      entry.closingForStop = false;
+      const head = entry.queue.shift()!;
+      const res = await this.sendPrivateAssignmentMessage(ownerSession, assignmentId, head.text, {
+        ...(head.sourceMessageId ? { sourceMessageId: head.sourceMessageId } : {}),
+        fromDrain: true,
+      });
+      if (
+        (res.dispatchOutcome === "pre_prompt_failed" || res.accepted === false) &&
+        !res.queued &&
+        !res.steered
+      ) {
+        entry.queue.unshift(head);
+      } else {
+        drainedAny = true;
+      }
+      this.savePrivateQueuesToDisk();
+    }
+    return drainedAny;
   }
 
   private getStore(sessionId: string): SessionItemStore {
@@ -340,12 +1030,16 @@ export class ProtocolSessionManager {
         nextSteerSeq: 0,
         draining: false,
         queue: [],
+        activeSourceMessageId: undefined,
+        deliveredSourceMessageIds: new Set(),
         steerChain: Promise.resolve(),
         closingForAttach: false,
         closingForStop: false,
         pendingInteractions: new Map(),
         pendingInteractionInputs: new Map(),
         pendingPermissionItemIds: new Map(),
+        nativeInteractionIds: new Map(),
+        scopedInteractionIds: new Map(),
         autoApprovePermissions: Boolean(session.autoApprovePermissions),
         allowedTools: new Set(),
         plan: null,
@@ -513,20 +1207,45 @@ export class ProtocolSessionManager {
     return this.entries.get(sessionId)?.needsAttention ?? undefined;
   }
 
-  hasPendingPermission(sessionId: string): boolean {
-    return (this.entries.get(sessionId)?.pendingInteractions.size ?? 0) > 0;
+  private getEntriesForOwner(sessionId: string): ProtocolRuntimeEntry[] {
+    const out: ProtocolRuntimeEntry[] = [];
+    const pub = this.entries.get(sessionId);
+    if (pub) out.push(pub);
+    for (const priv of this.privateEntries.values()) {
+      if (priv.ownerSessionId === sessionId) out.push(priv);
+    }
+    return out;
   }
 
-  getPendingInteraction(sessionId: string): PendingInteraction | null {
-    const entry = this.entries.get(sessionId);
-    if (!entry || entry.pendingInteractions.size === 0) return null;
-    return entry.pendingInteractions.values().next().value ?? null;
+  hasPendingPermission(sessionId: string): boolean {
+    for (const entry of this.getEntriesForOwner(sessionId)) {
+      if (entry.pendingInteractions.size > 0) return true;
+    }
+    return false;
+  }
+
+  getPendingInteraction(sessionId: string, interactionId?: string): PendingInteraction | null {
+    for (const entry of this.getEntriesForOwner(sessionId)) {
+      if (entry.pendingInteractions.size === 0) continue;
+      if (interactionId) {
+        const found = entry.pendingInteractions.get(interactionId);
+        if (found) return found;
+      } else {
+        const first = entry.pendingInteractions.values().next().value;
+        if (first) return first;
+      }
+    }
+    return null;
   }
 
   getPendingInteractions(sessionId: string): PendingInteraction[] {
-    const entry = this.entries.get(sessionId);
-    if (!entry || entry.pendingInteractions.size === 0) return [];
-    return [...entry.pendingInteractions.values()];
+    const out: PendingInteraction[] = [];
+    for (const entry of this.getEntriesForOwner(sessionId)) {
+      if (entry.pendingInteractions.size > 0) {
+        out.push(...entry.pendingInteractions.values());
+      }
+    }
+    return out;
   }
 
   getQueuedCount(sessionId: string): number {
@@ -619,7 +1338,7 @@ export class ProtocolSessionManager {
    */
   private insertQueuedPrompt(
     entry: ProtocolRuntimeEntry,
-    item: QueuedPrompt & { steerOrder?: number },
+    item: QueuedPrompt & { steerOrder?: number; sourceMessageId?: string },
   ): void {
     const itemOrder = item.steerOrder ?? ++entry.nextSteerSeq;
     const tagged = { ...item, steerOrder: itemOrder };
@@ -631,7 +1350,7 @@ export class ProtocolSessionManager {
     } else {
       entry.queue.push(tagged);
     }
-    this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
+    this.emitQueueChanged(entry);
   }
 
   /**
@@ -970,12 +1689,20 @@ export class ProtocolSessionManager {
     sessionId: string,
     response: InteractionResponsePayload & { interactionId?: string },
   ): boolean {
-    const entry = this.entries.get(sessionId);
-    if (!entry || entry.pendingInteractions.size === 0 || !entry.driver) return false;
-    const interaction = response.interactionId
-      ? entry.pendingInteractions.get(response.interactionId)
-      : entry.pendingInteractions.values().next().value;
-    if (!interaction) {
+    let entry: ProtocolRuntimeEntry | undefined;
+    let interaction: PendingInteraction | undefined;
+    for (const candidate of this.getEntriesForOwner(sessionId)) {
+      if (candidate.pendingInteractions.size === 0 || !candidate.driver) continue;
+      const hit = response.interactionId
+        ? candidate.pendingInteractions.get(response.interactionId)
+        : candidate.pendingInteractions.values().next().value;
+      if (hit) {
+        entry = candidate;
+        interaction = hit;
+        break;
+      }
+    }
+    if (!entry || !interaction || !entry.driver) {
       return false;
     }
 
@@ -984,6 +1711,7 @@ export class ProtocolSessionManager {
       : undefined;
     const effectiveDecision = response.decision ?? matchedOption?.decision;
     const permItemId = entry.pendingPermissionItemIds.get(interaction.id) ?? null;
+    const nativeId = entry.nativeInteractionIds.get(interaction.id) ?? interaction.id;
 
     const isDeny = effectiveDecision === "deny";
     const isAllowAlways =
@@ -1009,8 +1737,9 @@ export class ProtocolSessionManager {
       entry.allowedTools.add(addedTool);
     }
 
-    const ok = entry.driver.respondInteraction(interaction.id, {
-      ...response,
+    const { interactionId: _scopedId, ...driverPayload } = response;
+    const ok = entry.driver.respondInteraction(nativeId, {
+      ...driverPayload,
       decision: effectiveDecision,
     });
     if (!ok) {
@@ -1019,13 +1748,15 @@ export class ProtocolSessionManager {
       return false;
     }
 
-    if (isAllowAlways) {
+    if (isAllowAlways && !entry.privateAssignmentId) {
       this.hooks.onAutoApproveChanged?.(sessionId, true);
     }
 
     entry.pendingInteractions.delete(interaction.id);
     entry.pendingInteractionInputs.delete(interaction.id);
     entry.pendingPermissionItemIds.delete(interaction.id);
+    entry.nativeInteractionIds.delete(interaction.id);
+    entry.scopedInteractionIds.delete(nativeId);
 
     const outcome =
       interaction.kind === "question"
@@ -1039,7 +1770,7 @@ export class ProtocolSessionManager {
               : "allow";
     this.hooks.onInteractionAnswered?.(sessionId, interaction, outcome);
 
-    const store = this.getStore(sessionId);
+    const store = this.getStoreForEntry(entry);
     if (permItemId) {
       const permItem = store.findById(permItemId);
       if (permItem?.kind === "permission") {
@@ -1068,8 +1799,8 @@ export class ProtocolSessionManager {
       entry.activeAction = pending.kind === "question"
         ? `Question: ${truncateSingleLine(pending.title, 48)}`
         : `Permission required: ${pending.toolName ?? "Tool"}`;
-      this.hooks.onStatusChange(
-        entry.sessionId,
+      this.emitStatusChange(
+        entry,
         "waiting_for_input",
         pending.detail
           ? `${pending.toolName ?? pending.title}: ${truncateSingleLine(pending.detail, 80)}`
@@ -1077,15 +1808,18 @@ export class ProtocolSessionManager {
       );
     } else if (entry.busy) {
       entry.activeAction = continuingAction;
-      this.hooks.onStatusChange(entry.sessionId, "working");
+      this.emitStatusChange(entry, "working");
     } else {
       // The foreground result can precede the final background answer or withdrawal.
       entry.activeAction = undefined;
-      if (this.hooks.isQuotaPaused?.(entry.sessionId)) {
-        this.hooks.onStatusChange(entry.sessionId, "quota_limited");
+      if (this.hooks.isQuotaPaused?.(entry.ownerSessionId ?? entry.sessionId)) {
+        this.emitStatusChange(entry, "quota_limited");
       } else {
-        this.hooks.onStatusChange(entry.sessionId, entry.turnFailedError ? "crashed" : "completed",
-          entry.turnFailedError ?? undefined);
+        this.emitStatusChange(
+          entry,
+          entry.turnFailedError ? "crashed" : "completed",
+          entry.turnFailedError ?? undefined,
+        );
       }
       queueMicrotask(() => void this.drainNextQueued(entry));
     }
@@ -1129,51 +1863,150 @@ export class ProtocolSessionManager {
 
   private withdrawPendingInteractions(entry: ProtocolRuntimeEntry): void {
     for (const interaction of entry.pendingInteractions.values()) {
-      this.hooks.onInteractionWithdrawn?.(entry.sessionId, interaction);
+      this.hooks.onInteractionWithdrawn?.(entry.ownerSessionId ?? entry.sessionId, interaction);
     }
-    this.getStore(entry.sessionId).withdrawPendingPermissions();
+    this.getStoreForEntry(entry).withdrawPendingPermissions();
     entry.pendingInteractions.clear();
     entry.pendingInteractionInputs.clear();
     entry.pendingPermissionItemIds.clear();
+    entry.nativeInteractionIds.clear();
+    entry.scopedInteractionIds.clear();
   }
 
   async stopSession(
     sessionId: string,
-    options?: { forAttach?: boolean; clearQueue?: boolean },
+    options?: {
+      forAttach?: boolean;
+      clearQueue?: boolean;
+      /** Set ONLY by daemon-wide shutdown/restart (`stopAll`) so persisted private queues survive ordinary restarts. */
+      preservePersistedPrivateQueues?: boolean;
+    },
   ): Promise<void> {
     const entry = this.entries.get(sessionId);
-    if (!entry) return;
-    entry.needsAttention = null;
+    if (entry) {
+      entry.needsAttention = null;
 
-    if (options?.forAttach) {
-      entry.closingForAttach = true;
-    } else {
-      entry.closingForStop = true;
-    }
-    if (options?.clearQueue) {
-      entry.queue.length = 0;
-      this.hooks.onQueueChanged(sessionId, 0);
-    }
-    this.withdrawPendingInteractions(entry);
-    entry.activeAction = undefined;
-    entry.turnStartedAt = undefined;
-    entry.activeTurnAnalyticsIds.length = 0;
-    entry.busy = false;
+      if (options?.forAttach) {
+        entry.closingForAttach = true;
+      } else {
+        entry.closingForStop = true;
+      }
+      if (options?.clearQueue) {
+        entry.queue.length = 0;
+        this.hooks.onQueueChanged(sessionId, 0);
+      }
+      this.withdrawPendingInteractions(entry);
+      entry.activeAction = undefined;
+      entry.turnStartedAt = undefined;
+      entry.activeTurnAnalyticsIds.length = 0;
+      entry.busy = false;
 
-    entry.driverGen += 1;
-    const cleanup = entry.driverCleanup;
-    entry.driverCleanup = undefined;
-    const driver = entry.driver;
-    entry.driver = null;
-    if (driver) {
-      await driver.stop(false);
+      entry.driverGen += 1;
+      const cleanup = entry.driverCleanup;
+      entry.driverCleanup = undefined;
+      const driver = entry.driver;
+      entry.driver = null;
+      if (driver) {
+        await driver.stop(false);
+      }
+      cleanup?.();
     }
-    cleanup?.();
+
+    // Always stop any isolated private assignment runtimes owned by this session even when
+    // no public runtime entry exists in `this.entries`!
+    // Persist private queue cancellation fail-closed BEFORE acknowledging stop so a storage
+    // error leaves cancellation retryable instead of falsely confirming Stop.
+    if (!options?.forAttach) {
+      const ownedPrivateEntries = [...this.privateEntries.entries()].filter(
+        ([, privEntry]) => privEntry.ownerSessionId === sessionId,
+      );
+      if (!options?.preservePersistedPrivateQueues) {
+        const savedQueues = new Map<
+          string,
+          Array<QueuedPrompt & { steerOrder?: number; sourceMessageId?: string }>
+        >();
+        const savedPersisted = new Map(this.persistedPrivateQueues);
+        let persistedPrivateChanged = false;
+
+        for (const [key, privEntry] of ownedPrivateEntries) {
+          savedQueues.set(key, [...privEntry.queue]);
+          if (privEntry.queue.length > 0) {
+            privEntry.queue.length = 0;
+            persistedPrivateChanged = true;
+          }
+        }
+        for (const [key, rec] of [...this.persistedPrivateQueues.entries()]) {
+          if (rec.ownerSessionId === sessionId) {
+            this.persistedPrivateQueues.delete(key);
+            persistedPrivateChanged = true;
+          }
+        }
+        if (persistedPrivateChanged) {
+          try {
+            this.savePrivateQueuesToDisk({ throwOnError: true });
+          } catch (err) {
+            // Roll back in-memory queue & persisted cache so cancellation stays retryable!
+            for (const [key, prevQ] of savedQueues.entries()) {
+              const privEntry = this.privateEntries.get(key);
+              if (privEntry) privEntry.queue = prevQ;
+            }
+            this.persistedPrivateQueues.clear();
+            for (const [k, v] of savedPersisted.entries()) {
+              this.persistedPrivateQueues.set(k, v);
+            }
+            throw err;
+          }
+        }
+      }
+
+      for (const [key, privEntry] of ownedPrivateEntries) {
+        privEntry.closingForStop = true;
+        if (options?.clearQueue) {
+          privEntry.queue.length = 0;
+        }
+        privEntry.activeSourceMessageId = undefined;
+        this.withdrawPendingInteractions(privEntry);
+        privEntry.busy = false;
+        privEntry.driverGen += 1;
+        const privCleanup = privEntry.driverCleanup;
+        privEntry.driverCleanup = undefined;
+        const privDriver = privEntry.driver;
+        privEntry.driver = null;
+        if (privDriver) {
+          await privDriver.stop(false).catch(() => {});
+        }
+        privCleanup?.();
+        if (options?.clearQueue) {
+          this.privateEntries.delete(key);
+        }
+      }
+    }
   }
 
   async stopAll(): Promise<void> {
     const ids = [...this.entries.keys()];
-    await Promise.all(ids.map((id) => this.stopSession(id, { clearQueue: true })));
+    await Promise.all(
+      ids.map((id) =>
+        this.stopSession(id, { clearQueue: true, preservePersistedPrivateQueues: true }),
+      ),
+    );
+    for (const [key, privEntry] of [...this.privateEntries.entries()]) {
+      privEntry.closingForStop = true;
+      privEntry.queue.length = 0;
+      privEntry.activeSourceMessageId = undefined;
+      this.withdrawPendingInteractions(privEntry);
+      privEntry.busy = false;
+      privEntry.driverGen += 1;
+      const privCleanup = privEntry.driverCleanup;
+      privEntry.driverCleanup = undefined;
+      const privDriver = privEntry.driver;
+      privEntry.driver = null;
+      if (privDriver) {
+        await privDriver.stop(false).catch(() => {});
+      }
+      privCleanup?.();
+      this.privateEntries.delete(key);
+    }
   }
 
   async shutdownAll(): Promise<void> {
@@ -1187,7 +2020,7 @@ export class ProtocolSessionManager {
     analyticsIds: string[] = [],
     onBeforePromptWrite?: () => void,
   ): Promise<ProtocolDispatchOutcome> {
-    const store = this.getStore(entry.sessionId);
+    const store = this.getStoreForEntry(entry);
     store.push({
       id: store.nextId("u"),
       kind: "user",
@@ -1214,7 +2047,7 @@ export class ProtocolSessionManager {
     entry.turnQuotaExhaustedSignal = null;
     entry.headlessPermissionDenied = null;
     entry.needsAttention = null;
-    this.hooks.onStatusChange(entry.sessionId, "working");
+    this.emitStatusChange(entry, "working");
 
     // Reuse an already-alive persistent driver!
     if (entry.driver && entry.driver.persistent && entry.driver.isAlive()) {
@@ -1256,8 +2089,8 @@ export class ProtocolSessionManager {
             timestamp: new Date().toISOString(),
           });
           const completedAnalyticsIds = entry.activeTurnAnalyticsIds.splice(0);
-          this.hooks.onStatusChange(entry.sessionId, "crashed", msg);
-          this.hooks.onTurnCompleted?.(entry.sessionId, {
+          this.emitStatusChange(entry, "crashed", msg);
+          this.emitTurnCompleted(entry, {
             succeeded: false,
             hadError: true,
             interrupted: true,
@@ -1287,13 +2120,12 @@ export class ProtocolSessionManager {
         text: `Failed to launch protocol turn: ${msg}`,
         timestamp: new Date().toISOString(),
       });
-      this.hooks.onStatusChange(entry.sessionId, "crashed", msg);
+      this.emitStatusChange(entry, "crashed", msg);
       return "pre_prompt_failed";
     }
 
     if (built.preassignedSessionId && !entry.session.harnessSessionId) {
-      entry.session.harnessSessionId = built.preassignedSessionId;
-      this.hooks.onSessionIdDiscovered(entry.sessionId, built.preassignedSessionId);
+      this.emitSessionIdDiscovered(entry, built.preassignedSessionId);
     }
 
     const mergedEnv: NodeJS.ProcessEnv = {
@@ -1347,8 +2179,8 @@ export class ProtocolSessionManager {
         timestamp: new Date().toISOString(),
       });
       const completedAnalyticsIds = entry.activeTurnAnalyticsIds.splice(0);
-      this.hooks.onStatusChange(entry.sessionId, "crashed", msg);
-      this.hooks.onTurnCompleted?.(entry.sessionId, {
+      this.emitStatusChange(entry, "crashed", msg);
+      this.emitTurnCompleted(entry, {
         succeeded: false,
         hadError: true,
         interrupted: true,
@@ -1426,23 +2258,22 @@ export class ProtocolSessionManager {
     onDriverRetired?: () => void,
     driverGen = entry.driverGen,
   ): ProtocolDriverCallbacks {
-    const store = this.getStore(entry.sessionId);
+    const store = this.getStoreForEntry(entry);
     const isCurrentDriver = () => entry.driverGen === driverGen;
 
     return {
       onSessionId: (hid) => {
         if (!isCurrentDriver()) return;
         if (hid) {
-          this.hooks.onSessionIdDiscovered(entry.sessionId, hid);
-          if (hid !== entry.session.harnessSessionId) {
-            entry.session.harnessSessionId = hid;
-          }
+          this.emitSessionIdDiscovered(entry, hid);
         }
       },
 
       onModel: (model) => {
         if (model) {
-          this.hooks.onModelDiscovered?.(entry.sessionId, model);
+          if (!entry.privateAssignmentId) {
+            this.hooks.onModelDiscovered?.(entry.sessionId, model);
+          }
           entry.session.model = model;
         }
       },
@@ -1452,7 +2283,7 @@ export class ProtocolSessionManager {
           entry.activeAction = label;
           if (label && /waiting for .*background task/i.test(label)) {
             store.markRunningToolsFinished("ok");
-            this.hooks.onStatusChange(entry.sessionId, "working", label);
+            this.emitStatusChange(entry, "working", label);
           }
         }
       },
@@ -1601,9 +2432,18 @@ export class ProtocolSessionManager {
             if (entry.driver.respondInteraction(interaction.id, { decision: autoDecision })) return;
           }
         }
-        entry.pendingInteractions.set(interaction.id, interaction);
-        entry.pendingInteractionInputs.set(interaction.id, toolInput);
-        this.hooks.onInteractionAppeared?.(entry.sessionId, interaction);
+        const nativeId = interaction.id;
+        const scopedId = entry.privateAssignmentId
+          ? `priv:${entry.privateAssignmentId}:${nativeId}`
+          : nativeId;
+        const scopedInteraction: PendingInteraction =
+          scopedId === nativeId ? interaction : { ...interaction, id: scopedId };
+        entry.nativeInteractionIds.set(scopedId, nativeId);
+        entry.scopedInteractionIds.set(nativeId, scopedId);
+        entry.pendingInteractions.set(scopedId, scopedInteraction);
+        entry.pendingInteractionInputs.set(scopedId, toolInput);
+        const interactionSessionId = entry.ownerSessionId ?? entry.sessionId;
+        this.hooks.onInteractionAppeared?.(interactionSessionId, scopedInteraction);
         const permItem = store.push({
           id: store.nextId("perm"),
           kind: "permission",
@@ -1614,13 +2454,13 @@ export class ProtocolSessionManager {
           status: "pending",
           timestamp: interaction.requestedAt,
         });
-        entry.pendingPermissionItemIds.set(interaction.id, permItem.id);
+        entry.pendingPermissionItemIds.set(scopedId, permItem.id);
         entry.activeAction =
           interaction.kind === "question"
             ? `Question: ${truncateSingleLine(interaction.title, 48)}`
             : `Permission required: ${interaction.toolName ?? "Tool"}`;
-        this.hooks.onStatusChange(
-          entry.sessionId,
+        this.emitStatusChange(
+          entry,
           "waiting_for_input",
           interaction.detail
             ? `${interaction.toolName ?? interaction.title}: ${truncateSingleLine(interaction.detail, 80)}`
@@ -1629,13 +2469,19 @@ export class ProtocolSessionManager {
       },
 
       onInteractionResolved: (id, status, comment) => {
-        const resolvedInteraction = entry.pendingInteractions.get(id);
-        if (!entry.pendingInteractions.delete(id)) return;
-        entry.pendingInteractionInputs.delete(id);
+        const scopedId = entry.scopedInteractionIds.get(id) ?? id;
+        const resolvedInteraction = entry.pendingInteractions.get(scopedId);
+        if (!entry.pendingInteractions.delete(scopedId)) return;
+        entry.pendingInteractionInputs.delete(scopedId);
+        entry.nativeInteractionIds.delete(scopedId);
+        entry.scopedInteractionIds.delete(id);
         if (resolvedInteraction && status === "withdrawn") {
-          this.hooks.onInteractionWithdrawn?.(entry.sessionId, resolvedInteraction);
+          this.hooks.onInteractionWithdrawn?.(
+            entry.ownerSessionId ?? entry.sessionId,
+            resolvedInteraction,
+          );
         }
-        const permItemId = entry.pendingPermissionItemIds.get(id);
+        const permItemId = entry.pendingPermissionItemIds.get(scopedId);
         if (permItemId) {
           const permItem = store.findById(permItemId);
           if (permItem?.kind === "permission") {
@@ -1643,7 +2489,7 @@ export class ProtocolSessionManager {
             if (comment?.trim()) permItem.comment = comment.trim();
             store.persist();
           }
-          entry.pendingPermissionItemIds.delete(id);
+          entry.pendingPermissionItemIds.delete(scopedId);
         }
         if (status === "withdrawn") {
           this.refreshInteractionStatus(entry, "Working");
@@ -1712,17 +2558,18 @@ export class ProtocolSessionManager {
         entry.turnStartedAt = undefined;
         entry.activeTurnPrompt = undefined;
         entry.activeTurnSource = undefined;
+        entry.activeSourceMessageId = undefined;
         entry.turnQuotaExhaustedSignal = null;
         entry.turnHadModelActivity = false;
         const completedAnalyticsIds = entry.activeTurnAnalyticsIds.splice(0);
-        this.hooks.onSessionPersisted(entry.sessionId);
+        this.emitSessionPersisted(entry);
         if (quotaSig) {
           const detail = quotaSig.resetsAt
             ? `Quota resets in ${formatQuotaCountdown(quotaSig.resetsAt)}`
             : "Quota reached";
           if (entry.pendingInteractions.size > 0) this.refreshInteractionStatus(entry, "Working");
-          else this.hooks.onStatusChange(entry.sessionId, "quota_limited", detail);
-          this.hooks.onTurnCompleted(entry.sessionId, {
+          else this.emitStatusChange(entry, "quota_limited", detail);
+          this.emitTurnCompleted(entry, {
             succeeded: false,
             hitQuota: true,
             hadError,
@@ -1736,14 +2583,14 @@ export class ProtocolSessionManager {
         if (entry.pendingInteractions.size > 0) {
           this.refreshInteractionStatus(entry, "Working");
         } else if (hadError) {
-          this.hooks.onStatusChange(entry.sessionId, "crashed", errDetail);
+          this.emitStatusChange(entry, "crashed", errDetail);
         } else if (needsAttention && !meta?.interrupted) {
           entry.needsAttention = needsAttention;
-          this.hooks.onStatusChange(entry.sessionId, "waiting_for_input", needsAttention);
+          this.emitStatusChange(entry, "waiting_for_input", needsAttention);
         } else {
-          this.hooks.onStatusChange(entry.sessionId, "completed", errDetail);
+          this.emitStatusChange(entry, "completed", errDetail);
         }
-        this.hooks.onTurnCompleted(entry.sessionId, {
+        this.emitTurnCompleted(entry, {
           succeeded,
           hitQuota: false,
           hadError,
@@ -1864,15 +2711,16 @@ export class ProtocolSessionManager {
         const completedAnalyticsIds = entry.activeTurnAnalyticsIds.splice(0);
         entry.activeTurnPrompt = undefined;
         entry.activeTurnSource = undefined;
+        entry.activeSourceMessageId = undefined;
         entry.turnQuotaExhaustedSignal = null;
         if (quotaSig) {
           store.markRunningToolsFinished("error");
           const detail = quotaSig.resetsAt
             ? `Quota resets in ${formatQuotaCountdown(quotaSig.resetsAt)}`
             : "Quota reached";
-          this.hooks.onSessionPersisted(entry.sessionId);
-          this.hooks.onStatusChange(entry.sessionId, "quota_limited", detail);
-          this.hooks.onTurnCompleted(entry.sessionId, {
+          this.emitSessionPersisted(entry);
+          this.emitStatusChange(entry, "quota_limited", detail);
+          this.emitTurnCompleted(entry, {
             succeeded: false,
             hitQuota: true,
             hadAssistantReply: false,
@@ -1885,9 +2733,9 @@ export class ProtocolSessionManager {
           const denied = entry.headlessPermissionDenied;
           const detail = `Run ended after "${denied}" was denied. Use /control to retry in the native CLI.`;
           entry.needsAttention = detail;
-          this.hooks.onSessionPersisted(entry.sessionId);
-          this.hooks.onStatusChange(entry.sessionId, "waiting_for_input", detail);
-          this.hooks.onTurnCompleted(entry.sessionId, {
+          this.emitSessionPersisted(entry);
+          this.emitStatusChange(entry, "waiting_for_input", detail);
+          this.emitTurnCompleted(entry, {
             succeeded: false,
             hadAssistantReply: false,
             completedAnalyticsIds,
@@ -1910,8 +2758,8 @@ export class ProtocolSessionManager {
               timestamp: new Date().toISOString(),
             });
           }
-          this.hooks.onStatusChange(entry.sessionId, "crashed", msg);
-          this.hooks.onTurnCompleted(entry.sessionId, {
+          this.emitStatusChange(entry, "crashed", msg);
+          this.emitTurnCompleted(entry, {
             succeeded: false,
             hadError: true,
             hadAssistantReply: false,
@@ -1933,9 +2781,9 @@ export class ProtocolSessionManager {
             text: msg,
             timestamp: new Date().toISOString(),
           });
-          this.hooks.onSessionPersisted(entry.sessionId);
-          this.hooks.onStatusChange(entry.sessionId, "crashed", msg);
-          this.hooks.onTurnCompleted(entry.sessionId, {
+          this.emitSessionPersisted(entry);
+          this.emitStatusChange(entry, "crashed", msg);
+          this.emitTurnCompleted(entry, {
             succeeded: false,
             hadError: true,
             hadAssistantReply: false,
@@ -1945,13 +2793,13 @@ export class ProtocolSessionManager {
         }
 
         store.markRunningToolsFinished(entry.turnFailedError ? "error" : "ok");
-        this.hooks.onSessionPersisted(entry.sessionId);
-        this.hooks.onStatusChange(
-          entry.sessionId,
+        this.emitSessionPersisted(entry);
+        this.emitStatusChange(
+          entry,
           entry.turnFailedError ? "crashed" : "completed",
           entry.turnFailedError ?? undefined,
         );
-        this.hooks.onTurnCompleted(entry.sessionId, {
+        this.emitTurnCompleted(entry, {
           succeeded: !entry.turnFailedError,
           hadError: Boolean(entry.turnFailedError),
           hadAssistantReply: entry.streamedAssistantInTurn,
@@ -1972,13 +2820,13 @@ export class ProtocolSessionManager {
     entry.turnStartedAt = new Date().toISOString();
     if (entry.pendingInteractions.size === 0) {
       entry.activeAction = action;
-      this.hooks.onStatusChange(entry.sessionId, "working");
+      this.emitStatusChange(entry, "working");
     }
   }
 
   private appendThinkingDelta(entry: ProtocolRuntimeEntry, delta: string): void {
     if (!delta) return;
-    const store = this.getStore(entry.sessionId);
+    const store = this.getStoreForEntry(entry);
     let item = entry.activeThinkingId ? store.findById(entry.activeThinkingId) : undefined;
     if (!item || item.kind !== "thinking") {
       entry.activeThinkingStartedAt = Date.now();
@@ -2000,7 +2848,7 @@ export class ProtocolSessionManager {
 
   private finishActiveThinking(entry: ProtocolRuntimeEntry): void {
     if (!entry.activeThinkingId) return;
-    const store = this.getStore(entry.sessionId);
+    const store = this.getStoreForEntry(entry);
     const item = store.findById(entry.activeThinkingId);
     if (item && item.kind === "thinking") {
       item.active = false;
@@ -2016,7 +2864,7 @@ export class ProtocolSessionManager {
   private appendAssistantDelta(entry: ProtocolRuntimeEntry, delta: string): void {
     if (!delta) return;
     this.finishActiveThinking(entry);
-    const store = this.getStore(entry.sessionId);
+    const store = this.getStoreForEntry(entry);
     entry.streamedAssistantInTurn = true;
     let item = entry.activeAssistantId ? store.findById(entry.activeAssistantId) : undefined;
     if (!item || item.kind !== "assistant") {
@@ -2038,7 +2886,7 @@ export class ProtocolSessionManager {
 
   private finishActiveAssistant(entry: ProtocolRuntimeEntry): void {
     if (!entry.activeAssistantId) return;
-    const store = this.getStore(entry.sessionId);
+    const store = this.getStoreForEntry(entry);
     const item = store.findById(entry.activeAssistantId);
     if (item && item.kind === "assistant") {
       item.streaming = false;
@@ -2075,9 +2923,67 @@ export class ProtocolSessionManager {
     }
 
     const head = entry.queue[0];
+    if (entry.privateAssignmentId) {
+      if (!head) return;
+      entry.queue.shift();
+      if (head.sourceMessageId) {
+        const existingReceipt = this.dispatchedPrivateReceipts.get(
+          this.privateReceiptKey(entry.sessionId, head.sourceMessageId),
+        );
+        if (existingReceipt || entry.deliveredSourceMessageIds.has(head.sourceMessageId)) {
+          this.savePrivateQueuesToDisk();
+          if (entry.queue.length > 0) {
+            await this.drainNextQueued(entry);
+          }
+          return;
+        }
+      }
+      const prevActiveSourceId = entry.activeSourceMessageId;
+      entry.activeSourceMessageId = head.sourceMessageId;
+      const beforeWrite = head.sourceMessageId
+        ? () => {
+            try {
+              this.recordPrivateDispatchReceipt(entry.sessionId, head.sourceMessageId!, "uncertain", {
+                throwOnError: true,
+              });
+            } catch (err) {
+              throw markPrePromptFailure(err);
+            }
+          }
+        : undefined;
+      const outcome = await this.dispatchTurn(
+        entry,
+        head.text,
+        head.source,
+        head.analyticsId ? [head.analyticsId] : [],
+        beforeWrite,
+      );
+      if (outcome === "pre_prompt_failed") {
+        entry.activeSourceMessageId = prevActiveSourceId;
+        entry.queue.unshift(head);
+      } else if (head.sourceMessageId) {
+        if (outcome === "accepted") {
+          try {
+            this.recordPrivateDispatchReceipt(entry.sessionId, head.sourceMessageId, "dispatched", {
+              throwOnError: true,
+            });
+            entry.deliveredSourceMessageIds.add(head.sourceMessageId);
+          } catch {
+            entry.activeSourceMessageId = prevActiveSourceId;
+          }
+        } else {
+          entry.activeSourceMessageId = prevActiveSourceId;
+          this.recordPrivateDispatchReceipt(entry.sessionId, head.sourceMessageId, "uncertain");
+        }
+      } else if (outcome !== "accepted") {
+        entry.activeSourceMessageId = prevActiveSourceId;
+      }
+      this.savePrivateQueuesToDisk();
+      return;
+    }
     if (head && !isBoardTraffic(head)) {
       entry.queue.shift();
-      this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
+      this.emitQueueChanged(entry);
       await this.dispatchTurn(
         entry,
         head.text,
@@ -2094,6 +3000,8 @@ export class ProtocolSessionManager {
     entry.draining = true;
     let notes: {
       text: string;
+      assignmentId?: string;
+      sourceMessageId?: string;
       beforeWrite?(): void;
       commit(status?: "dispatched" | "uncertain"): void;
       release?(): void;
@@ -2119,6 +3027,26 @@ export class ProtocolSessionManager {
         return;
       }
 
+      // Isolated private assignment wake: NEVER merge with public Board messages and NEVER
+      // run inside the persistent session's public native conversation/transcript!
+      if (notes?.assignmentId && notes.text) {
+        const privRes = await this.sendPrivateAssignmentMessage(
+          entry.session,
+          notes.assignmentId,
+          notes.text,
+          {
+            onBeforePromptWrite: notes.beforeWrite,
+            ...(notes.sourceMessageId ? { sourceMessageId: notes.sourceMessageId } : {}),
+          },
+        );
+        if (privRes.dispatchOutcome === "accepted" || privRes.queued) {
+          notes.commit("dispatched");
+        } else if (privRes.dispatchOutcome === "uncertain") {
+          notes.commit("uncertain");
+        }
+        return;
+      }
+
       const { turn, rest } = splitQueueForDrain(entry.queue);
       const messages = turn.filter(isBoardTraffic);
       if (messages.length === 0 && !notes?.text) {
@@ -2130,7 +3058,7 @@ export class ProtocolSessionManager {
       }
       if (messages.length > 0) {
         entry.queue = rest;
-        this.hooks.onQueueChanged(entry.sessionId, entry.queue.length);
+        this.emitQueueChanged(entry);
       }
 
       const text = buildMergedTurnText(messages, notes?.text || null);

@@ -39,6 +39,8 @@ export function requestKindWord(kind: ActivityItem["kind"]): string {
       return "cleanup";
     case "review":
       return "review asked";
+    case "slack_assignment":
+      return "slack private";
     default:
       return "";
   }
@@ -46,6 +48,7 @@ export function requestKindWord(kind: ActivityItem["kind"]): string {
 
 /** The right-hand words of a "new for you" row: "3 for you", "review asked". */
 export function newForYouWord(item: ActivityItem): string {
+  if (item.kind === "slack_assignment") return "open in Slack ↗";
   if (item.kind === "review") return "review asked";
   if (item.kind === "mention") return "mentions you";
   if (item.forMeCount !== undefined) return `${item.forMeCount} for you`;

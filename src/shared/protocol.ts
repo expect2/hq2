@@ -68,6 +68,10 @@ export interface WakeupEvent {
   addressedToRole?: boolean;
   /** Owning conversation ID (`team:<id>` or `group:<id>`) when `addressedToRole` is true. */
   roleConversationId?: string;
+  /** Isolated private assignment ID (e.g. Slack private thread/DM assignment). Never coalesced with Board turns. */
+  assignmentId?: string;
+  /** When true, never coalesce or batch this wakeup with Board or sibling assignment wakeups. */
+  noBoardCoalesce?: boolean;
 }
 
 export interface HeldRoleMessage {
@@ -1160,6 +1164,30 @@ export interface DaemonSnapshot {
   pluginApprovalsEnabled?: boolean;
   /** Optional allowlist of team IDs permitted for plugin approvals. */
   pluginApprovalTeamIds?: string[];
+  /** Operator-local privacy-safe summaries of active/attention private Slack assignments (never includes private text). */
+  localSlackAssignments?: LocalSlackAssignmentSummary[];
+}
+
+export type SlackPrivateAssignmentStatus =
+  | "active"
+  | "muted"
+  | "delivery_unavailable"
+  | "uncertain_delivery";
+
+export interface LocalSlackAssignmentSummary {
+  assignmentId: string;
+  kind: "channel" | "dm";
+  workspaceTeamId: string;
+  slackChannelId: string;
+  slackChannelLabel?: string;
+  rootThreadTs: string;
+  targetSessionId: string;
+  agentKey?: string;
+  agentName: string;
+  status: SlackPrivateAssignmentStatus;
+  deepLink: string;
+  updatedAt: string;
+  lastError?: string;
 }
 
 export interface PluginViewRegistration {
@@ -1786,5 +1814,14 @@ export type DaemonEvent =
       type: "plugin.approvals_toggled";
       enabled: boolean;
       teamIds?: string[];
+    }
+  | {
+      type: "assignment.reply";
+      pluginId: string;
+      assignmentId: string;
+      sessionId: string;
+      text: string;
+      deliveryId: string;
+      createdAt: string;
     }
   | { type: "notice"; level: "info" | "warn" | "error"; text: string };

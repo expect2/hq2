@@ -67,6 +67,10 @@ export interface SlackHistoryMessage {
   text?: string;
   reply_count?: number;
   latest_reply?: string;
+  metadata?: {
+    event_type?: string;
+    event_payload?: Record<string, unknown>;
+  };
 }
 
 export interface SlackPostMessageParams {
@@ -77,6 +81,10 @@ export interface SlackPostMessageParams {
   username?: string;
   iconEmoji?: string;
   iconUrl?: string;
+  metadata?: {
+    event_type: string;
+    event_payload: Record<string, string | number | boolean>;
+  };
 }
 
 export interface SlackPostMessageResult {
@@ -563,7 +571,14 @@ export class SlackApiClient {
     botToken: string,
     channel: string,
     ts: string,
-    opts?: { oldest?: string; latest?: string; limit?: number; inclusive?: boolean; cursor?: string },
+    opts?: {
+      oldest?: string;
+      latest?: string;
+      limit?: number;
+      inclusive?: boolean;
+      cursor?: string;
+      includeAllMetadata?: boolean;
+    },
   ): Promise<{ messages: SlackHistoryMessage[]; hasMore: boolean; nextCursor?: string }> {
     const body: Record<string, unknown> = {
       channel: channel.trim(),
@@ -574,6 +589,7 @@ export class SlackApiClient {
     if (opts?.latest) body.latest = opts.latest;
     if (opts?.inclusive !== undefined) body.inclusive = opts.inclusive;
     if (opts?.cursor) body.cursor = opts.cursor;
+    if (opts?.includeAllMetadata) body.include_all_metadata = true;
 
     const data = await this.postApi<{
       ok: true;
@@ -637,6 +653,7 @@ export class SlackApiClient {
     if (params.username !== undefined) body.username = params.username;
     if (params.iconEmoji !== undefined) body.icon_emoji = params.iconEmoji;
     if (params.iconUrl !== undefined) body.icon_url = params.iconUrl;
+    if (params.metadata !== undefined) body.metadata = params.metadata;
 
     const data = await this.postApi<{
       ok: true;

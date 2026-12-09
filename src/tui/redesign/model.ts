@@ -7,6 +7,7 @@ import type {
   BoardMessage,
   BoardThreadSummary,
   DaemonSnapshot,
+  LocalSlackAssignmentSummary,
   PendingInteraction,
   PendingNotificationAuthRequest,
   PendingWorkCleanupRequest,
@@ -372,7 +373,9 @@ export type ActivityItemKind =
   | "review"
   | "mention"
   /** A thread with unread replies that are for the human. */
-  | "new_replies";
+  | "new_replies"
+  /** Operator-local privacy-safe private Slack assignment link (zero private text). */
+  | "slack_assignment";
 
 export type AssistantConsentRequest =
   | { kind: "assistant-code-edit"; request: AssistantCodeEditRequest }
@@ -405,6 +408,10 @@ export interface ActivityItem {
   assistantConsent?: AssistantConsentRequest;
   workCleanupRequest?: PendingWorkCleanupRequest;
   artifactRef?: string;
+  /** Clickable external deep link (e.g. local Slack private assignment). */
+  externalUrl?: string;
+  /** Privacy-safe Slack assignment metadata for operator-local Activity rows. */
+  slackAssignment?: LocalSlackAssignmentSummary;
 }
 
 export function stripInlineMarkdown(text: string): string {
@@ -932,6 +939,55 @@ export function buildActivityItems(options: {
           artifactRef: th.labels?.artifact,
         });
       }
+    }
+  }
+
+  // 5. Operator-local private Slack assignments (strictly privacy-safe metadata + deep link; zero private text)
+  for (const assignment of snapshot.localSlackAssignments ?? []) {
+    const placeLabel =
+      assignment.kind === "dm"
+        ? `Slack DM @${assignment.agentName}`
+        : `Slack ${assignment.slackChannelLabel ? `#${assignment.slackChannelLabel.replace(/^#/, "")}` : assignment.slackChannelId}`;
+    const needsAttention =
+      assignment.status === "uncertain_delivery" ||
+      assignment.status === "delivery_unavailable";
+    if (needsAttention) {
+      const detail =
+        assignment.status === "delivery_unavailable"
+          ? assignment.lastError || "Delivery unavailable — identity or hub removed from Slack channel"
+          : assignment.lastError || "Delivery uncertain — verify final reply in Slack";
+      awaiting.push({
+        id: `slack-assignment:${assignment.assignmentId}`,
+        group: "awaiting",
+        kind: "slack_assignment",
+        title: `Private Slack assignment (${assignment.status.replace(/_/g, " ")})`,
+        detail,
+        requestText: `${placeLabel} · ${detail} (${assignment.deepLink})`,
+        authorLabel: assignment.agentName,
+        placeLabel,
+        createdAt: assignment.updatedAt,
+        unread: true,
+        target: { kind: "activity" },
+        sessionId: assignment.targetSessionId,
+        externalUrl: assignment.deepLink,
+        slackAssignment: assignment,
+      });
+    } else if (assignment.status === "active") {
+      forYou.push({
+        id: `slack-assignment:${assignment.assignmentId}`,
+        group: "for_you",
+        kind: "slack_assignment",
+        title: `Private Slack assignment · @${assignment.agentName}`,
+        detail: `Active in ${placeLabel} · Open in Slack ↗`,
+        authorLabel: assignment.agentName,
+        placeLabel,
+        createdAt: assignment.updatedAt,
+        unread: false,
+        target: { kind: "activity" },
+        sessionId: assignment.targetSessionId,
+        externalUrl: assignment.deepLink,
+        slackAssignment: assignment,
+      });
     }
   }
 
