@@ -598,8 +598,8 @@ describe("Settings → Teams opens Team Settings", () => {
       await tui.settle();
       await keys(tui, "/settings", ENTER);
       expect(tui.lastFrame()).toContain("hq2 Settings");
-      // Settings opens on Appearance: esc to the section list, then Board → Teams.
-      await keys(tui, "\x1b", DOWN, DOWN);
+      // Settings opens on Appearance: esc to the section list, then Quota → Notifications → Board → Teams.
+      await keys(tui, "\x1b", DOWN, DOWN, DOWN, DOWN);
       expect(tui.lastFrame()).toContain("hq2 Settings · Teams");
       expect(tui.lastFrame()).toContain("#alpha");
       expect(tui.lastFrame()).toContain("Helpers 0 of 3 active · ");
