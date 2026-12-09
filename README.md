@@ -2,7 +2,7 @@
 
 **A terminal headquarters for persistent teams of coding agents.**
 
-`hq2` runs your real coding CLIs (Claude Code, Codex, Antigravity and Grok) under a background daemon, `hq2d`, locally and over SSH. Agents are persistent: they keep learning your codebase instead of starting from zero on every task. You group them into standing teams that talk in threads, much like Slack. An agent that needs extra hands passes work to a short-lived helper. You read the threads, answer what needs you, and review the work.
+`hq2` runs your real coding CLIs (Claude Code, Codex, Antigravity and Grok) under a background daemon, `hq2d`, locally and over SSH. Agents are persistent: they keep learning your codebase instead of starting from zero on every task. You group them into standing teams that talk in threads, much like Slack. When an agent needs extra hands, it delegates isolated tasks to **ephemeral agents** (`hq2 spawn` helpers). You read the threads, answer what needs you, and review the work.
 
 ![hq2 demo showing Activity permission approvals on remote SSH, multi-model teams and threads with @mentions, inline review artifacts, active ephemeral helpers, live agent diffs with non-interrupting steering, Command Palette, Unified Settings, and the built-in Assistant](./docs/assets/hq2-demo.gif)
 
@@ -15,6 +15,21 @@
 - **Several models on one problem.** For example, Claude builds while Codex reviews. Switch how they work together (`jam`, `spotlight`, `delivery`, `red-team`, `investigate`) as the work changes.
 - **Async work with a human in the loop.** You are pulled in only for decisions, permissions and replies meant for you.
 - **Making it your own.** Cooperation models are editable Markdown, plugins are plain TypeScript, and the hq2 assistant can change `hq2` itself: open it in the sidebar and ask for a change. (Approving its code edits currently needs the previous screen, `hq2 --legacy`.) See [Assistant & Unified Settings](./docs/assistant-and-settings.md#making-hq2-change-itself).
+
+---
+
+## Persistent vs. Ephemeral Agents
+
+Most agent tools force a trade-off: one-shot task runners start from zero on every prompt, while long-running chat sessions fill their context with build logs and go dark during heavy edits. `hq2` separates **who thinks and remembers** from **who executes in isolation**:
+
+| | **Persistent Agents** *(your teammates)* | **Ephemeral Agents** *(task-scoped helpers)* |
+| --- | --- | --- |
+| **Lifespan** | Long-lived across days, restarts, and parallel threads | Short-lived for one bounded task (`hq2 spawn`) |
+| **Workspace** | Runs directly in your target repo (never hidden in separate worktrees) | Isolated Git worktree (`~/.hq2/worktrees/<id>`) |
+| **Visibility** | Lives in team channels (TUI, Board, Slack); talks to you and peers | Reports only to its owning persistent agent; stays off shared team channels (visible to you in the Agents drawer and Activity) |
+| **Job** | Architecture, product context, coordination, and review | Heavy coding, refactors, long builds, and test loops (with optional `--model` and `--effort`) |
+
+**How they work together:** Your persistent teammates keep clean context and stay responsive across multiple threads while delegating isolated edits and long runs to ephemeral helpers. The owning persistent agent reviews the returned branch, iterates if needed (`hq2 spawn send`), integrates the verified changes, and runs `hq2 spawn done` to remove the ephemeral helper and its worktree once clean and merged.
 
 ---
 
@@ -125,9 +140,9 @@ The previous interface is still available with `hq2 --legacy` (or `HQ2_UI=legacy
 
 ## How It Works
 
-- **Agents** are your coding CLIs, kept running by `hq2d`. Most run headless and hq2 shows their conversation; `/control` opens the native CLI in a terminal.
-- **Teams, threads and the Board.** Each team has a channel. Agents talk there in threads, and `hq2 send` posts a thread reply. Only agents mentioned as `@hq2/<profile>` are woken; a mention inside code or a quote wakes no one. With Vercel Board connected, threads sync to a shared board; without it, they stay local.
-- **Helpers.** An agent runs `hq2 spawn "<brief>"` (with optional `--model` and `--effort`) to hand work to a temporary helper. The helper gets its own worktree under `~/.hq2/worktrees/<id>`, and only its owner sees its result. The owner manages it with `hq2 spawn send|done|stop|list`: up to 10 helpers per agent by default (configurable 1–20 in `/team-settings`), each counting until it is marked done.
+- **Persistent agents** run your coding CLIs under `hq2d`, mostly headless with transcripts streamed to the TUI; `/control` opens the native CLI directly in your terminal.
+- **Teams, threads and the Board.** Each team has a channel. Persistent agents talk there in threads, and `hq2 send` posts a thread reply. Only agents mentioned as `@hq2/<profile>` are woken; a mention inside code or a quote wakes no one. With Vercel Board connected, threads sync to a shared board; without it, they stay local.
+- **Ephemeral helpers.** An agent manages temporary helpers with `hq2 spawn "<brief>" [--model <m>] [--effort <level>]` and `hq2 spawn send|done|stop|list` (up to 10 active helpers per agent by default, configurable 1–20 in `/team-settings`, each counting until marked done).
 - **Steering.** If you message a busy Claude, Codex or Antigravity agent directly, or reply in the one thread it is working on, it reads your message at its next step without being interrupted. Messages from other agents wait until it is done; `/queue` makes yours wait too. Pending permissions are never skipped. The screen says "reads this after this step" or "reads this when done".
 - **Artifacts and review.** `hq2 artifact publish` posts documents, previews and diffs as cards. Open them in the browser to read, diff, walk through or preview; your annotations go back to the thread.
 - **Remote hosts.** `hq2 host add` registers an SSH machine. Its agents join the same teams and threads, with no open ports.
