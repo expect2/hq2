@@ -44,6 +44,7 @@ import {
   type PageRunMetrics,
   type PageRunReceipt,
   type PageRunResult,
+  type PersistedPageIndex,
   type PostCommitDispatchIntent,
   type RestoreRevisionResult,
   type RevisionKind,
@@ -128,12 +129,16 @@ export interface PageApplyInternalOptions {
   };
 }
 
-interface PersistedIndex {
-  formatVersion: 1;
-  threadBindings: Record<string, string>;
-  standingAdmissions: Record<string, StandingTeamAdmission>;
-  workspaceFallbackOwners: Record<string, { actorId: string; handle: string; displayName?: string }>;
-  pageIds: string[];
+function normalizeActiveCollectionDir(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw !== "string" || !/^generations\/[A-Za-z0-9._-]+$/.test(raw)) {
+    throw new PageAuthorityError(
+      "invalid_collection_dir",
+      `Invalid activeCollectionDir "${String(raw)}" in index.json.`,
+      500,
+    );
+  }
+  return raw;
 }
 
 interface YjsCellPayload {
@@ -761,8 +766,9 @@ function cloneYDoc(doc: Y.Doc): Y.Doc {
  */
 export class PageAuthorityStore {
   readonly dataDir: string;
-  private readonly pagesDir: string;
-  private readonly assetsDir: string;
+  private activeCollectionDir: string | undefined;
+  private pagesDir: string;
+  private assetsDir: string;
   private readonly indexPath: string;
   private readonly commitLockPath: string;
   private readonly maxAssetBytes: number;
@@ -789,6 +795,7 @@ export class PageAuthorityStore {
 
   constructor(options?: PageAuthorityStoreOptions) {
     this.dataDir = options?.dataDir ?? getHq2Paths().pagesDir;
+    this.activeCollectionDir = undefined;
     this.pagesDir = join(this.dataDir, "pages");
     this.assetsDir = join(this.dataDir, "assets");
     this.indexPath = join(this.dataDir, "index.json");
@@ -802,6 +809,13 @@ export class PageAuthorityStore {
     mkdirSync(this.pagesDir, { recursive: true });
     mkdirSync(this.assetsDir, { recursive: true });
     this.loadFromDisk();
+  }
+
+  private applyActiveCollectionDir(activeCollectionDir: string | undefined): void {
+    this.activeCollectionDir = activeCollectionDir;
+    const base = activeCollectionDir ? join(this.dataDir, activeCollectionDir) : this.dataDir;
+    this.pagesDir = join(base, "pages");
+    this.assetsDir = join(base, "assets");
   }
 
   onMemberRevoked(listener: (pageId: string, actorId: string) => void): () => void {
@@ -960,7 +974,10 @@ export class PageAuthorityStore {
     if (!existsSync(this.indexPath)) return;
     try {
       const idxSig = fileSignature(this.indexPath);
-      const idx = JSON.parse(readFileSync(this.indexPath, "utf8")) as PersistedIndex;
+      const idx = JSON.parse(readFileSync(this.indexPath, "utf8")) as PersistedPageIndex;
+      const nextCollectionDir = normalizeActiveCollectionDir(idx.activeCollectionDir);
+      const switchedGeneration = nextCollectionDir !== this.activeCollectionDir;
+      this.applyActiveCollectionDir(nextCollectionDir);
       this.indexDiskSig = idxSig;
       this.threadBindings.clear();
       this.standingAdmissions.clear();
@@ -974,12 +991,18 @@ export class PageAuthorityStore {
       for (const [k, v] of Object.entries(idx.workspaceFallbackOwners ?? {})) {
         this.workspaceFallbackOwners.set(k, v);
       }
-      const validIds = new Set(idx.pageIds ?? []);
-      for (const existingId of Array.from(this.pages.keys())) {
-        if (!validIds.has(existingId)) {
-          this.pages.delete(existingId);
-          this.ydocs.delete(existingId);
-          this.pageDiskSigs.delete(existingId);
+      if (switchedGeneration) {
+        this.pages.clear();
+        this.ydocs.clear();
+        this.pageDiskSigs.clear();
+      } else {
+        const validIds = new Set(idx.pageIds ?? []);
+        for (const existingId of Array.from(this.pages.keys())) {
+          if (!validIds.has(existingId)) {
+            this.pages.delete(existingId);
+            this.ydocs.delete(existingId);
+            this.pageDiskSigs.delete(existingId);
+          }
         }
       }
       for (const pageId of idx.pageIds ?? []) {
@@ -1005,7 +1028,7 @@ export class PageAuthorityStore {
     }
   }
 
-  private buildIndexPayload(extra?: { pageId?: string; threadBinding?: ThreadBinding }): PersistedIndex {
+  private buildIndexPayload(extra?: { pageId?: string; threadBinding?: ThreadBinding }): PersistedPageIndex {
     const threadBindings = Object.fromEntries(this.threadBindings.entries());
     if (extra?.threadBinding && extra.pageId) {
       threadBindings[threadBindingKey(extra.threadBinding)] = extra.pageId;
@@ -1014,6 +1037,7 @@ export class PageAuthorityStore {
     if (extra?.pageId) pageIdSet.add(extra.pageId);
     return {
       formatVersion: 1,
+      ...(this.activeCollectionDir ? { activeCollectionDir: this.activeCollectionDir } : {}),
       threadBindings,
       standingAdmissions: Object.fromEntries(this.standingAdmissions.entries()),
       workspaceFallbackOwners: Object.fromEntries(this.workspaceFallbackOwners.entries()),
@@ -5288,108 +5312,55 @@ export class PageAuthorityStore {
       stagedAssets.push({ hash, bytes: Buffer.from(b64, "base64") });
     }
 
-    const nextIndex: PersistedIndex = {
-      formatVersion: 1,
-      threadBindings: Object.fromEntries(nextThreadBindings.entries()),
-      standingAdmissions: Object.fromEntries(nextStandingAdmissions.entries()),
-      workspaceFallbackOwners: Object.fromEntries(nextWorkspaceFallbackOwners.entries()),
-      pageIds: Array.from(nextPages.keys()).sort(),
-    };
-    const nextIndexJson = JSON.stringify(nextIndex, null, 2);
-
-    // 2. Stage incoming files into an isolated temporary directory without modifying live pages/, assets/, or index.json.
-    //    Publish index.json BEFORE swapping directories so any I/O failure at index.json leaves the original
-    //    collection 100% intact on disk and in memory!
+    // 2. Crash-atomic single-generation pointer commit (A66@5):
+    //    Stage 100% of restored pages and assets into a brand-new immutable generation directory
+    //    `generations/gen-<ts>-<uuid>` without ever touching, moving, or deleting the live collection.
+    //    Then publish `index.json` (pointing to `activeCollectionDir`) via ONE atomic `renameSync`.
+    //    - Crash or I/O error BEFORE `renameSync(index.json)` -> original index, pages, and assets remain 100% intact.
+    //    - Crash IMMEDIATELY AFTER `renameSync(index.json)` -> new index points to the already-complete new generation.
     return this.withCrossProcessLock(() => {
-      const suffix = randomBytes(6).toString("hex");
-      const stageDir = join(this.dataDir, `.restore-stage-${suffix}`);
-      const stagePagesDir = join(stageDir, "pages");
-      const stageAssetsDir = join(stageDir, "assets");
-      const prevPagesDir = join(this.dataDir, `.pages-prev-${suffix}`);
-      const prevAssetsDir = join(this.dataDir, `.assets-prev-${suffix}`);
-      let prevIndexBytes: Buffer | null = null;
-      let indexPublished = false;
-      let pagesSwapped = false;
-      let assetsSwapped = false;
+      const genName = `gen-${Date.now()}-${randomUUID().slice(0, 12)}`;
+      const nextActiveCollectionDir = `generations/${genName}`;
+      const generationsRoot = join(this.dataDir, "generations");
+      const genRoot = join(generationsRoot, genName);
+      const genPagesDir = join(genRoot, "pages");
+      const genAssetsDir = join(genRoot, "assets");
+
+      const nextIndex: PersistedPageIndex = {
+        formatVersion: 1,
+        activeCollectionDir: nextActiveCollectionDir,
+        threadBindings: Object.fromEntries(nextThreadBindings.entries()),
+        standingAdmissions: Object.fromEntries(nextStandingAdmissions.entries()),
+        workspaceFallbackOwners: Object.fromEntries(nextWorkspaceFallbackOwners.entries()),
+        pageIds: Array.from(nextPages.keys()).sort(),
+      };
+      const nextIndexJson = JSON.stringify(nextIndex, null, 2);
 
       try {
-        try {
-          if (existsSync(this.indexPath) && statSync(this.indexPath).isFile()) {
-            prevIndexBytes = readFileSync(this.indexPath);
-          }
-        } catch {
-          prevIndexBytes = null;
-        }
-
-        mkdirSync(stagePagesDir, { recursive: true });
-        mkdirSync(stageAssetsDir, { recursive: true });
+        mkdirSync(genPagesDir, { recursive: true });
+        mkdirSync(genAssetsDir, { recursive: true });
         for (const { hash, bytes } of stagedAssets) {
-          atomicWriteFile(join(stageAssetsDir, hash), bytes);
+          atomicWriteFile(join(genAssetsDir, hash), bytes);
         }
         for (const { pageId, state, yjsBytes } of stagedPages) {
-          atomicWriteFile(join(stagePagesDir, `${pageId}.yjs`), yjsBytes);
-          atomicWriteFile(join(stagePagesDir, `${pageId}.json`), JSON.stringify(state, null, 2));
+          atomicWriteFile(join(genPagesDir, `${pageId}.yjs`), yjsBytes);
+          atomicWriteFile(join(genPagesDir, `${pageId}.json`), JSON.stringify(state, null, 2));
         }
 
-        // Publish index.json FIRST; if this throws (e.g. EISDIR), live pages/assets/memory are completely untouched!
+        // Single atomic commit point for the entire restored collection!
         atomicWriteFile(this.indexPath, nextIndexJson);
-        indexPublished = true;
-
-        // Atomically swap live pages/ and assets/ with staged directories
-        if (existsSync(this.pagesDir)) {
-          renameSync(this.pagesDir, prevPagesDir);
-        }
-        renameSync(stagePagesDir, this.pagesDir);
-        pagesSwapped = true;
-
-        if (existsSync(this.assetsDir)) {
-          renameSync(this.assetsDir, prevAssetsDir);
-        }
-        renameSync(stageAssetsDir, this.assetsDir);
-        assetsSwapped = true;
       } catch (err) {
-        // Roll back any partial directory swaps and restore original index.json if needed
-        if (assetsSwapped) {
-          try {
-            rmSync(this.assetsDir, { recursive: true, force: true });
-            if (existsSync(prevAssetsDir)) renameSync(prevAssetsDir, this.assetsDir);
-          } catch {
-            // ignore rollback error
-          }
-        }
-        if (pagesSwapped) {
-          try {
-            rmSync(this.pagesDir, { recursive: true, force: true });
-            if (existsSync(prevPagesDir)) renameSync(prevPagesDir, this.pagesDir);
-          } catch {
-            // ignore rollback error
-          }
-        }
-        if (indexPublished && prevIndexBytes !== null) {
-          try {
-            atomicWriteFile(this.indexPath, prevIndexBytes);
-          } catch {
-            // ignore rollback error
-          }
-        }
+        // Leave original live pages/, assets/, index.json, and in-memory state 100% untouched!
         try {
-          rmSync(stageDir, { recursive: true, force: true });
+          rmSync(genRoot, { recursive: true, force: true });
         } catch {
           // ignore cleanup error
         }
         throw err;
       }
 
-      // Clean up superseded backups & empty stage dir
-      try {
-        rmSync(prevPagesDir, { recursive: true, force: true });
-        rmSync(prevAssetsDir, { recursive: true, force: true });
-        rmSync(stageDir, { recursive: true, force: true });
-      } catch {
-        // ignore cleanup error
-      }
-
-      // 3. Swap live in-memory state ONLY after full durable commit succeeded
+      // 3. Swap live in-memory state ONLY after the atomic index.json rename succeeded
+      this.applyActiveCollectionDir(nextActiveCollectionDir);
       this.pages.clear();
       this.ydocs.clear();
       this.pageDiskSigs.clear();
@@ -5407,6 +5378,22 @@ export class PageAuthorityStore {
         if (sig) this.pageDiskSigs.set(pid, sig);
       }
       this.indexDiskSig = fileSignature(this.indexPath);
+
+      // Best-effort prune obsolete older generations (never fails a committed restore)
+      try {
+        if (existsSync(generationsRoot)) {
+          for (const entry of readdirSync(generationsRoot)) {
+            if (entry === genName) continue;
+            try {
+              rmSync(join(generationsRoot, entry), { recursive: true, force: true });
+            } catch {
+              // ignore individual prune failure
+            }
+          }
+        }
+      } catch {
+        // ignore prune error
+      }
 
       this.opLog("backup.restored", "ok");
       return {

@@ -1,9 +1,10 @@
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
-import type { ChildProcess } from "node:child_process";
+import { spawnSync, type ChildProcess } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import * as Y from "yjs";
@@ -2468,5 +2469,124 @@ describe("Living Pages Slice 1 (A57@10)", () => {
     const r2 = clSent.find((x) => (x.response as { request_id?: string } | undefined)?.request_id === "live-req-2");
     expect(r2).toBeUndefined();
     expect(clDaemon.getSnapshot().sessions.find((s) => s.id === clSession.id)?.pendingInteraction?.id).toBe("live-req-2");
+  });
+
+  it("A66@5 regressions: crash-atomic single-generation backup restore (normal, abrupt child exit before/after index rename, and staging/index EIO faults)", async () => {
+    const OWNER: PageActor = { actorId: "human:owner", kind: "human", handle: "owner" };
+    const pngFor = (tag: string) => Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.from(tag)]);
+
+    const seedCollection = async (dir: string, title: string) => {
+      const s = new PageAuthorityStore({ dataDir: dir });
+      const page = await s.createPrivatePage(OWNER, { workspaceId: "ws-restore", title });
+      const asset = await s.storeAsset(OWNER, page.pageId, { bytes: pngFor(title), mimeType: "image/png" });
+      return { store: s, pageId: page.pageId, assetHash: asset.hash, backup: s.createBackup() };
+    };
+
+    const readCollection = (dir: string) => {
+      const s = new PageAuthorityStore({ dataDir: dir });
+      return s.listPages(OWNER).map((p) => {
+        const read = s.pageRead(OWNER, { pageId: p.pageId });
+        const b = s.createBackup();
+        const hash = Object.keys(b.pages[p.pageId]!.state.assets)[0]!;
+        let image: string | null = null;
+        try {
+          image = s.readAsset(OWNER, p.pageId, hash).bytes.subarray(8).toString();
+        } catch {
+          image = null;
+        }
+        return { title: read.title, image };
+      });
+    };
+
+    // Build an isolated disposable copy of dist/cli.mjs with a renameSync hook for crash & EIO fault injection
+    const builtCli = resolve("dist/cli.mjs");
+    expect(existsSync(builtCli)).toBe(true);
+    const hookDir = makeTempDir("hq2-a66v5-hook-");
+    const fsShimPath = join(hookDir, "fs-shim.mjs");
+    const wrappedCliPath = join(hookDir, "cli-wrapped.mjs");
+    writeFileSync(
+      fsShimPath,
+      [
+        'export * from "node:fs";',
+        'export { default } from "node:fs";',
+        'import { renameSync as realRenameSync } from "node:fs";',
+        'import { join } from "node:path";',
+        'const mode = process.env.HQ2_RESTORE_FAULT_MODE || "normal";',
+        'const liveDir = process.env.HQ2_RESTORE_LIVE_DIR || "";',
+        "export function renameSync(src, dst) {",
+        '  const inGenPages = dst.includes("/generations/") && dst.includes("/pages/");',
+        '  const inGenAssets = dst.includes("/generations/") && dst.includes("/assets/");',
+        '  const isIndex = dst === join(liveDir, "index.json");',
+        '  if (mode === "stage-assets-eio" && inGenAssets) throw Object.assign(new Error("simulated assets EIO"), { code: "EIO" });',
+        '  if (mode === "stage-pages-eio" && inGenPages) throw Object.assign(new Error("simulated pages EIO"), { code: "EIO" });',
+        '  if (mode === "index-eio" && isIndex) throw Object.assign(new Error("simulated index EIO"), { code: "EIO" });',
+        '  if (mode === "exit-before-index" && isIndex) process.exit(73);',
+        "  const res = realRenameSync(src, dst);",
+        '  if (mode === "exit-after-index" && isIndex) process.exit(73);',
+        "  return res;",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      wrappedCliPath,
+      readFileSync(builtCli, "utf8").replaceAll('from "node:fs"', `from "${pathToFileURL(fsShimPath).href}"`),
+    );
+
+    const runScenario = async (mode: string) => {
+      const work = makeTempDir(`hq2-a66v5-${mode}-`);
+      const liveDir = join(work, "live");
+      const incomingDir = join(work, "incoming");
+      const backupFile = join(work, "incoming-backup.json");
+      await seedCollection(liveDir, "Original");
+      const inc = await seedCollection(incomingDir, "Restored");
+      writeFileSync(backupFile, JSON.stringify(inc.backup));
+
+      const proc = spawnSync(
+        process.execPath,
+        [
+          "-e",
+          `const { runCli } = await import(${JSON.stringify(pathToFileURL(wrappedCliPath).href)});
+           try { await runCli(["page", "restore-backup", ${JSON.stringify(backupFile)}, "--data-dir", ${JSON.stringify(liveDir)}]); }
+           catch (e) { console.error(String(e)); process.exitCode = 1; }`,
+        ],
+        {
+          env: {
+            ...process.env,
+            HQ2_HOME: work,
+            HQ2_RESTORE_FAULT_MODE: mode,
+            HQ2_RESTORE_LIVE_DIR: liveDir,
+          },
+          encoding: "utf8",
+          timeout: 15_000,
+        },
+      );
+      return { status: proc.status, liveDir, collection: readCollection(liveDir) };
+    };
+
+    // 1. Normal completion -> complete Restored page + Restored image, AND subsequent edits persist inside active generation
+    const normal = await runScenario("normal");
+    expect(normal.status).toBe(0);
+    expect(normal.collection).toEqual([{ title: "Restored", image: "Restored" }]);
+    const restoredStore = new PageAuthorityStore({ dataDir: normal.liveDir });
+    const restoredPageId = restoredStore.listPages(OWNER)[0]!.pageId;
+    await restoredStore.humanMutateBlocks(OWNER, { pageId: restoredPageId, title: "Restored & Edited" });
+    expect(readCollection(normal.liveDir)).toEqual([{ title: "Restored & Edited", image: "Restored" }]);
+
+    // 2. Abrupt exit immediately BEFORE index.json rename -> intact Original page + Original image
+    const beforeExit = await runScenario("exit-before-index");
+    expect(beforeExit.status).toBe(73);
+    expect(beforeExit.collection).toEqual([{ title: "Original", image: "Original" }]);
+
+    // 3. Abrupt exit immediately AFTER index.json rename -> complete Restored page + Restored image!
+    const afterExit = await runScenario("exit-after-index");
+    expect(afterExit.status).toBe(73);
+    expect(afterExit.collection).toEqual([{ title: "Restored", image: "Restored" }]);
+
+    // 4. EIO while staging assets, staging pages, or renaming index.json -> fails closed (exit 1), intact Original page + image!
+    for (const errMode of ["stage-assets-eio", "stage-pages-eio", "index-eio"] as const) {
+      const failed = await runScenario(errMode);
+      expect(failed.status).toBe(1);
+      expect(failed.collection).toEqual([{ title: "Original", image: "Original" }]);
+    }
   });
 });

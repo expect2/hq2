@@ -879,6 +879,20 @@ export interface RestoreRevisionResult {
   deduplicated?: boolean;
 }
 
+export interface PersistedPageIndex {
+  formatVersion: 1;
+  /**
+   * Optional relative path under `dataDir` (strictly `generations/<id>`) pointing to the active
+   * crash-atomic collection generation (`<dir>/pages` and `<dir>/assets`). When omitted, the
+   * store uses `dataDir/pages` and `dataDir/assets` directly.
+   */
+  activeCollectionDir?: string;
+  threadBindings: Record<string, string>;
+  standingAdmissions: Record<string, StandingTeamAdmission>;
+  workspaceFallbackOwners: Record<string, { actorId: string; handle: string; displayName?: string }>;
+  pageIds: string[];
+}
+
 export interface PageBackupBundle {
   formatVersion: 1;
   exportedAt: string;
