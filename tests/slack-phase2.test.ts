@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -2788,5 +2788,387 @@ describe("Slack Phase 2 — Pass 2 Hardening (Astra A67@1 + Hydrogen _185)", () 
     const flushed = await daemon.flushQueuedWakeups(tmuxOnlySession.id);
     expect(flushed).toBe(false);
     expect(tmuxSendCalls).toHaveLength(0);
+  });
+
+  it("propagates private queue persistence failures, rolls back state, and allows retry with the same sourceMessageId after storage recovers", async () => {
+    for (const layer of ["daemon", "runner"] as const) {
+      const home = makeTempDir();
+      const assignmentId = "priv_disk_fail";
+      const followup = "Move Friday's meeting to 11.";
+
+      const openDaemon = () => {
+        const children: Array<{ prompts: string[]; finish(): void }> = [];
+        const daemon = new Hq2Daemon({
+          hq2Home: home,
+          enablePlugins: false,
+          enableBoardPolling: false,
+          installGlobalHooks: false,
+          tmux: {
+            killSession: async () => {},
+            hasSession: async () => false,
+          } as unknown as TmuxController,
+          spawnProtocolProcess: () => {
+            const stream = Object.assign(new EventEmitter(), {
+              stdin: new PassThrough(),
+              stdout: new PassThrough(),
+              stderr: new PassThrough(),
+              killed: false,
+              kill: () => true,
+            });
+            let completed = 0;
+            const record = {
+              prompts: [] as string[],
+              finish: () => {
+                if (completed >= record.prompts.length) return;
+                completed += 1;
+                stream.stdout.write(
+                  JSON.stringify({ type: "result", subtype: "success", result: "Done" }) + "\n",
+                );
+              },
+            };
+            stream.kill = () => {
+              stream.killed = true;
+              stream.emit("close", 0, null);
+              return true;
+            };
+            stream.stdin.on("data", (chunk: Buffer) => {
+              for (const line of String(chunk).trim().split("\n")) {
+                const msg = JSON.parse(line);
+                if (msg.type === "user") record.prompts.push(msg.message.content);
+              }
+            });
+            children.push(record);
+            return stream as unknown as ChildProcess;
+          },
+        });
+        const inner = daemon as unknown as {
+          state: { sessions: AgentSession[] };
+          saveState(): void;
+          protocolManager: ProtocolSessionManager;
+          pluginHost: {
+            bridge: {
+              wakeSession(
+                id: string,
+                text: string,
+                options: {
+                  assignmentId: string;
+                  sourceMessageId: string;
+                  isHuman: boolean;
+                  threadId: string;
+                  channel: string;
+                },
+              ): Promise<void>;
+            };
+          };
+        };
+        cleanups.push(() => inner.protocolManager.stopAll());
+        const wake = (text: string, sourceMessageId: string) =>
+          inner.pluginHost.bridge.wakeSession("agent", text, {
+            assignmentId,
+            sourceMessageId,
+            isHuman: true,
+            channel: "slack-private",
+            threadId: `slack-private:${assignmentId}`,
+          });
+        return { daemon, inner, wake, children };
+      };
+
+      const app = openDaemon();
+      const nowIso = new Date().toISOString();
+      app.inner.state.sessions.push({
+        id: "agent",
+        name: "scribe",
+        harness: "claude",
+        host: "local",
+        cwd: home,
+        tmuxSession: "fixture-only",
+        settings: {},
+        runtimeMode: "protocol",
+        desiredState: "running",
+        status: layer === "daemon" ? "working" : "completed",
+        attachedClients: 0,
+        queuedWakeups: [],
+        restartCountWindow: [],
+        createdAt: nowIso,
+        lastActivityAt: nowIso,
+      });
+      app.inner.saveState();
+
+      if (layer === "runner") {
+        await app.wake("Draft an agenda.", "slack:G:1");
+      }
+
+      const dir =
+        layer === "daemon"
+          ? join(home, "private-assignments")
+          : join(home, "streams", "private-assignments");
+      mkdirSync(dir, { recursive: true });
+      const blocked = join(dir, layer === "daemon" ? "pending-prompts.json" : "pending-queues.json");
+      mkdirSync(blocked);
+
+      // Must reject (retryable failure) and NOT mutate in-memory queue or claims
+      await expect(app.wake(followup, "slack:G:2")).rejects.toThrow();
+      if (layer === "daemon") {
+        expect(app.inner.state.sessions[0]!.queuedWakeups).toHaveLength(0);
+      } else {
+        expect(
+          app.inner.protocolManager.getPrivateAssignmentRuntime("agent", assignmentId).queuedCount,
+        ).toBe(0);
+      }
+
+      // Recover storage and retry the EXACT SAME sourceMessageId: must succeed & deliver once!
+      rmSync(blocked, { recursive: true });
+      await app.wake(followup, "slack:G:2");
+      expect(readFileSync(join(home, "state.json"), "utf8")).not.toContain(followup);
+      expect(JSON.stringify(app.daemon.getSnapshot())).not.toContain(followup);
+
+      const restarted = openDaemon();
+      restarted.inner.state.sessions[0]!.status = "completed";
+      await restarted.daemon.flushQueuedWakeups("agent");
+      const matching = restarted.children.flatMap((c) => c.prompts).filter((t) => t === followup);
+      expect(matching).toEqual([followup]);
+    }
+  });
+
+  it("deduplicates repeated sourceMessageId in durable private runner queue across cold restart while keeping distinct sourceMessageIds with identical text", async () => {
+    const home = makeTempDir();
+    const assignmentId = "priv_redelivery";
+    const followup = "Move Friday's meeting to 11.";
+
+    const openDaemon = () => {
+      const children: Array<{ prompts: string[]; finish(): void }> = [];
+      const daemon = new Hq2Daemon({
+        hq2Home: home,
+        enablePlugins: false,
+        enableBoardPolling: false,
+        installGlobalHooks: false,
+        tmux: {
+          killSession: async () => {},
+          hasSession: async () => false,
+        } as unknown as TmuxController,
+        spawnProtocolProcess: () => {
+          const stream = Object.assign(new EventEmitter(), {
+            stdin: new PassThrough(),
+            stdout: new PassThrough(),
+            stderr: new PassThrough(),
+            killed: false,
+            kill: () => true,
+          });
+          let completed = 0;
+          const record = {
+            prompts: [] as string[],
+            finish: () => {
+              if (completed >= record.prompts.length) return;
+              completed += 1;
+              stream.stdout.write(
+                JSON.stringify({ type: "result", subtype: "success", result: "Done" }) + "\n",
+              );
+            },
+          };
+          stream.kill = () => {
+            stream.killed = true;
+            stream.emit("close", 0, null);
+            return true;
+          };
+          stream.stdin.on("data", (chunk: Buffer) => {
+            for (const line of String(chunk).trim().split("\n")) {
+              const msg = JSON.parse(line);
+              if (msg.type === "user") record.prompts.push(msg.message.content);
+            }
+          });
+          children.push(record);
+          return stream as unknown as ChildProcess;
+        },
+      });
+      const inner = daemon as unknown as {
+        state: { sessions: AgentSession[] };
+        saveState(): void;
+        protocolManager: ProtocolSessionManager;
+        pluginHost: {
+          bridge: {
+            wakeSession(
+              id: string,
+              text: string,
+              options: {
+                assignmentId: string;
+                sourceMessageId: string;
+                isHuman: boolean;
+                threadId: string;
+                channel: string;
+              },
+            ): Promise<void>;
+          };
+        };
+      };
+      cleanups.push(() => inner.protocolManager.stopAll());
+      const wake = (text: string, sourceMessageId: string) =>
+        inner.pluginHost.bridge.wakeSession("agent", text, {
+          assignmentId,
+          sourceMessageId,
+          isHuman: true,
+          channel: "slack-private",
+          threadId: `slack-private:${assignmentId}`,
+        });
+      return { daemon, inner, wake, children };
+    };
+
+    const before = openDaemon();
+    const nowIso = new Date().toISOString();
+    before.inner.state.sessions.push({
+      id: "agent",
+      name: "scribe",
+      harness: "claude",
+      host: "local",
+      cwd: home,
+      tmuxSession: "fixture-only",
+      settings: {},
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "completed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: nowIso,
+      lastActivityAt: nowIso,
+    });
+    before.inner.saveState();
+
+    await before.wake("Draft an agenda.", "slack:G:1");
+    await before.wake(followup, "slack:G:2");
+    expect(
+      before.inner.protocolManager.getPrivateAssignmentRuntime("agent", assignmentId).queuedCount,
+    ).toBe(1);
+
+    // Cold restart, then repeat the EXACT SAME sourceMessageId "slack:G:2" AND also send a
+    // distinct sourceMessageId "slack:G:3" with identical text!
+    const after = openDaemon();
+    await after.wake(followup, "slack:G:2");
+    await after.wake(followup, "slack:G:3");
+    for (let n = 0; n < 5; n++) {
+      for (const child of after.children) child.finish();
+      await new Promise((r) => setTimeout(r, 15));
+      await after.daemon.flushQueuedWakeups("agent");
+    }
+    const prompts = after.children.flatMap((c) => c.prompts).filter((t) => t === followup);
+    // "slack:G:2" deduplicated (1 copy) + "slack:G:3" distinct (1 copy) = strictly 2 total!
+    expect(prompts).toHaveLength(2);
+  });
+
+  it("explicit stopSession kills active private-only drivers and durably cancels queued follow-ups in both runner and daemon stores", async () => {
+    const home = makeTempDir();
+    const assignmentId = "priv_stop_test";
+    const followup = "Move Friday's meeting to 11.";
+
+    const openDaemon = () => {
+      const children: Array<{ prompts: string[]; killed: boolean }> = [];
+      const daemon = new Hq2Daemon({
+        hq2Home: home,
+        enablePlugins: false,
+        enableBoardPolling: false,
+        installGlobalHooks: false,
+        tmux: {
+          killSession: async () => {},
+          hasSession: async () => false,
+        } as unknown as TmuxController,
+        spawnProtocolProcess: () => {
+          const stream = Object.assign(new EventEmitter(), {
+            stdin: new PassThrough(),
+            stdout: new PassThrough(),
+            stderr: new PassThrough(),
+            killed: false,
+            kill: () => true,
+          });
+          const record = { prompts: [] as string[], killed: false };
+          stream.kill = () => {
+            stream.killed = true;
+            record.killed = true;
+            stream.emit("close", 0, null);
+            return true;
+          };
+          stream.stdin.on("data", (chunk: Buffer) => {
+            for (const line of String(chunk).trim().split("\n")) {
+              const msg = JSON.parse(line);
+              if (msg.type === "user") record.prompts.push(msg.message.content);
+            }
+          });
+          children.push(record);
+          return stream as unknown as ChildProcess;
+        },
+      });
+      const inner = daemon as unknown as {
+        state: { sessions: AgentSession[] };
+        saveState(): void;
+        protocolManager: ProtocolSessionManager;
+        pluginHost: {
+          bridge: {
+            wakeSession(
+              id: string,
+              text: string,
+              options: {
+                assignmentId: string;
+                sourceMessageId: string;
+                isHuman: boolean;
+                threadId: string;
+                channel: string;
+              },
+            ): Promise<void>;
+          };
+        };
+      };
+      cleanups.push(() => inner.protocolManager.stopAll());
+      const wake = (text: string, sourceMessageId: string) =>
+        inner.pluginHost.bridge.wakeSession("agent", text, {
+          assignmentId,
+          sourceMessageId,
+          isHuman: true,
+          channel: "slack-private",
+          threadId: `slack-private:${assignmentId}`,
+        });
+      return { daemon, inner, wake, children };
+    };
+
+    const app = openDaemon();
+    const nowIso = new Date().toISOString();
+    app.inner.state.sessions.push({
+      id: "agent",
+      name: "scribe",
+      harness: "claude",
+      host: "local",
+      cwd: home,
+      tmuxSession: "fixture-only",
+      settings: {},
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "completed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: nowIso,
+      lastActivityAt: nowIso,
+    });
+    app.inner.saveState();
+
+    // Start private-only assignment (NO public runtime entry!) + queue a follow-up in runner
+    await app.wake("Draft an agenda.", "slack:G:1");
+    await app.wake(followup, "slack:G:2");
+    // Also queue a daemon-level private prompt by marking session busy
+    app.inner.state.sessions[0]!.status = "working";
+    await app.wake("Daemon queued private note.", "slack:G:3");
+    expect(existsSync(join(home, "private-assignments", "pending-prompts.json"))).toBe(true);
+    expect(existsSync(join(home, "streams", "private-assignments", "pending-queues.json"))).toBe(true);
+
+    // Explicit operator Stop must kill active private driver AND durably cancel BOTH queues!
+    const stopped = await app.daemon.stopSession("agent");
+    expect(stopped.desiredState).toBe("stopped");
+    expect(app.children[0]?.killed).toBe(true);
+    expect(stopped.queuedWakeups).toHaveLength(0);
+    expect(existsSync(join(home, "private-assignments", "pending-prompts.json"))).toBe(false);
+    expect(existsSync(join(home, "streams", "private-assignments", "pending-queues.json"))).toBe(false);
+
+    // Fresh daemon sees zero queued private work for the stopped session
+    const after = openDaemon();
+    expect(
+      after.inner.protocolManager.getPrivateAssignmentRuntime("agent", assignmentId).queuedCount,
+    ).toBe(0);
   });
 });

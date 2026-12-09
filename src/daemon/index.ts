@@ -714,67 +714,33 @@ export class Hq2Daemon {
             (isPrivate
               ? `${threadId}:${createHash("sha256").update(message).digest("hex").slice(0, 16)}`
               : undefined);
-          const promptKey =
-            isPrivate && sourceMessageId ? `${sessionId}\0${sourceMessageId}` : undefined;
-          if (promptKey) {
-            this.privateWakeupPrompts.set(promptKey, message);
-            this.savePrivateWakeupPromptsToDisk();
-          }
 
-          const isStillQueuedInSession = (): boolean =>
-            Boolean(
-              sourceMessageId &&
-                this.state.sessions
-                  .find((s) => s.id === sessionId)
-                  ?.queuedWakeups.some((w) => w.messageId?.trim() === sourceMessageId),
-            );
-
-          let res: Awaited<ReturnType<Hq2Daemon["sendWakeupToSession"]>>;
-          try {
-            res = await this.sendWakeupToSession(
-              sessionId,
-              {
-                id: randomUUID(),
-                threadId,
-                channel,
-                reason: "plugin",
-                // NEVER store private prompt text inside WakeupEvent (which is persisted & broadcast in session.updated/DaemonSnapshot!)
-                summary: isPrivate
-                  ? `[Private Slack assignment ${assignmentId ?? threadId}]`
-                  : message,
-                ...(sourceMessageId ? { messageId: sourceMessageId } : {}),
-                ...(options?.isHuman ? { isHuman: true } : {}),
-                ...(assignmentId ? { assignmentId, noBoardCoalesce: true } : {}),
-                receivedAt: new Date().toISOString(),
-              },
-              message,
-            );
-          } catch (err) {
-            if (promptKey && !isStillQueuedInSession()) {
-              if (this.privateWakeupPrompts.delete(promptKey)) {
-                this.savePrivateWakeupPromptsToDisk();
-              }
-            }
-            throw err;
-          }
+          const res = await this.sendWakeupToSession(
+            sessionId,
+            {
+              id: randomUUID(),
+              threadId,
+              channel,
+              reason: "plugin",
+              // NEVER store private prompt text inside WakeupEvent (which is persisted & broadcast in session.updated/DaemonSnapshot!)
+              summary: isPrivate
+                ? `[Private Slack assignment ${assignmentId ?? threadId}]`
+                : message,
+              ...(sourceMessageId ? { messageId: sourceMessageId } : {}),
+              ...(options?.isHuman ? { isHuman: true } : {}),
+              ...(assignmentId ? { assignmentId, noBoardCoalesce: true } : {}),
+              receivedAt: new Date().toISOString(),
+            },
+            message,
+          );
           const accepted = Boolean(
             res.delivered || res.queued || res.steered || res.alreadyClaimed,
           );
           if (!accepted) {
-            if (promptKey && !isStillQueuedInSession()) {
-              if (this.privateWakeupPrompts.delete(promptKey)) {
-                this.savePrivateWakeupPromptsToDisk();
-              }
-            }
             throw new Error(
               res.error ||
                 `Daemon could not accept wakeup for session "${sessionId}" (session unavailable or stopped).`,
             );
-          }
-          if (promptKey && !isStillQueuedInSession()) {
-            if (this.privateWakeupPrompts.delete(promptKey)) {
-              this.savePrivateWakeupPromptsToDisk();
-            }
           }
         },
         publishLocalAssignments: (pluginId, assignments) => {
@@ -7063,9 +7029,13 @@ export class Hq2Daemon {
     session.activeBoardThreadIds = undefined;
     session.activeBoardChannel = undefined;
     session.queuedMessagesCount = 0;
+    session.queuedWakeups = session.queuedWakeups.filter(
+      (w) => !this.isPrivateAssignmentWakeup(w),
+    );
     session.lastActivityAt = new Date().toISOString();
     this.clearFlushTimer(session.id);
     this.mcpServer.revokeTokenForSession(session.id);
+    this.clearPrivateWakeupPromptsForSession(session.id);
     await this.protocolManager.stopSession(session.id, { clearQueue: true });
     await this.tmux.killSession(session.tmuxSession);
     this.saveState();
@@ -7148,6 +7118,7 @@ export class Hq2Daemon {
     this.clearFlushTimer(session.id);
     this.mcpServer.revokeTokenForSession(session.id);
     this.removeSessionAnalyticsState(session.id);
+    this.clearPrivateWakeupPromptsForSession(session.id);
     await this.protocolManager.stopSession(session.id, { clearQueue: true });
     await this.tmux.killSession(session.tmuxSession);
 
@@ -11336,6 +11307,13 @@ export class Hq2Daemon {
       return { delivered: false, queued: res.queued };
     }
     if (this.isSessionTeleportFenced(session)) {
+      try {
+        this.persistQueuedPrivatePromptOrThrow(session.id, effectiveEvent, customPromptText);
+      } catch (err) {
+        this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+        this.releaseRoleReservationIfUnstarted(session.id, effectiveEvent);
+        throw err;
+      }
       session.queuedWakeups.push(effectiveEvent);
       this.saveState();
       this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
@@ -11484,8 +11462,9 @@ export class Hq2Daemon {
               // restore any `"submitting"` checkpoint back to `"reserved"` before queueing.
               this.demoteSubmittingBackToReserved(session.id, effectiveEvent);
             }
+            this.persistQueuedPrivatePromptOrThrow(session.id, effectiveEvent, customPromptText);
             coalesceWakeup(session.queuedWakeups, effectiveEvent);
-            if (!effectiveEvent.addressedToRole) recordBoardWakeupObserved();
+            if (!effectiveEvent.addressedToRole && !isPrivateWake) recordBoardWakeupObserved();
             this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
             this.saveState();
             this.broadcast({ type: "session.updated", session });
@@ -11506,8 +11485,9 @@ export class Hq2Daemon {
             }
           }
         }
+        this.persistQueuedPrivatePromptOrThrow(session.id, effectiveEvent, customPromptText);
         coalesceWakeup(session.queuedWakeups, effectiveEvent);
-        if (!effectiveEvent.addressedToRole) recordBoardWakeupObserved();
+        if (!effectiveEvent.addressedToRole && !isPrivateWake) recordBoardWakeupObserved();
         this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
         this.saveState();
         this.broadcast({ type: "session.updated", session });
@@ -11564,7 +11544,10 @@ export class Hq2Daemon {
           session,
           assignmentId,
           promptText,
-          beforePromptWriteOpts,
+          {
+            ...beforePromptWriteOpts,
+            ...(effectiveEvent.messageId ? { sourceMessageId: effectiveEvent.messageId } : {}),
+          },
         );
         if (privRes.dispatchOutcome === "uncertain") {
           this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
@@ -15324,19 +15307,57 @@ export class Hq2Daemon {
     }
   }
 
-  private savePrivateWakeupPromptsToDisk(): void {
+  private persistQueuedPrivatePromptOrThrow(
+    sessionId: string,
+    event: WakeupEvent,
+    promptText?: string,
+  ): void {
+    if (!this.isPrivateAssignmentWakeup(event)) return;
+    const msgId = event.messageId?.trim();
+    if (!msgId || !promptText) return;
+    const key = `${sessionId}\0${msgId}`;
+    const prev = this.privateWakeupPrompts.get(key);
+    this.privateWakeupPrompts.set(key, promptText);
+    try {
+      this.savePrivateWakeupPromptsToDisk({ throwOnError: true });
+    } catch (err) {
+      if (prev !== undefined) {
+        this.privateWakeupPrompts.set(key, prev);
+      } else {
+        this.privateWakeupPrompts.delete(key);
+      }
+      throw err;
+    }
+  }
+
+  private clearPrivateWakeupPromptsForSession(sessionId: string): void {
+    const prefix = `${sessionId}\0`;
+    let changed = false;
+    for (const key of [...this.privateWakeupPrompts.keys()]) {
+      if (key.startsWith(prefix)) {
+        this.privateWakeupPrompts.delete(key);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.savePrivateWakeupPromptsToDisk();
+    }
+  }
+
+  private savePrivateWakeupPromptsToDisk(options?: { throwOnError?: boolean }): void {
     const filePath = this.getPrivateWakeupPromptsPath();
     if (this.privateWakeupPrompts.size === 0) {
       if (existsSync(filePath)) {
         try {
           unlinkSync(filePath);
-        } catch {
-          // non-fatal
+        } catch (err) {
+          if (options?.throwOnError) throw err;
         }
       }
       return;
     }
     const dir = dirname(filePath);
+    let tmpPath: string | null = null;
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       try {
@@ -15348,7 +15369,7 @@ export class Hq2Daemon {
       for (const [k, v] of this.privateWakeupPrompts.entries()) {
         prompts[k] = v;
       }
-      const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+      tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
       writeFileSync(tmpPath, JSON.stringify({ version: 1, prompts }, null, 2), {
         encoding: "utf8",
         mode: 0o600,
@@ -15359,11 +15380,22 @@ export class Hq2Daemon {
         // non-fatal
       }
       renameSync(tmpPath, filePath);
+      tmpPath = null;
     } catch (err) {
+      if (tmpPath && existsSync(tmpPath)) {
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
       this.log(
         "warn",
         `Failed to persist private assignment prompts: ${err instanceof Error ? err.message : String(err)}`,
       );
+      if (options?.throwOnError) {
+        throw err;
+      }
     }
   }
 
@@ -15671,6 +15703,8 @@ export class Hq2Daemon {
     sessionId: string,
   ): Promise<{
     text: string;
+    assignmentId?: string;
+    sourceMessageId?: string;
     beforeWrite(): void;
     commit(status?: "dispatched" | "uncertain"): void;
     release(): void;
@@ -15765,6 +15799,7 @@ export class Hq2Daemon {
     return {
       text,
       ...(isPrivateBatch && lastTaken?.assignmentId ? { assignmentId: lastTaken.assignmentId } : {}),
+      ...(isPrivateBatch && lastTaken?.messageId ? { sourceMessageId: lastTaken.messageId } : {}),
       beforeWrite: () => {
         this.markRoleWakeupsSubmitting(session.id, batch);
       },
@@ -15953,7 +15988,10 @@ export class Hq2Daemon {
           session,
           assignmentId,
           promptText,
-          flushSendOpts,
+          {
+            ...flushSendOpts,
+            ...(lastBatch?.messageId ? { sourceMessageId: lastBatch.messageId } : {}),
+          },
         );
         if (privRes.dispatchOutcome === "uncertain") {
           commitFlushedBatch("uncertain");

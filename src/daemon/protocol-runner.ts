@@ -84,6 +84,7 @@ export interface ProtocolRunnerHooks {
   ): Promise<{
     text: string;
     assignmentId?: string;
+    sourceMessageId?: string;
     beforeWrite?(): void;
     commit(status?: "dispatched" | "uncertain"): void;
     release?(): void;
@@ -130,7 +131,11 @@ interface ProtocolRuntimeEntry {
   nextSteerSeq: number;
   /** True while the next turn is being assembled (board notes are being collected). */
   draining: boolean;
-  queue: Array<QueuedPrompt & { steerOrder?: number }>;
+  queue: Array<QueuedPrompt & { steerOrder?: number; sourceMessageId?: string }>;
+  /** Source message ID currently executing on a private assignment runtime, if any. */
+  activeSourceMessageId?: string;
+  /** Source message IDs already dispatched on this private assignment runtime during this daemon lifetime. */
+  deliveredSourceMessageIds: Set<string>;
   /** Serializes concurrent native steering writes so back-to-back corrections preserve strict send order. */
   steerChain: Promise<unknown>;
   closingForAttach: boolean;
@@ -313,7 +318,11 @@ export class ProtocolSessionManager {
   private readonly privateHarnessSessionIds = new Map<string, string>();
   private readonly persistedPrivateQueues = new Map<
     string,
-    { ownerSessionId: string; assignmentId: string; items: QueuedPrompt[] }
+    {
+      ownerSessionId: string;
+      assignmentId: string;
+      items: Array<QueuedPrompt & { sourceMessageId?: string }>;
+    }
   >();
 
   constructor(
@@ -358,16 +367,29 @@ export class ProtocolSessionManager {
         ) {
           continue;
         }
-        const items: QueuedPrompt[] = rec.items
-          .filter(
-            (q): q is QueuedPrompt =>
-              Boolean(q) && typeof (q as QueuedPrompt).text === "string" && (q as QueuedPrompt).text.trim().length > 0,
-          )
-          .map((q) => ({
-            text: q.text,
-            ...(q.source ? { source: q.source } : {}),
-            ...(q.queuedAt ? { queuedAt: q.queuedAt } : {}),
-          }));
+        const items: Array<QueuedPrompt & { sourceMessageId?: string }> = [];
+        for (const q of rec.items) {
+          if (typeof q === "string" && q.trim().length > 0) {
+            items.push({ text: q });
+            continue;
+          }
+          if (
+            q &&
+            typeof q === "object" &&
+            typeof (q as QueuedPrompt).text === "string" &&
+            (q as QueuedPrompt).text.trim().length > 0
+          ) {
+            const obj = q as QueuedPrompt & { sourceMessageId?: unknown };
+            items.push({
+              text: obj.text,
+              ...(obj.source ? { source: obj.source } : {}),
+              ...(obj.queuedAt ? { queuedAt: obj.queuedAt } : {}),
+              ...(typeof obj.sourceMessageId === "string" && obj.sourceMessageId.trim()
+                ? { sourceMessageId: obj.sourceMessageId.trim() }
+                : {}),
+            });
+          }
+        }
         if (items.length > 0) {
           this.persistedPrivateQueues.set(key, {
             ownerSessionId: rec.ownerSessionId,
@@ -381,10 +403,14 @@ export class ProtocolSessionManager {
     }
   }
 
-  private savePrivateQueuesToDisk(): void {
+  private savePrivateQueuesToDisk(options?: { throwOnError?: boolean }): void {
     const queues: Record<
       string,
-      { ownerSessionId: string; assignmentId: string; items: QueuedPrompt[] }
+      {
+        ownerSessionId: string;
+        assignmentId: string;
+        items: Array<QueuedPrompt & { sourceMessageId?: string }>;
+      }
     > = {};
     // Preserve persisted queues for private runtimes not yet hydrated in this process
     for (const [key, rec] of this.persistedPrivateQueues.entries()) {
@@ -393,10 +419,11 @@ export class ProtocolSessionManager {
         queues[key] = {
           ownerSessionId: rec.ownerSessionId,
           assignmentId: rec.assignmentId,
-          items: rec.items.map(({ text, source, queuedAt }) => ({
+          items: rec.items.map(({ text, source, queuedAt, sourceMessageId }) => ({
             text,
             ...(source ? { source } : {}),
             ...(queuedAt ? { queuedAt } : {}),
+            ...(sourceMessageId ? { sourceMessageId } : {}),
           })),
         };
       }
@@ -404,33 +431,40 @@ export class ProtocolSessionManager {
     for (const [key, entry] of this.privateEntries.entries()) {
       if (!entry.ownerSessionId || !entry.privateAssignmentId) continue;
       if (entry.queue.length > 0) {
-        const items = entry.queue.map(({ text, source, queuedAt }) => ({
+        const items = entry.queue.map(({ text, source, queuedAt, sourceMessageId }) => ({
           text,
           ...(source ? { source } : {}),
           ...(queuedAt ? { queuedAt } : {}),
+          ...(sourceMessageId ? { sourceMessageId } : {}),
         }));
         queues[key] = {
           ownerSessionId: entry.ownerSessionId,
           assignmentId: entry.privateAssignmentId,
           items,
         };
-        this.persistedPrivateQueues.set(key, queues[key]!);
-      } else {
-        this.persistedPrivateQueues.delete(key);
       }
     }
+
+    const syncPersistedCache = () => {
+      this.persistedPrivateQueues.clear();
+      for (const [key, rec] of Object.entries(queues)) {
+        this.persistedPrivateQueues.set(key, rec);
+      }
+    };
 
     const filePath = this.getPrivateQueuesFilePath();
     if (Object.keys(queues).length === 0) {
       if (existsSync(filePath)) {
         try {
           unlinkSync(filePath);
-        } catch {
-          // non-fatal
+        } catch (err) {
+          if (options?.throwOnError) throw err;
         }
       }
+      syncPersistedCache();
       return;
     }
+    let tmpPath: string | null = null;
     try {
       mkdirSync(this.privateStreamsDir, { recursive: true, mode: 0o700 });
       try {
@@ -438,7 +472,7 @@ export class ProtocolSessionManager {
       } catch {
         // non-fatal on filesystems without chmod
       }
-      const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+      tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
       writeFileSync(tmpPath, JSON.stringify({ version: 1, queues }, null, 2), {
         encoding: "utf8",
         mode: 0o600,
@@ -449,8 +483,19 @@ export class ProtocolSessionManager {
         // non-fatal
       }
       renameSync(tmpPath, filePath);
-    } catch {
-      // non-fatal
+      tmpPath = null;
+      syncPersistedCache();
+    } catch (err) {
+      if (tmpPath && existsSync(tmpPath)) {
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      if (options?.throwOnError) {
+        throw err;
+      }
     }
   }
 
@@ -566,6 +611,8 @@ export class ProtocolSessionManager {
         nextSteerSeq: 0,
         draining: false,
         queue: (this.persistedPrivateQueues.get(key)?.items ?? []).map((q) => ({ ...q })),
+        activeSourceMessageId: undefined,
+        deliveredSourceMessageIds: new Set(),
         steerChain: Promise.resolve(),
         closingForAttach: false,
         closingForStop: false,
@@ -612,6 +659,9 @@ export class ProtocolSessionManager {
     prompt: string,
     options?: {
       onBeforePromptWrite?: () => void;
+      sourceMessageId?: string;
+      /** Internal flag when draining an already-shifted head item from `entry.queue`. */
+      fromDrain?: boolean;
     },
   ): Promise<{
     queued: boolean;
@@ -624,17 +674,56 @@ export class ProtocolSessionManager {
     const entry = this.getOrCreatePrivateEntry(ownerSession, assignmentId);
     entry.closingForAttach = false;
     entry.closingForStop = false;
+    const sourceMessageId = options?.sourceMessageId?.trim() || undefined;
 
-    if (entry.busy || entry.pendingInteractions.size > 0 || entry.draining) {
+    // Source-ID deduplication across active turn, already-delivered turns, and persisted/in-memory queue
+    // (distinct sourceMessageIds with identical text remain distinct instructions!).
+    if (sourceMessageId && !options?.fromDrain) {
+      if (
+        entry.activeSourceMessageId === sourceMessageId ||
+        entry.deliveredSourceMessageIds.has(sourceMessageId)
+      ) {
+        return { queued: false, steered: false, accepted: true, dispatchOutcome: "accepted" };
+      }
+      const alreadyQueued = entry.queue.some((q) => q.sourceMessageId === sourceMessageId);
+      if (alreadyQueued) {
+        if (!entry.busy && !entry.draining && entry.pendingInteractions.size === 0) {
+          await this.drainNextQueued(entry);
+        }
+        return { queued: true, steered: false, accepted: true };
+      }
+    }
+
+    const shouldQueue =
+      entry.busy ||
+      entry.pendingInteractions.size > 0 ||
+      entry.draining ||
+      (!options?.fromDrain && entry.queue.length > 0);
+    if (shouldQueue) {
+      const prevQueue = [...entry.queue];
+      const prevNextSteerSeq = entry.nextSteerSeq;
       this.insertQueuedPrompt(entry, {
         text: trimmed,
         source: { kind: "human", label: `slack-private:${assignmentId}` },
         queuedAt: new Date().toISOString(),
+        ...(sourceMessageId ? { sourceMessageId } : {}),
       });
-      this.savePrivateQueuesToDisk();
-      return { queued: true, steered: false };
+      try {
+        this.savePrivateQueuesToDisk({ throwOnError: true });
+      } catch (err) {
+        // Roll back in-memory queue mutation on persistence failure so retries stay clean!
+        entry.queue = prevQueue;
+        entry.nextSteerSeq = prevNextSteerSeq;
+        throw err;
+      }
+      if (!entry.busy && !entry.draining && entry.pendingInteractions.size === 0) {
+        await this.drainNextQueued(entry);
+      }
+      return { queued: true, steered: false, accepted: true };
     }
 
+    const prevActiveSourceId = entry.activeSourceMessageId;
+    entry.activeSourceMessageId = sourceMessageId;
     const outcome = await this.dispatchTurn(
       entry,
       trimmed,
@@ -643,11 +732,14 @@ export class ProtocolSessionManager {
       options?.onBeforePromptWrite,
     );
     if (outcome === "accepted") {
+      if (sourceMessageId) entry.deliveredSourceMessageIds.add(sourceMessageId);
       return { queued: false, steered: false, accepted: true, dispatchOutcome: "accepted" };
     }
     if (outcome === "pre_prompt_failed") {
+      entry.activeSourceMessageId = prevActiveSourceId;
       return { queued: false, steered: false, accepted: false, dispatchOutcome: "pre_prompt_failed" };
     }
+    if (sourceMessageId) entry.deliveredSourceMessageIds.add(sourceMessageId);
     return { queued: false, steered: false, dispatchOutcome: "uncertain" };
   }
 
@@ -718,7 +810,10 @@ export class ProtocolSessionManager {
       entry.closingForAttach = false;
       entry.closingForStop = false;
       const head = entry.queue.shift()!;
-      const res = await this.sendPrivateAssignmentMessage(ownerSession, assignmentId, head.text);
+      const res = await this.sendPrivateAssignmentMessage(ownerSession, assignmentId, head.text, {
+        ...(head.sourceMessageId ? { sourceMessageId: head.sourceMessageId } : {}),
+        fromDrain: true,
+      });
       if (
         (res.dispatchOutcome === "pre_prompt_failed" || res.accepted === false) &&
         !res.queued &&
@@ -756,6 +851,8 @@ export class ProtocolSessionManager {
         nextSteerSeq: 0,
         draining: false,
         queue: [],
+        activeSourceMessageId: undefined,
+        deliveredSourceMessageIds: new Set(),
         steerChain: Promise.resolve(),
         closingForAttach: false,
         closingForStop: false,
@@ -1061,7 +1158,7 @@ export class ProtocolSessionManager {
    */
   private insertQueuedPrompt(
     entry: ProtocolRuntimeEntry,
-    item: QueuedPrompt & { steerOrder?: number },
+    item: QueuedPrompt & { steerOrder?: number; sourceMessageId?: string },
   ): void {
     const itemOrder = item.steerOrder ?? ++entry.nextSteerSeq;
     const tagged = { ...item, steerOrder: itemOrder };
@@ -1593,43 +1690,56 @@ export class ProtocolSessionManager {
 
   async stopSession(
     sessionId: string,
-    options?: { forAttach?: boolean; clearQueue?: boolean },
+    options?: {
+      forAttach?: boolean;
+      clearQueue?: boolean;
+      /** Set ONLY by daemon-wide shutdown/restart (`stopAll`) so persisted private queues survive ordinary restarts. */
+      preservePersistedPrivateQueues?: boolean;
+    },
   ): Promise<void> {
     const entry = this.entries.get(sessionId);
-    if (!entry) return;
-    entry.needsAttention = null;
+    if (entry) {
+      entry.needsAttention = null;
 
-    if (options?.forAttach) {
-      entry.closingForAttach = true;
-    } else {
-      entry.closingForStop = true;
-    }
-    if (options?.clearQueue) {
-      entry.queue.length = 0;
-      this.hooks.onQueueChanged(sessionId, 0);
-    }
-    this.withdrawPendingInteractions(entry);
-    entry.activeAction = undefined;
-    entry.turnStartedAt = undefined;
-    entry.activeTurnAnalyticsIds.length = 0;
-    entry.busy = false;
+      if (options?.forAttach) {
+        entry.closingForAttach = true;
+      } else {
+        entry.closingForStop = true;
+      }
+      if (options?.clearQueue) {
+        entry.queue.length = 0;
+        this.hooks.onQueueChanged(sessionId, 0);
+      }
+      this.withdrawPendingInteractions(entry);
+      entry.activeAction = undefined;
+      entry.turnStartedAt = undefined;
+      entry.activeTurnAnalyticsIds.length = 0;
+      entry.busy = false;
 
-    entry.driverGen += 1;
-    const cleanup = entry.driverCleanup;
-    entry.driverCleanup = undefined;
-    const driver = entry.driver;
-    entry.driver = null;
-    if (driver) {
-      await driver.stop(false);
+      entry.driverGen += 1;
+      const cleanup = entry.driverCleanup;
+      entry.driverCleanup = undefined;
+      const driver = entry.driver;
+      entry.driver = null;
+      if (driver) {
+        await driver.stop(false);
+      }
+      cleanup?.();
     }
-    cleanup?.();
 
-    // Also stop any isolated private assignment runtimes owned by this session
+    // Always stop any isolated private assignment runtimes owned by this session even when
+    // no public runtime entry exists in `this.entries`!
     if (!options?.forAttach) {
+      let persistedPrivateChanged = false;
       for (const [key, privEntry] of [...this.privateEntries.entries()]) {
         if (privEntry.ownerSessionId !== sessionId) continue;
         privEntry.closingForStop = true;
-        if (options?.clearQueue) privEntry.queue.length = 0;
+        if (options?.clearQueue || !options?.preservePersistedPrivateQueues) {
+          if (privEntry.queue.length > 0) persistedPrivateChanged = true;
+          privEntry.queue.length = 0;
+        }
+        privEntry.activeSourceMessageId = undefined;
+        privEntry.deliveredSourceMessageIds.clear();
         this.withdrawPendingInteractions(privEntry);
         privEntry.busy = false;
         privEntry.driverGen += 1;
@@ -1645,15 +1755,31 @@ export class ProtocolSessionManager {
           this.privateEntries.delete(key);
         }
       }
+      if (!options?.preservePersistedPrivateQueues) {
+        for (const [key, rec] of [...this.persistedPrivateQueues.entries()]) {
+          if (rec.ownerSessionId === sessionId) {
+            this.persistedPrivateQueues.delete(key);
+            persistedPrivateChanged = true;
+          }
+        }
+        if (persistedPrivateChanged) {
+          this.savePrivateQueuesToDisk();
+        }
+      }
     }
   }
 
   async stopAll(): Promise<void> {
     const ids = [...this.entries.keys()];
-    await Promise.all(ids.map((id) => this.stopSession(id, { clearQueue: true })));
+    await Promise.all(
+      ids.map((id) =>
+        this.stopSession(id, { clearQueue: true, preservePersistedPrivateQueues: true }),
+      ),
+    );
     for (const [key, privEntry] of [...this.privateEntries.entries()]) {
       privEntry.closingForStop = true;
       privEntry.queue.length = 0;
+      privEntry.activeSourceMessageId = undefined;
       this.withdrawPendingInteractions(privEntry);
       privEntry.busy = false;
       privEntry.driverGen += 1;
@@ -2203,6 +2329,7 @@ export class ProtocolSessionManager {
         entry.turnStartedAt = undefined;
         entry.activeTurnPrompt = undefined;
         entry.activeTurnSource = undefined;
+        entry.activeSourceMessageId = undefined;
         entry.turnQuotaExhaustedSignal = null;
         entry.turnHadModelActivity = false;
         const completedAnalyticsIds = entry.activeTurnAnalyticsIds.splice(0);
@@ -2355,6 +2482,7 @@ export class ProtocolSessionManager {
         const completedAnalyticsIds = entry.activeTurnAnalyticsIds.splice(0);
         entry.activeTurnPrompt = undefined;
         entry.activeTurnSource = undefined;
+        entry.activeSourceMessageId = undefined;
         entry.turnQuotaExhaustedSignal = null;
         if (quotaSig) {
           store.markRunningToolsFinished("error");
@@ -2569,6 +2697,8 @@ export class ProtocolSessionManager {
     if (entry.privateAssignmentId) {
       if (!head) return;
       entry.queue.shift();
+      const prevActiveSourceId = entry.activeSourceMessageId;
+      entry.activeSourceMessageId = head.sourceMessageId;
       const outcome = await this.dispatchTurn(
         entry,
         head.text,
@@ -2576,7 +2706,10 @@ export class ProtocolSessionManager {
         head.analyticsId ? [head.analyticsId] : [],
       );
       if (outcome === "pre_prompt_failed") {
+        entry.activeSourceMessageId = prevActiveSourceId;
         entry.queue.unshift(head);
+      } else if (head.sourceMessageId) {
+        entry.deliveredSourceMessageIds.add(head.sourceMessageId);
       }
       this.savePrivateQueuesToDisk();
       return;
@@ -2601,6 +2734,7 @@ export class ProtocolSessionManager {
     let notes: {
       text: string;
       assignmentId?: string;
+      sourceMessageId?: string;
       beforeWrite?(): void;
       commit(status?: "dispatched" | "uncertain"): void;
       release?(): void;
@@ -2633,7 +2767,10 @@ export class ProtocolSessionManager {
           entry.session,
           notes.assignmentId,
           notes.text,
-          { onBeforePromptWrite: notes.beforeWrite },
+          {
+            onBeforePromptWrite: notes.beforeWrite,
+            ...(notes.sourceMessageId ? { sourceMessageId: notes.sourceMessageId } : {}),
+          },
         );
         if (privRes.dispatchOutcome === "accepted" || privRes.queued) {
           notes.commit("dispatched");
