@@ -2692,9 +2692,11 @@ export class Hq2Daemon {
         continue;
       }
 
-      // (b) Never replay an uncertain handoff via legacy `session.wakeup`: require the dedicated
-      //     versioned `role.reconcileRemoteWakeup` RPC capability on the remote daemon.
-      if (!hasReconcileCap) {
+      // (b) Never replay an uncertain handoff via legacy `session.wakeup`, AND never replay
+      //     via `role.reconcileRemoteWakeup` unless BOTH the peer advertised receipt support when
+      //     the initial wakeup left the hub (`remoteReceiptCapableAtSend === true`) AND the
+      //     current connection still advertises `role.reconcileRemoteWakeup` (A50@14, A50@15).
+      if (handoff.remoteReceiptCapableAtSend !== true || !hasReconcileCap) {
         continue;
       }
 
@@ -10995,6 +10997,12 @@ export class Hq2Daemon {
         const handoffId = randomUUID();
         const createdAtMs = Date.now();
         const expiresAtMs = createdAtMs + REMOTE_ROLE_HANDOFF_TTL_MS;
+        const remoteReceiptCapableAtSend =
+          typeof (proxy as { hasCapability?: unknown }).hasCapability === "function"
+            ? (proxy as { hasCapability: (cap: string) => boolean }).hasCapability(
+                "role.reconcileRemoteWakeup",
+              )
+            : true;
         if (remoteRoleKeys.length > 0) {
           remoteSubmitted = true;
           this.markRoleWakeupsSubmitting(resolved.session.id, [effectiveEvent], {
@@ -11005,6 +11013,7 @@ export class Hq2Daemon {
             ...(mirrorLocalRoot ? { mirrorLocalRoot } : {}),
             createdAtMs,
             expiresAtMs,
+            remoteReceiptCapableAtSend,
           });
         }
         const remoteRes = await proxy.call<{

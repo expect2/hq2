@@ -99,6 +99,8 @@ export interface PendingRemoteRoleHandoff {
   };
   createdAtMs: number;
   expiresAtMs: number;
+  /** Whether the remote peer advertised `role.reconcileRemoteWakeup` when the initial wakeup left the hub. */
+  remoteReceiptCapableAtSend?: boolean;
 }
 
 export interface RoleMessageAssignment {

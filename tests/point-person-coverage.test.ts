@@ -3189,4 +3189,205 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
     });
     expect(sendSpy).not.toHaveBeenCalled();
   });
+
+  it("Regression A50@15#1: old peer upgraded in place after unconfirmed handoff refuses replay via remoteReceiptCapableAtSend", async () => {
+    const root = makeTempHome("hq2-peer-upgrade-");
+    const hubHome = join(root, "hub");
+    const remoteHome = join(root, "remote");
+    mkdirSync(hubHome, { recursive: true });
+    mkdirSync(remoteHome, { recursive: true });
+
+    const { team, fable, neon } = makeTrio();
+    const primary: AgentSession = {
+      ...fable,
+      id: "primary",
+      name: "primary",
+      harness: "claude",
+      runtimeMode: "protocol",
+      status: "quota_limited",
+    };
+    const cover: AgentSession = {
+      ...neon,
+      id: "cover",
+      name: "cover",
+      harness: "claude",
+      runtimeMode: "protocol",
+      status: "completed",
+    };
+    seedState(hubHome, {
+      teams: [team],
+      sessions: [primary],
+      hosts: [{ alias: "builder", target: "fixture", addedAt: team.createdAt }],
+    });
+    seedState(remoteHome, { teams: [team], sessions: [cover] });
+
+    const { daemon: hub } = createTestDaemon(hubHome);
+    let { daemon: remote } = createTestDaemon(remoteHome);
+    const hubState = (hub as unknown as { state: Hq2DaemonState }).state;
+    const hubTransport = hub as unknown as {
+      remoteProxies: Map<string, unknown>;
+      applyRemoteSnapshot: (alias: string, snap: DaemonSnapshot) => void;
+    };
+
+    const prompt = "Check the rolling-upgrade handoff.";
+    const copies: string[] = [];
+    const observe = (d: Hq2Daemon) => {
+      vi.spyOn(
+        d as unknown as { renderThreadNotes: () => Promise<string> },
+        "renderThreadNotes",
+      ).mockResolvedValue(prompt);
+      vi.spyOn(d.protocolManager, "sendMessage").mockImplementation(async (_s, text, opts) => {
+        opts?.onBeforePromptWrite?.();
+        if (text === prompt) copies.push("cover");
+        return { queued: false, steered: false };
+      });
+    };
+    observe(remote);
+
+    let peerUpgraded = false;
+    const callsAfterUpgrade: string[] = [];
+    const proxy = {
+      state: { alias: "builder", target: "fixture", status: "connected", harnesses: [] },
+      hasCapability: (cap: string) => (peerUpgraded ? cap === "role.reconcileRemoteWakeup" : false),
+      dispose() {},
+      call: async (name: string, params: unknown) => {
+        if (peerUpgraded) callsAfterUpgrade.push(name);
+        if (name === "session.wakeup") {
+          await remote.handleRpcRequest(name, params);
+          proxy.state.status = "offline";
+          throw new Error("lost reply");
+        }
+        return remote.handleRpcRequest(name, params);
+      },
+    };
+
+    hubTransport.remoteProxies.set("builder", proxy);
+    hubTransport.applyRemoteSnapshot("builder", remote.getSnapshot());
+    const convId = teamConversationId(team.id);
+    hub.workspaceStore.setPointPerson(convId, primary.id);
+
+    const post = await hub.sendLocalConversationPost({ conversationId: convId, text: prompt });
+    const key = `${convId}::${post.message.id}`;
+    expect(copies).toEqual(["cover"]);
+    expect(hubState.roleMessageAssignments?.[key]?.status).toBe("uncertain");
+    expect(
+      hubState.roleMessageAssignments?.[key]?.pendingRemoteHandoff?.remoteReceiptCapableAtSend,
+    ).toBe(false);
+
+    // Simulate peer upgrading in place with an empty remote receipt table (as an old peer had none)
+    // and now advertising `role.reconcileRemoteWakeup`.
+    await remote.shutdown();
+    const freshRemoteHome = join(root, "upgraded-remote");
+    mkdirSync(freshRemoteHome, { recursive: true });
+    seedState(freshRemoteHome, { teams: [team], sessions: [cover] });
+    remote = createTestDaemon(freshRemoteHome).daemon;
+    observe(remote);
+
+    peerUpgraded = true;
+    proxy.state.status = "connected";
+    hubTransport.applyRemoteSnapshot("builder", remote.getSnapshot());
+    await hub.reconcileRemoteHost("builder", proxy as never);
+    await hub.reconcileRoleAssignmentsAndHeldQueue();
+
+    expect(copies).toEqual(["cover"]);
+    expect(hubState.roleMessageAssignments?.[key]?.status).toBe("uncertain");
+    expect(callsAfterUpgrade).not.toContain("role.reconcileRemoteWakeup");
+    expect(callsAfterUpgrade).not.toContain("session.wakeup");
+  });
+
+  it("Regression A50@15#2: legacy handoff with undefined remoteReceiptCapableAtSend stays uncertain without replay, but settles on positive snapshot proof", async () => {
+    const root = makeTempHome("hq2-legacy-handoff-");
+    const hubHome = join(root, "hub");
+    const remoteHome = join(root, "remote");
+    mkdirSync(hubHome, { recursive: true });
+    mkdirSync(remoteHome, { recursive: true });
+
+    const { team, fable, neon } = makeTrio();
+    const convId = teamConversationId(team.id);
+    const msgId = "local_legacy_handoff_1";
+    const key = `${convId}::${msgId}`;
+    const primary: AgentSession = {
+      ...fable,
+      id: "primary",
+      name: "primary",
+      runtimeMode: "protocol",
+      status: "completed",
+    };
+    const cover: AgentSession = {
+      ...neon,
+      id: "cover",
+      name: "cover",
+      runtimeMode: "protocol",
+      status: "working",
+    };
+    const legacyEvent: AgentSession["queuedWakeups"][number] = {
+      id: "ev-legacy",
+      threadId: msgId,
+      channel: team.boardChannel,
+      reason: "human_reply",
+      summary: "Legacy handoff",
+      messageId: msgId,
+      receivedAt: team.createdAt,
+      addressedToRole: true,
+      roleConversationId: convId,
+    };
+    seedState(hubHome, {
+      teams: [team],
+      sessions: [primary],
+      hosts: [{ alias: "builder", target: "fixture", addedAt: team.createdAt }],
+      roleMessageAssignments: {
+        [key]: {
+          sessionId: "cover",
+          status: "uncertain",
+          updatedAt: team.createdAt,
+          pendingRemoteHandoff: {
+            handoffId: "h-legacy",
+            host: "builder",
+            sessionId: "cover",
+            event: legacyEvent,
+            createdAtMs: Date.now() - 1_000,
+            expiresAtMs: Date.now() + 60_000,
+            // remoteReceiptCapableAtSend intentionally omitted (undefined)
+          },
+        },
+      },
+    });
+    seedState(remoteHome, { teams: [team], sessions: [cover] });
+
+    const { daemon: hub } = createTestDaemon(hubHome);
+    const { daemon: remote } = createTestDaemon(remoteHome);
+    const hubState = (hub as unknown as { state: Hq2DaemonState }).state;
+    const remoteState = (remote as unknown as { state: Hq2DaemonState }).state;
+    const hubTransport = hub as unknown as {
+      remoteProxies: Map<string, unknown>;
+      applyRemoteSnapshot: (alias: string, snap: DaemonSnapshot) => void;
+    };
+
+    const calls: string[] = [];
+    const proxy = {
+      state: { alias: "builder", target: "fixture", status: "connected", harnesses: [] },
+      hasCapability: () => true,
+      dispose() {},
+      call: async (name: string, params: unknown) => {
+        calls.push(name);
+        return remote.handleRpcRequest(name, params);
+      },
+    };
+    hubTransport.remoteProxies.set("builder", proxy);
+    hubTransport.applyRemoteSnapshot("builder", remote.getSnapshot());
+
+    // Without snapshot proof, undefined remoteReceiptCapableAtSend MUST NOT call reconcileRemoteWakeup or session.wakeup.
+    await hub.reconcileRemoteHost("builder", proxy as never);
+    await hub.reconcileRoleAssignmentsAndHeldQueue();
+    expect(hubState.roleMessageAssignments?.[key]?.status).toBe("uncertain");
+    expect(calls).not.toContain("role.reconcileRemoteWakeup");
+    expect(calls).not.toContain("session.wakeup");
+
+    // Once a fresh remote snapshot positively shows `msgId` in `cover.queuedWakeups`, settle to `"dispatched"`.
+    remoteState.sessions.find((s) => s.id === "cover")!.queuedWakeups.push(legacyEvent);
+    hubTransport.applyRemoteSnapshot("builder", remote.getSnapshot());
+    await hub.reconcileRemoteHost("builder", proxy as never);
+    expect(hubState.roleMessageAssignments?.[key]?.status).toBe("dispatched");
+    expect(hubState.roleMessageAssignments?.[key]?.pendingRemoteHandoff).toBeUndefined();
+  });
 });
