@@ -405,12 +405,12 @@ html, body {
   color: var(--lp-ink);
 }
 
-section.lp-callout {
+.lp-callout-card {
   border-left: 3px solid var(--lp-focus);
 }
-section.lp-callout--warn { border-left-color: var(--lp-warn); }
-section.lp-callout--success { border-left-color: var(--lp-working); }
-section.lp-callout--danger { border-left-color: var(--lp-danger); }
+.lp-callout-card.lp-callout--warn { border-left-color: var(--lp-warn); }
+.lp-callout-card.lp-callout--success { border-left-color: var(--lp-working); }
+.lp-callout-card.lp-callout--danger { border-left-color: var(--lp-danger); }
 
 .lp-image-preview {
   max-width: 100%;

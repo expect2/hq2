@@ -84,7 +84,7 @@ function StructuredBlockNodeView(props: NodeViewProps): React.ReactElement {
     return (
       <NodeViewWrapper as="div" contentEditable={false} style={{ margin: "12px 0" }}>
         <section
-          className={`lp-block-card lp-callout ${blk.tone ? `lp-callout--${blk.tone}` : ""}`}
+          className={`lp-block-card lp-callout-card ${blk.tone ? `lp-callout--${blk.tone}` : ""}`}
           style={{
             borderLeft: `3px solid ${
               blk.tone === "warn"
