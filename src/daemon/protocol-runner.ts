@@ -814,15 +814,15 @@ export class ProtocolSessionManager {
       const durableReceipt = this.dispatchedPrivateReceipts.get(
         this.privateReceiptKey(entry.sessionId, sourceMessageId),
       );
+      if (durableReceipt?.state === "uncertain") {
+        return { queued: false, steered: false, accepted: false, dispatchOutcome: "uncertain" };
+      }
       if (
         durableReceipt?.state === "dispatched" ||
         entry.activeSourceMessageId === sourceMessageId ||
         entry.deliveredSourceMessageIds.has(sourceMessageId)
       ) {
         return { queued: false, steered: false, accepted: true, dispatchOutcome: "accepted" };
-      }
-      if (durableReceipt?.state === "uncertain") {
-        return { queued: false, steered: false, accepted: false, dispatchOutcome: "uncertain" };
       }
       const alreadyQueued = entry.queue.some((q) => q.sourceMessageId === sourceMessageId);
       if (alreadyQueued) {
@@ -887,8 +887,15 @@ export class ProtocolSessionManager {
     );
     if (outcome === "accepted") {
       if (sourceMessageId) {
-        entry.deliveredSourceMessageIds.add(sourceMessageId);
-        this.recordPrivateDispatchReceipt(entry.sessionId, sourceMessageId, "dispatched");
+        try {
+          this.recordPrivateDispatchReceipt(entry.sessionId, sourceMessageId, "dispatched", {
+            throwOnError: true,
+          });
+          entry.deliveredSourceMessageIds.add(sourceMessageId);
+        } catch {
+          // Retain durable `"uncertain"` receipt in memory & on disk if confirmation write fails
+          entry.activeSourceMessageId = prevActiveSourceId;
+        }
       }
       return { queued: false, steered: false, accepted: true, dispatchOutcome: "accepted" };
     }
@@ -896,6 +903,7 @@ export class ProtocolSessionManager {
       entry.activeSourceMessageId = prevActiveSourceId;
       return { queued: false, steered: false, accepted: false, dispatchOutcome: "pre_prompt_failed" };
     }
+    entry.activeSourceMessageId = prevActiveSourceId;
     if (sourceMessageId) {
       this.recordPrivateDispatchReceipt(entry.sessionId, sourceMessageId, "uncertain");
     }
@@ -2922,11 +2930,20 @@ export class ProtocolSessionManager {
         entry.queue.unshift(head);
       } else if (head.sourceMessageId) {
         if (outcome === "accepted") {
-          entry.deliveredSourceMessageIds.add(head.sourceMessageId);
-          this.recordPrivateDispatchReceipt(entry.sessionId, head.sourceMessageId, "dispatched");
+          try {
+            this.recordPrivateDispatchReceipt(entry.sessionId, head.sourceMessageId, "dispatched", {
+              throwOnError: true,
+            });
+            entry.deliveredSourceMessageIds.add(head.sourceMessageId);
+          } catch {
+            entry.activeSourceMessageId = prevActiveSourceId;
+          }
         } else {
+          entry.activeSourceMessageId = prevActiveSourceId;
           this.recordPrivateDispatchReceipt(entry.sessionId, head.sourceMessageId, "uncertain");
         }
+      } else if (outcome !== "accepted") {
+        entry.activeSourceMessageId = prevActiveSourceId;
       }
       this.savePrivateQueuesToDisk();
       return;
