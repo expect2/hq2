@@ -3,10 +3,12 @@ import type { ProtocolTransportKind } from "../harnesses/types.js";
 import {
   extractPlanFromToolInput,
   killProcessTree,
+  markPrePromptFailure,
   type InteractionResponsePayload,
   type ProtocolDriver,
   type ProtocolDriverCallbacks,
   type SpawnProcessFn,
+  type StartTurnOptions,
 } from "./types.js";
 import { detectQuotaSignalFromText } from "../quota.js";
 
@@ -53,9 +55,9 @@ export class TurnCliDriver implements ProtocolDriver {
     return Boolean(this.child && this.child.exitCode === null && !this.child.killed);
   }
 
-  async startTurn(_prompt: string): Promise<void> {
+  async startTurn(_prompt: string, opts?: StartTurnOptions): Promise<void> {
     const [bin, ...args] = this.opts.argv;
-    if (!bin) throw new Error(`Turn driver (${this.transport}) requires a binary in argv`);
+    if (!bin) throw markPrePromptFailure(new Error(`Turn driver (${this.transport}) requires a binary in argv`));
 
     this.stopping = false;
     this.interrupted = false;
@@ -71,6 +73,8 @@ export class TurnCliDriver implements ProtocolDriver {
     this.turnAssistantText = "";
     this.turnStartedMs = Date.now();
     this.opts.callbacks.onActiveAction("Thinking");
+
+    opts?.onBeforePromptWrite?.();
 
     const child = this.opts.spawnProcess(bin, args, {
       cwd: this.opts.cwd,

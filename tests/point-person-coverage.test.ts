@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2262,5 +2263,151 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
           .find((m) => m.id === post.message.id)?.roleDelivery,
       ).toBeUndefined();
     },
+  );
+
+  it.each(["before", "after-write", "after-ack"] as const)(
+    "Regression A50@11: recovers a role post after abrupt SIGKILL daemon exit at %s",
+    async (pause) => {
+      const home = makeTempHome(`hq2-sigkill-role-${pause}-`);
+      const { team, fable, neon } = makeTrio();
+      const pausedPrimary: AgentSession = {
+        ...fable,
+        id: "primary",
+        name: "primary",
+        harness: "claude",
+        runtimeMode: "protocol",
+        status: "quota_limited",
+        cwd: home,
+      };
+      const busyCover: AgentSession = {
+        ...neon,
+        id: "cover",
+        name: "cover",
+        harness: "codex",
+        runtimeMode: "protocol",
+        status: "working",
+        cwd: home,
+      };
+      seedState(home, { teams: [team], sessions: [pausedPrimary, busyCover] });
+
+      const peerScript = [
+        'const fs = require("node:fs");',
+        'const rl = require("node:readline").createInterface({ input: process.stdin });',
+        'const [dir, member, pauseAt] = process.argv.slice(2);',
+        'rl.on("line", (line) => {',
+        '  const req = JSON.parse(line);',
+        '  if (req.id == null) return;',
+        '  let result = {};',
+        '  if (req.method === "thread/start" || req.method === "thread/resume") {',
+        '    if (pauseAt === "before") { fs.writeFileSync(dir + "/paused", "in handshake"); return; }',
+        '    result = { thread: { id: "thread-" + member } };',
+        '  }',
+        '  if (req.method === "turn/start") {',
+        '    fs.appendFileSync(dir + "/actions.jsonl", JSON.stringify({ member, text: req.params.input[0].text }) + "\\n");',
+        '    if (pauseAt === "after-write") { fs.writeFileSync(dir + "/paused", "received turn/start"); return; }',
+        '    result = { turn: { id: "turn-" + member } };',
+        '  }',
+        '  process.stdout.write(JSON.stringify({ id: req.id, result }) + "\\n");',
+        '});',
+      ].join("\n");
+
+      const workerScript = [
+        'import { writeFileSync } from "node:fs";',
+        'const [dir, pauseAt, daemonModule] = process.argv.slice(2);',
+        'const { Hq2Daemon } = await import(daemonModule);',
+        'const d = new Hq2Daemon({ hq2Home: dir, enableBoardPolling: false, enablePlugins: false, installGlobalHooks: false });',
+        'const cover = d.state.sessions.find((s) => s.id === "cover");',
+        'cover.status = "completed";',
+        'd.protocolManager.hooks.buildCommand = async (s) => ({',
+        '  built: { argv: [process.execPath, dir + "/peer.cjs", dir, s.id, pauseAt], transport: "persistent-codex-app-server" },',
+        '  env: {},',
+        '});',
+        'await d.flushQueuedWakeups(cover.id);',
+        'if (pauseAt === "after-ack") writeFileSync(dir + "/paused", "flush finished");',
+        'setInterval(() => {}, 5_000);',
+      ].join("\n");
+
+      const peerPath = join(home, "peer.cjs");
+      const workerPath = join(home, "worker.ts");
+      const auditPath = join(home, "actions.jsonl");
+      writeFileSync(peerPath, peerScript);
+      writeFileSync(workerPath, workerScript);
+      writeFileSync(auditPath, "");
+
+      const { daemon } = createTestDaemon(home);
+      const convId = teamConversationId(team.id);
+      daemon.workspaceStore.setPointPerson(convId, pausedPrimary.id);
+      const text = "Verify write-ahead submitting checkpoint across SIGKILL";
+      const { message, queuedSessionIds } = await daemon.sendLocalConversationPost({
+        conversationId: convId,
+        text,
+      });
+      expect(queuedSessionIds).toEqual(["cover"]);
+      await daemon.shutdown();
+
+      const modulePath = join(process.cwd(), "src", "daemon", "index.ts");
+      const worker = spawn("bun", [workerPath, home, pause, modulePath], { stdio: "ignore" });
+      const stopped = new Promise<void>((resolve, reject) => {
+        worker.once("close", () => resolve());
+        worker.once("error", reject);
+      });
+      try {
+        await vi.waitFor(
+          () => expect(readFileSync(join(home, "paused"), "utf8")).toBeTruthy(),
+          { timeout: 5_000 },
+        );
+        worker.kill("SIGKILL");
+        await stopped;
+      } finally {
+        if (worker.exitCode === null && worker.signalCode === null) {
+          worker.kill("SIGKILL");
+          await stopped;
+        }
+      }
+
+      const key = `${convId}::${message.id}`;
+      const diskBeforeRestart = JSON.parse(readFileSync(join(home, "state.json"), "utf8")) as Hq2DaemonState;
+      expect(diskBeforeRestart.roleMessageAssignments?.[key]?.status).toBe(
+        pause === "before" ? "reserved" : pause === "after-write" ? "submitting" : "dispatched",
+      );
+
+      const { daemon: recovered } = createTestDaemon(home);
+      const recState = (recovered as unknown as { state: Hq2DaemonState }).state;
+      recState.sessions.find((s) => s.id === "cover")!.status = "quota_limited";
+      recState.sessions.find((s) => s.id === "primary")!.status = "completed";
+      const hooks = (
+        recovered.protocolManager as unknown as {
+          hooks: { buildCommand: (s: AgentSession) => Promise<unknown> };
+        }
+      ).hooks;
+      vi.spyOn(hooks, "buildCommand").mockImplementation(async (s: AgentSession) => ({
+        built: {
+          argv: [process.execPath, peerPath, home, s.id, "respond"],
+          transport: "persistent-codex-app-server",
+        },
+        env: {},
+      }));
+
+      await recovered.reconcileRoleAssignmentsAndHeldQueue();
+      await recovered.flushQueuedWakeups("primary");
+      await recovered.reconcileRoleAssignmentsAndHeldQueue();
+
+      const recipients = readFileSync(auditPath, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { member: string; text: string })
+        .filter((r) => r.text.includes(text))
+        .map((r) => r.member);
+
+      expect(recipients).toEqual(pause === "before" ? ["primary"] : ["cover"]);
+      expect(recState.roleMessageAssignments?.[key]?.status).toBe(
+        pause === "after-write" ? "uncertain" : "dispatched",
+      );
+      expect(
+        recovered.workspaceStore.getLocalMessages(convId).find((m) => m.id === message.id)
+          ?.roleDelivery,
+      ).toBeUndefined();
+    },
+    12_000,
   );
 });

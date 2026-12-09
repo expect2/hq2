@@ -397,6 +397,7 @@ export class Hq2Daemon {
   /** Prevents overlapping reconcile passes from double-sending a held role message while delivery is awaiting ack. */
   private readonly inFlightHeldMessageKeys = new Set<string>();
   private readonly inFlightQueuedWakeupFlushes = new Set<string>();
+  private readonly inFlightRoleSubmittingKeys = new Set<string>();
   private roleReconcileInFlight = false;
   private roleReconcilePending = false;
   private readonly preToolUseSince = new Map<string, number>();
@@ -1974,6 +1975,123 @@ export class Hq2Daemon {
     return status === "dispatched" || status === "uncertain";
   }
 
+  private isSubmittingAssignmentLiveInFlight(
+    key: string,
+    assignment: RoleMessageAssignment,
+  ): boolean {
+    return (
+      this.inFlightQueuedWakeupFlushes.has(assignment.sessionId) ||
+      this.inFlightHeldMessageKeys.has(key) ||
+      this.inFlightRoleSubmittingKeys.has(key)
+    );
+  }
+
+  private removeRoleMessageFromAllSessionQueues(sourceMessageId: string): boolean {
+    const cleanId = sourceMessageId.trim();
+    if (!cleanId) return false;
+    let removedAny = false;
+    for (const session of this.state.sessions) {
+      if (session.queuedWakeups.length === 0) continue;
+      const nextQueue: WakeupEvent[] = [];
+      let sessionChanged = false;
+      for (const q of session.queuedWakeups) {
+        if (q.messages && q.messages.length > 0) {
+          const unsent = q.messages.filter((m) => m.id.trim() !== cleanId);
+          if (unsent.length === q.messages.length) {
+            nextQueue.push(q);
+            continue;
+          }
+          sessionChanged = true;
+          if (unsent.length > 0) {
+            const latest = unsent[unsent.length - 1]!;
+            nextQueue.push({
+              ...q,
+              messages: unsent.map((m) => ({ ...m })),
+              count: unsent.length,
+              messageId: latest.id,
+              author: latest.author || q.author,
+              summary: latest.text.replace(/\s+/g, " ").trim().slice(0, 140) || q.summary,
+              receivedAt: latest.createdAt || q.receivedAt,
+            });
+          }
+        } else if (q.messageId?.trim() === cleanId) {
+          sessionChanged = true;
+        } else {
+          nextQueue.push(q);
+        }
+      }
+      if (sessionChanged) {
+        session.queuedWakeups = nextQueue;
+        removedAny = true;
+      }
+    }
+    return removedAny;
+  }
+
+  /**
+   * Promotes any persisted `"submitting"` role-message assignment that is NOT backed by a live
+   * in-flight send/flush in this process (i.e. left behind by an abrupt daemon crash / `SIGKILL`
+   * after the write-ahead `"submitting"` checkpoint ran right before the native wire write) to
+   * terminal `"uncertain"`, retires its queued/held copies, saves `state.json` FIRST, and clears
+   * its `workspace.json` `roleDelivery` marker so restart recovery never duplicates it (A50@11).
+   */
+  private promoteInterruptedSubmittingAssignments(): boolean {
+    const map = this.state.roleMessageAssignments;
+    if (!map) return false;
+    const promoted: Array<{ convId: string; msgId: string }> = [];
+    const nowIso = new Date().toISOString();
+    for (const [key, assignment] of Object.entries(map)) {
+      if (assignment.status !== "submitting") continue;
+      if (this.isSubmittingAssignmentLiveInFlight(key, assignment)) continue;
+      assignment.status = "uncertain";
+      assignment.updatedAt = nowIso;
+      const sep = key.indexOf("::");
+      if (sep > 0) {
+        const convId = key.slice(0, sep);
+        const msgId = key.slice(sep + 2);
+        if (convId && msgId) {
+          this.removeHeldRoleMessageById(convId, msgId);
+          this.removeRoleMessageFromAllSessionQueues(msgId);
+          promoted.push({ convId, msgId });
+        }
+      }
+    }
+    if (promoted.length === 0) return false;
+    this.pruneRoleMessageAssignments();
+    this.saveState();
+    for (const { convId, msgId } of promoted) {
+      this.workspaceStore.clearLocalMessageRoleDelivery(convId, msgId);
+    }
+    return true;
+  }
+
+  private markRoleWakeupsSubmitting(sessionId: string, events: readonly WakeupEvent[]): void {
+    const assignments = (this.state.roleMessageAssignments ??= {});
+    const nowIso = new Date().toISOString();
+    let changed = false;
+    for (const event of events) {
+      if (!event.addressedToRole || !event.roleConversationId) continue;
+      const convId = event.roleConversationId;
+      for (const msgId of this.extractRoleWakeupMessageIds(event)) {
+        const key = this.roleAssignmentKey(convId, msgId);
+        const existing = assignments[key];
+        if (this.isTerminalRoleAssignmentStatus(existing?.status)) {
+          continue;
+        }
+        assignments[key] = {
+          sessionId,
+          status: "submitting",
+          updatedAt: nowIso,
+        };
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.pruneRoleMessageAssignments();
+      this.saveState();
+    }
+  }
+
   private pruneRoleMessageAssignments(): void {
     const map = this.state.roleMessageAssignments;
     if (!map) return;
@@ -2053,6 +2171,12 @@ export class Hq2Daemon {
       const key = this.roleAssignmentKey(convId, msgId);
       const existing = assignments[key];
       if (this.isTerminalRoleAssignmentStatus(existing?.status)) {
+        continue;
+      }
+      if (existing?.status === "submitting") {
+        if (!this.isSubmittingAssignmentLiveInFlight(key, existing)) {
+          this.promoteInterruptedSubmittingAssignments();
+        }
         continue;
       }
       if (
@@ -2227,6 +2351,12 @@ export class Hq2Daemon {
     if (this.isTerminalRoleAssignmentStatus(existingAssignment?.status)) {
       return false;
     }
+    if (existingAssignment?.status === "submitting") {
+      if (!this.isSubmittingAssignmentLiveInFlight(key, existingAssignment)) {
+        this.promoteInterruptedSubmittingAssignments();
+      }
+      return false;
+    }
     if (
       existingAssignment?.status === "reserved" &&
       this.isRoleAssigneeCurrentlyEligible(existingAssignment.sessionId) &&
@@ -2294,8 +2424,8 @@ export class Hq2Daemon {
    * `workspace.json` save and `state.json` save (A50@6).
    */
   private hydrateUnassignedLocalRoleMessages(): boolean {
+    let hydrated = this.promoteInterruptedSubmittingAssignments();
     const localConvs = this.workspaceStore.getState().localConversations;
-    let hydrated = false;
     for (const [convId, store] of Object.entries(localConvs)) {
       if (!convId.startsWith("team:") && !convId.startsWith("group:")) continue;
       if (this.workspaceStore.isGroupRemoved(convId)) continue;
@@ -2366,7 +2496,7 @@ export class Hq2Daemon {
     const quotas = this.getMergedHarnessQuotas();
     const probingKeys = this.getMergedProbingQuotaKeys();
     const disconnectedHosts = this.getDisconnectedHostAliases();
-    let changed = false;
+    let changed = this.promoteInterruptedSubmittingAssignments();
 
     for (const session of this.state.sessions) {
       if (onlySessionIds && !onlySessionIds.has(session.id)) continue;
@@ -2409,7 +2539,10 @@ export class Hq2Daemon {
         for (const snippet of snippets) {
           const key = this.roleAssignmentKey(convId, snippet.id);
           const assignment = this.state.roleMessageAssignments?.[key];
-          if (this.isTerminalRoleAssignmentStatus(assignment?.status)) {
+          if (
+            this.isTerminalRoleAssignmentStatus(assignment?.status) ||
+            assignment?.status === "submitting"
+          ) {
             dispatchedSnippets.push(snippet);
           } else {
             unstartedSnippets.push(snippet);
@@ -2477,7 +2610,10 @@ export class Hq2Daemon {
     try {
       do {
         this.roleReconcilePending = false;
-        let stateChanged = this.extractUnstartedRoleWakeupsToHeldQueue();
+        let stateChanged = this.promoteInterruptedSubmittingAssignments();
+        if (this.extractUnstartedRoleWakeupsToHeldQueue()) {
+          stateChanged = true;
+        }
         if (this.hydrateUnassignedLocalRoleMessages()) {
           stateChanged = true;
         }
@@ -2539,6 +2675,14 @@ export class Hq2Daemon {
             if (this.isTerminalRoleAssignmentStatus(existing?.status)) {
               if (this.removeHeldRoleMessageById(convId, item.sourceMessageId)) {
                 stateChanged = true;
+              }
+              continue;
+            }
+            if (existing?.status === "submitting") {
+              if (!this.isSubmittingAssignmentLiveInFlight(key, existing)) {
+                if (this.promoteInterruptedSubmittingAssignments()) {
+                  stateChanged = true;
+                }
               }
               continue;
             }
@@ -10353,6 +10497,20 @@ export class Hq2Daemon {
       const cleanThreadId = effectiveEvent.threadId.trim() || undefined;
       const activeThreadIds = cleanThreadId ? [cleanThreadId] : undefined;
 
+      const directRoleKeys =
+        effectiveEvent.addressedToRole && effectiveEvent.roleConversationId
+          ? this.extractRoleWakeupMessageIds(effectiveEvent).map((id) =>
+              this.roleAssignmentKey(effectiveEvent.roleConversationId!, id),
+            )
+          : [];
+      const beforePromptWriteOpts =
+        directRoleKeys.length > 0
+          ? {
+              onBeforePromptWrite: () =>
+                this.markRoleWakeupsSubmitting(session.id, [effectiveEvent]),
+            }
+          : undefined;
+
       if (inProtocol) {
         const prevDetail = session.statusDetail;
         const prevThreadId = session.activeBoardThreadId;
@@ -10362,9 +10520,16 @@ export class Hq2Daemon {
         session.activeBoardThreadId = cleanThreadId;
         session.activeBoardThreadIds = activeThreadIds;
         session.activeBoardChannel = cleanChannel;
-        const sendRes = await this.protocolManager.sendMessage(session, promptText, {
-          source: { kind: "board", channel: ch, label: effectiveEvent.reason },
-        });
+        for (const k of directRoleKeys) this.inFlightRoleSubmittingKeys.add(k);
+        let sendRes;
+        try {
+          sendRes = await this.protocolManager.sendMessage(session, promptText, {
+            source: { kind: "board", channel: ch, label: effectiveEvent.reason },
+            ...beforePromptWriteOpts,
+          });
+        } finally {
+          for (const k of directRoleKeys) this.inFlightRoleSubmittingKeys.delete(k);
+        }
         if (sendRes?.dispatchOutcome === "uncertain") {
           this.markRoleWakeupDispatched(session.id, effectiveEvent, "uncertain");
           recordBoardWakeupObserved();
@@ -10402,9 +10567,16 @@ export class Hq2Daemon {
         session.activeBoardChannel = cleanChannel;
         this.saveState();
         this.broadcast({ type: "session.updated", session });
-        const sendRes = await this.protocolManager.sendMessage(session, promptText, {
-          source: { kind: "board", channel: ch, label: effectiveEvent.reason },
-        });
+        for (const k of directRoleKeys) this.inFlightRoleSubmittingKeys.add(k);
+        let sendRes;
+        try {
+          sendRes = await this.protocolManager.sendMessage(session, promptText, {
+            source: { kind: "board", channel: ch, label: effectiveEvent.reason },
+            ...beforePromptWriteOpts,
+          });
+        } finally {
+          for (const k of directRoleKeys) this.inFlightRoleSubmittingKeys.delete(k);
+        }
         if (sendRes?.dispatchOutcome === "uncertain") {
           this.markRoleWakeupDispatched(session.id, effectiveEvent, "uncertain");
           recordBoardWakeupObserved();
@@ -14152,9 +14324,11 @@ export class Hq2Daemon {
     sessionId: string,
   ): Promise<{
     text: string;
+    beforeWrite(): void;
     commit(status?: "dispatched" | "uncertain"): void;
     release(): void;
   } | null> {
+    this.promoteInterruptedSubmittingAssignments();
     if (this.inFlightQueuedWakeupFlushes.has(sessionId)) return null;
     const session = this.state.sessions.find((s) => s.id === sessionId);
     if (!session || session.desiredState !== "running") return null;
@@ -14223,7 +14397,12 @@ export class Hq2Daemon {
       return ids.some((msgId) => {
         const key = this.roleAssignmentKey(w.roleConversationId!, msgId);
         const existing = this.state.roleMessageAssignments?.[key];
-        if (this.isTerminalRoleAssignmentStatus(existing?.status)) return true;
+        if (
+          this.isTerminalRoleAssignmentStatus(existing?.status) ||
+          existing?.status === "submitting"
+        ) {
+          return true;
+        }
         if (existing?.status === "reserved" && existing.sessionId !== sessionId) return true;
         return !this.hasQueuedRoleMessageOnSession(sessionId, msgId);
       });
@@ -14235,6 +14414,9 @@ export class Hq2Daemon {
 
     return {
       text,
+      beforeWrite: () => {
+        this.markRoleWakeupsSubmitting(session.id, batch);
+      },
       commit: (status: "dispatched" | "uncertain" = "dispatched") => {
         try {
           this.retireFlushedWakeupBatch(session, batch);
@@ -14272,6 +14454,7 @@ export class Hq2Daemon {
   }
 
   async flushQueuedWakeups(sessionId: string): Promise<boolean> {
+    this.promoteInterruptedSubmittingAssignments();
     const session = this.state.sessions.find((s) => s.id === sessionId);
     if (!session) return false;
     if (this.inFlightQueuedWakeupFlushes.has(sessionId)) return false;
@@ -14357,6 +14540,11 @@ export class Hq2Daemon {
         this.broadcast({ type: "session.updated", session });
       };
 
+      const hasRoleWakeups = batch.some((w) => w.addressedToRole && w.roleConversationId);
+      const flushSendOpts = hasRoleWakeups
+        ? { onBeforePromptWrite: () => this.markRoleWakeupsSubmitting(session.id, batch) }
+        : undefined;
+
       if (inProtocol) {
         const prevDetail = session.statusDetail;
         const prevThreadId = session.activeBoardThreadId;
@@ -14375,7 +14563,7 @@ export class Hq2Daemon {
             }
           | undefined;
         try {
-          sendRes = await this.protocolManager.sendMessage(session, promptText);
+          sendRes = await this.protocolManager.sendMessage(session, promptText, flushSendOpts);
         } catch (err) {
           session.statusDetail = prevDetail;
           session.activeBoardThreadId = prevThreadId;
@@ -14418,7 +14606,7 @@ export class Hq2Daemon {
             }
           | undefined;
         try {
-          sendRes = await this.protocolManager.sendMessage(session, promptText);
+          sendRes = await this.protocolManager.sendMessage(session, promptText, flushSendOpts);
         } catch (err) {
           this.saveState();
           throw err;

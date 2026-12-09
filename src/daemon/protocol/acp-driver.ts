@@ -26,6 +26,7 @@ import {
   type ProtocolDriver,
   type ProtocolDriverCallbacks,
   type SpawnProcessFn,
+  type StartTurnOptions,
 } from "./types.js";
 import { detectQuotaSignalFromText } from "../quota.js";
 import { isAutoApprovableHq2Command } from "./hq2-command-allowlist.js";
@@ -622,7 +623,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
     return effectiveModel;
   }
 
-  async startTurn(prompt: string): Promise<void> {
+  async startTurn(prompt: string, opts?: StartTurnOptions): Promise<void> {
     let sessionId: string;
     try {
       sessionId = await this.ensureSession();
@@ -654,6 +655,8 @@ export class AcpProtocolDriver implements ProtocolDriver {
       text = `${preamble}\n\n${prompt}`;
     }
     this.resumePreamblePending = false;
+
+    opts?.onBeforePromptWrite?.();
 
     const promptPromise = this.rpc.request<Record<string, unknown>>("session/prompt", {
       sessionId,

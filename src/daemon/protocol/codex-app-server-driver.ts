@@ -19,6 +19,7 @@ import {
   type ProtocolDriver,
   type ProtocolDriverCallbacks,
   type SpawnProcessFn,
+  type StartTurnOptions,
 } from "./types.js";
 import { detectQuotaSignalFromText, parseCodexRateLimitsUpdate } from "../quota.js";
 
@@ -184,7 +185,7 @@ export class CodexAppServerDriver implements ProtocolDriver {
     if (model) this.opts.callbacks.onModel(model);
   }
 
-  async startTurn(prompt: string): Promise<void> {
+  async startTurn(prompt: string, opts?: StartTurnOptions): Promise<void> {
     let threadId: string;
     try {
       threadId = await this.ensureThread();
@@ -203,6 +204,8 @@ export class CodexAppServerDriver implements ProtocolDriver {
     this.streamedItemIds.clear();
     this.startedToolIds.clear();
     this.opts.callbacks.onActiveAction("Thinking");
+
+    opts?.onBeforePromptWrite?.();
 
     const res = await this.rpc.request<Record<string, unknown>>(
       "turn/start",

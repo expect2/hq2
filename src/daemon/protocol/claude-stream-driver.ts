@@ -15,6 +15,7 @@ import {
   type ProtocolDriver,
   type ProtocolDriverCallbacks,
   type SpawnProcessFn,
+  type StartTurnOptions,
 } from "./types.js";
 import {
   detectQuotaSignalFromText,
@@ -160,7 +161,7 @@ export class ClaudeStreamDriver implements ProtocolDriver {
     });
   }
 
-  async startTurn(prompt: string): Promise<void> {
+  async startTurn(prompt: string, opts?: StartTurnOptions): Promise<void> {
     try {
       this.ensureProcess();
     } catch (err) {
@@ -180,6 +181,7 @@ export class ClaudeStreamDriver implements ProtocolDriver {
         content: prompt,
       },
     });
+    opts?.onBeforePromptWrite?.();
     this.child.stdin.write(`${frame}\n`);
   }
 

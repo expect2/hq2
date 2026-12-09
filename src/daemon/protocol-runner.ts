@@ -83,6 +83,7 @@ export interface ProtocolRunnerHooks {
     sessionId: string,
   ): Promise<{
     text: string;
+    beforeWrite?(): void;
     commit(status?: "dispatched" | "uncertain"): void;
     release?(): void;
   } | null>;
@@ -721,6 +722,7 @@ export class ProtocolSessionManager {
       bypassQuotaPause?: boolean;
       steerIfBusy?: boolean;
       analyticsId?: string;
+      onBeforePromptWrite?: () => void;
     },
   ): Promise<{
     queued: boolean;
@@ -797,6 +799,7 @@ export class ProtocolSessionManager {
       trimmed,
       options?.source,
       options?.analyticsId ? [options.analyticsId] : [],
+      options?.onBeforePromptWrite,
     );
     if (dispatchOutcome === "accepted") {
       return { queued: false, steered: false };
@@ -1118,6 +1121,7 @@ export class ProtocolSessionManager {
     prompt: string,
     source?: UserMessageSource,
     analyticsIds: string[] = [],
+    onBeforePromptWrite?: () => void,
   ): Promise<ProtocolDispatchOutcome> {
     const store = this.getStore(entry.sessionId);
     store.push({
@@ -1153,7 +1157,10 @@ export class ProtocolSessionManager {
       const reusedDriver = entry.driver;
       const reusedGen = entry.driverGen;
       try {
-        await reusedDriver.startTurn(prompt);
+        await reusedDriver.startTurn(
+          prompt,
+          onBeforePromptWrite ? { onBeforePromptWrite } : undefined,
+        );
         if (entry.driverGen !== reusedGen || entry.driver !== reusedDriver) {
           return "uncertain";
         }
@@ -1243,7 +1250,10 @@ export class ProtocolSessionManager {
     entry.driverCleanup = retireDriver;
 
     try {
-      await driver.startTurn(prompt);
+      await driver.startTurn(
+        prompt,
+        onBeforePromptWrite ? { onBeforePromptWrite } : undefined,
+      );
       if (driverRetired || entry.driverGen !== driverGen || entry.driver !== driver) {
         return "uncertain";
       }
@@ -2005,6 +2015,7 @@ export class ProtocolSessionManager {
     entry.draining = true;
     let notes: {
       text: string;
+      beforeWrite?(): void;
       commit(status?: "dispatched" | "uncertain"): void;
       release?(): void;
     } | null = null;
@@ -2052,7 +2063,13 @@ export class ProtocolSessionManager {
       const batchAnalyticsIds = messages
         .map((m) => m.analyticsId)
         .filter((id): id is string => Boolean(id));
-      const outcome = await this.dispatchTurn(entry, text, source, batchAnalyticsIds);
+      const outcome = await this.dispatchTurn(
+        entry,
+        text,
+        source,
+        batchAnalyticsIds,
+        notes?.beforeWrite ? () => notes?.beforeWrite?.() : undefined,
+      );
       if (outcome === "accepted") {
         if (notes?.text) notes.commit("dispatched");
       } else if (outcome === "uncertain") {

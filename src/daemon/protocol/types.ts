@@ -97,13 +97,23 @@ export interface ProtocolDriverCallbacks {
   ): void;
 }
 
+export interface StartTurnOptions {
+  /**
+   * Synchronous hook invoked AFTER session/thread/process setup has succeeded and IMMEDIATELY
+   * BEFORE the prompt RPC/frame is written to the child process stdin. Used to persist a
+   * write-ahead `"submitting"` receipt so abrupt daemon termination (`SIGKILL`) after the wire
+   * write never replays the prompt onto another agent.
+   */
+  onBeforePromptWrite?: () => void;
+}
+
 export interface ProtocolDriver {
   readonly transport: ProtocolTransportKind;
   readonly persistent: boolean;
   readonly supportsInterrupt: boolean;
   readonly supportsSteer: boolean;
   isAlive(): boolean;
-  startTurn(prompt: string): Promise<void>;
+  startTurn(prompt: string, opts?: StartTurnOptions): Promise<void>;
   /**
    * Attempts native in-place steering.
    * Returns `true` if accepted, `false` if unavailable/busy (caller should queue),

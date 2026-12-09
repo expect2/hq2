@@ -86,7 +86,7 @@ export interface HeldRoleMessage {
 
 export interface RoleMessageAssignment {
   sessionId: string;
-  status: "reserved" | "dispatched" | "uncertain";
+  status: "reserved" | "submitting" | "dispatched" | "uncertain";
   updatedAt: string;
 }
 
