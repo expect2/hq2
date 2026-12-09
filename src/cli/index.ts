@@ -1294,6 +1294,25 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
     startLiveWalkthrough: (params) =>
       client.call<{ ok: boolean; url?: string; error?: string }>("ide2.startLiveWalkthrough", params),
     openUrlInBrowser: (url) => openReviewUrl(url),
+    listPages: (params) =>
+      client.call<
+        Array<{
+          pageId: string;
+          title: string;
+          visibility: "thread" | "private";
+          seq: number;
+          updatedAt: string;
+          archived?: boolean;
+          openReviewCount?: number;
+          stalledAskCount?: number;
+          unreadCount?: number;
+        }>
+      >("page.list", params ?? {}),
+    resolveThreadPage: (params) => client.call("page.resolveThread", params),
+    createPrivatePage: (params) =>
+      client.call<{ pageId: string; title: string }>("page.createPrivate", params),
+    mintPageRedeemUrl: (params) =>
+      client.call<{ url: string; pageId: string }>("page.mintBrowserRedeemUrl", params),
     onOpenerNotice: (listener) => {
       openerNoticeListeners.add(listener);
       return () => openerNoticeListeners.delete(listener);

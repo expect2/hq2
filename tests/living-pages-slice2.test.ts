@@ -1,0 +1,896 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import React from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import WebSocket from "ws";
+import {
+  PageAskBridge,
+  PageAuthorityServer,
+  PageAuthorityStore,
+  type PageActor,
+  type TableData,
+  type ThreadPageResolution,
+} from "../src/pages/index.js";
+import {
+  buildSpreadsheetPastePlan,
+  computePageDirtyState,
+  computePersonalTableRowOrder,
+  computeSharedReorderFromPersonalView,
+  parseSpreadsheetPaste,
+} from "../src/pages/web/table-helpers.js";
+import { Hq2Daemon } from "../src/daemon/index.js";
+import { BoardRouter } from "../src/daemon/board-router.js";
+import type {
+  AgentSession,
+  BoardThread,
+  BoardThreadSummary,
+  DaemonEvent,
+  DaemonSnapshot,
+} from "../src/shared/protocol.js";
+import { createEmptyWorkspaceState } from "../src/shared/workspace.js";
+import {
+  WorkspaceApp,
+  type WorkspaceRedesignBackend,
+} from "../src/tui/redesign/WorkspaceApp.js";
+import { renderTui } from "./helpers/tui.js";
+
+const ADA: PageActor = { actorId: "human:ada", kind: "human", handle: "ada", displayName: "Ada" };
+const BEN: PageActor = { actorId: "human:ben", kind: "human", handle: "ben", displayName: "Ben" };
+const AGENT_NEO: PageActor = {
+  actorId: "agent:sess-neo",
+  kind: "agent",
+  handle: "neo",
+  displayName: "Neo",
+  harness: "claude",
+  sessionId: "sess-neo",
+  sessionKind: "persistent",
+  audienceScope: "page_isolated",
+};
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => Promise<void> | void> = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop()!;
+    try {
+      await fn();
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+  while (tempDirs.length > 0) {
+    const d = tempDirs.pop()!;
+    try {
+      rmSync(d, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+});
+
+function makeAgent(id: string, name: string, opts: Partial<AgentSession> = {}): AgentSession {
+  return {
+    id,
+    name,
+    host: "local",
+    harness: "claude",
+    model: "claude-sonnet-4-6",
+    settings: {},
+    cwd: `/repo/${name}`,
+    tmuxSession: `hq2-${name}`,
+    runtimeMode: "protocol",
+    desiredState: "running",
+    status: "completed",
+    attachedClients: 0,
+    queuedWakeups: [],
+    restartCountWindow: [],
+    createdAt: "2026-12-09T10:00:00Z",
+    lastActivityAt: "2026-12-09T10:00:00Z",
+    ...opts,
+  };
+}
+
+function makeSnapshot(overrides: Partial<DaemonSnapshot> = {}): DaemonSnapshot {
+  const ws = createEmptyWorkspaceState();
+  return {
+    daemonPid: 1,
+    hostAlias: "local",
+    sessions: [],
+    teams: [],
+    hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],
+    harnesses: [{ id: "claude", name: "Claude Code", available: true, binary: "claude", source: "builtin" }],
+    boardConfigured: true,
+    boardStatus: "eng/hq2",
+    pluginViews: [],
+    plugins: [],
+    workspace: ws,
+    artifacts: [],
+    ...overrides,
+  };
+}
+
+function makeTuiBackend(
+  snapshot: DaemonSnapshot,
+  overrides: Partial<WorkspaceRedesignBackend> = {},
+): WorkspaceRedesignBackend & { emit(evt: DaemonEvent): void } {
+  let listeners: Array<(evt: DaemonEvent) => void> = [];
+  return {
+    getSnapshot: async () => snapshot,
+    subscribe: (l) => {
+      listeners.push(l);
+      return () => {
+        listeners = listeners.filter((x) => x !== l);
+      };
+    },
+    emit(evt: DaemonEvent) {
+      for (const l of listeners) l(evt);
+    },
+    capturePane: async () => "",
+    getTranscript: async (sessionId) => ({ sessionId, items: [], queuedMessages: [] }),
+    sendInput: vi.fn(async () => {}),
+    respondInteraction: vi.fn(async () => ({ ok: true })),
+    createSession: async () => snapshot.sessions[0]!,
+    createTeam: async () => ({ team: snapshot.teams[0]!, sessions: [] }),
+    addTeamMember: async () => snapshot.sessions[0]!,
+    stopSession: async () => {},
+    startSession: async () => {},
+    stopTeam: async () => {},
+    startTeam: async () => {},
+    discoverExternalSessions: async () => [],
+    importSession: async () => snapshot.sessions[0]!,
+    listTemplates: async () => [],
+    listAllTemplates: async () => ({ team: [], system: [] }),
+    listBoardChannels: async () => [],
+    listBoardThreads: async () => [],
+    readBoardThread: async () => null,
+    postBoardMessage: vi.fn(async () => null),
+    replyBoardThread: vi.fn(async () => null),
+    attachSession: async () => {},
+    addHost: async () => {},
+    removeHost: async () => {},
+    togglePlugin: async () => {},
+    removePlugin: async () => {},
+    installPlugin: async () => {},
+    setLastConversation: async () => {},
+    markActivityRead: async () => {},
+    ...overrides,
+  } as WorkspaceRedesignBackend & { emit(evt: DaemonEvent): void };
+}
+
+describe("Living Pages Slice 2", () => {
+  it("1. Browser Auth & Origin Security: drops ?token= query auth, redeems one-time codes & invites via HttpOnly SameSite=Lax cookie + 302 clean URL, enforces CSWSH/CSRF Origin checks, and sets strict CSP + Referrer-Policy", async () => {
+    const dir = makeTempDir("hq2-s2-sec-");
+    const store = new PageAuthorityStore({ dataDir: dir });
+    const page = await store.createPrivatePage(ADA, {
+      workspaceId: "ws-1",
+      title: "Security Spec",
+    });
+    const server = new PageAuthorityServer({ store });
+    const bound = await server.start();
+    cleanups.push(() => server.close());
+
+    const adaBearer = server.issueSessionToken(ADA);
+
+    // 1a. ?token= query auth is rejected on /p/:pageId
+    const queryHtmlRes = await fetch(
+      `${bound.url}/p/${page.pageId}?token=${encodeURIComponent(adaBearer)}`,
+    );
+    expect(queryHtmlRes.status).toBe(401);
+
+    // 1b. ?token= query auth is rejected on WebSocket upgrade
+    await expect(
+      new Promise<void>((res, rej) => {
+        const ws = new WebSocket(
+          `${bound.wsUrl}/ws/pages/${page.pageId}?token=${encodeURIComponent(adaBearer)}`,
+        );
+        ws.on("open", () => {
+          ws.close();
+          res();
+        });
+        ws.on("error", rej);
+      }),
+    ).rejects.toThrow(/401/);
+
+    // 1c. One-time operator redeem code sets HttpOnly; SameSite=Lax cookie & redirects 302 to clean /p/:pageId
+    const redeemUrl = server.mintBrowserRedeemUrl(ADA, page.pageId)!;
+    expect(redeemUrl).toContain(`/p/${page.pageId}/redeem?code=`);
+    const redeemRes = await fetch(redeemUrl, { redirect: "manual" });
+    expect(redeemRes.status).toBe(302);
+    expect(redeemRes.headers.get("location")).toBe(`/p/${page.pageId}`);
+    expect(redeemRes.headers.get("location")).not.toContain("token=");
+    expect(redeemRes.headers.get("location")).not.toContain("code=");
+    const setCookie = redeemRes.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain("hq2_page_session=");
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("SameSite=Lax");
+    expect(redeemRes.headers.get("referrer-policy")).toBe("no-referrer");
+    const cookieHeader = setCookie.split(";")[0]!;
+
+    // Single-use code cannot be redeemed twice
+    const replayRes = await fetch(redeemUrl, { redirect: "manual" });
+    expect(replayRes.status).toBe(401);
+
+    // 1d. Cookie-authenticated GET /p/:pageId serves pure-black #0a0a0c HTML shell with strict CSP & Referrer-Policy
+    const htmlRes = await fetch(`${bound.url}/p/${page.pageId}`, {
+      headers: { Cookie: cookieHeader },
+    });
+    expect(htmlRes.status).toBe(200);
+    const csp = htmlRes.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain("default-src 'self'");
+    expect(csp).toContain("script-src 'self'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(htmlRes.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(htmlRes.headers.get("x-content-type-options")).toBe("nosniff");
+    const html = await htmlRes.text();
+    expect(html).toContain("#0a0a0c");
+    expect(html).toContain("/p/assets/page-web.js");
+    expect(html).toContain("/p/assets/page-web.css");
+
+    // 1e. Built web assets are served at /p/assets/page-web.js and /p/assets/page-web.css
+    const jsRes = await fetch(`${bound.url}/p/assets/page-web.js`);
+    expect(jsRes.status).toBe(200);
+    expect(jsRes.headers.get("content-type")).toContain("application/javascript");
+    const cssRes = await fetch(`${bound.url}/p/assets/page-web.css`);
+    expect(cssRes.status).toBe(200);
+    expect(cssRes.headers.get("content-type")).toContain("text/css");
+    const cssText = await cssRes.text();
+    expect(cssText).toContain("#0a0a0c");
+    expect(cssText).toContain("@media (max-width: 959px)");
+    expect(cssText).toContain("@media (max-width: 540px)");
+    expect(cssText).toContain("@media (max-width: 420px)");
+
+    // 1f. Invite redeem via /p/:pageId/redeem?invite=... sets cookie + 302 clean URL for Ben
+    const inv = await store.createInvite(ADA, page.pageId, {
+      invitedUserId: BEN.actorId,
+      invitedHandle: BEN.handle,
+      role: "editor",
+    });
+    const invRedeemRes = await fetch(
+      `${bound.url}/p/${page.pageId}/redeem?invite=${encodeURIComponent(inv.token)}`,
+      { redirect: "manual" },
+    );
+    expect(invRedeemRes.status).toBe(302);
+    expect(invRedeemRes.headers.get("location")).toBe(`/p/${page.pageId}`);
+    const benCookie = (invRedeemRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+    expect(benCookie).toContain("hq2_page_session=");
+
+    // 1g. Cross-origin WS upgrade rejected with 403 before handshake (CSWSH defense)
+    await expect(
+      new Promise<void>((res, rej) => {
+        const ws = new WebSocket(`${bound.wsUrl}/ws/pages/${page.pageId}`, {
+          headers: { Cookie: cookieHeader, Origin: "https://evil.example" },
+        });
+        ws.on("open", () => {
+          ws.close();
+          res();
+        });
+        ws.on("error", rej);
+      }),
+    ).rejects.toThrow(/403/);
+
+    // Same-origin WS with cookie succeeds and sends sync_init
+    const syncInit = await new Promise<Record<string, unknown>>((res, rej) => {
+      const ws = new WebSocket(`${bound.wsUrl}/ws/pages/${page.pageId}`, {
+        headers: { Cookie: cookieHeader, Origin: bound.url },
+      });
+      ws.once("message", (raw) => {
+        ws.close();
+        res(JSON.parse(String(raw)) as Record<string, unknown>);
+      });
+      ws.once("error", rej);
+    });
+    expect(syncInit.type).toBe("sync_init");
+
+    // 1h. Cross-origin cookie-authenticated POST rejected with 403 origin_not_allowed
+    const crossOriginPost = await fetch(`${bound.url}/api/pages/${page.pageId}/mutate`, {
+      method: "POST",
+      headers: {
+        Cookie: cookieHeader,
+        Origin: "https://evil.example",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ title: "Hijacked" }),
+    });
+    expect(crossOriginPost.status).toBe(403);
+    expect((await crossOriginPost.json() as { error: { code: string } }).error.code).toBe(
+      "origin_not_allowed",
+    );
+
+    // Cookie-authenticated POST without Origin / Sec-Fetch-Site / X-HQ2-Page-Request rejected with 403
+    const bareCookiePost = await fetch(`${bound.url}/api/pages/${page.pageId}/mutate`, {
+      method: "POST",
+      headers: { Cookie: cookieHeader, "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Forged" }),
+    });
+    expect(bareCookiePost.status).toBe(403);
+
+    // Same-origin cookie-authenticated POST succeeds
+    const sameOriginPost = await fetch(`${bound.url}/api/pages/${page.pageId}/mutate`, {
+      method: "POST",
+      headers: {
+        Cookie: cookieHeader,
+        Origin: bound.url,
+        "X-HQ2-Page-Request": "1",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ title: "Security Spec v2" }),
+    });
+    expect(sameOriginPost.status).toBe(200);
+
+    // 1i. No /a/ or /rpc leakage on Page origin
+    expect((await fetch(`${bound.url}/a/A1/1`, { headers: { Cookie: cookieHeader } })).status).toBe(404);
+    expect((await fetch(`${bound.url}/rpc`, { headers: { Cookie: cookieHeader } })).status).toBe(404);
+  });
+
+  it("2. Web Editor Helpers: dirty state predicate, rectangular TSV/HTML paste + single-step atomic Undo, personal sort/filter vs explicit shared reorder", async () => {
+    // 2a. window.__hq2Dirty logic
+    expect(
+      computePageDirtyState({
+        pendingLocalUpdates: 0,
+        hasUnsavedComposerDraft: false,
+        connectionState: "synced",
+      }),
+    ).toBe(false);
+    expect(
+      computePageDirtyState({
+        pendingLocalUpdates: 2,
+        hasUnsavedComposerDraft: false,
+        connectionState: "synced",
+      }),
+    ).toBe(true);
+    expect(
+      computePageDirtyState({
+        pendingLocalUpdates: 0,
+        hasUnsavedComposerDraft: true,
+        connectionState: "synced",
+      }),
+    ).toBe(true);
+    expect(
+      computePageDirtyState({
+        pendingLocalUpdates: 0,
+        hasUnsavedComposerDraft: false,
+        connectionState: "quarantined",
+      }),
+    ).toBe(true);
+
+    // 2b. Spreadsheet TSV & HTML rectangular paste + atomic apply & single-step Undo on real PageAuthorityStore
+    const dir = makeTempDir("hq2-s2-tbl-");
+    const store = new PageAuthorityStore({ dataDir: dir });
+    const page = await store.createPrivatePage(ADA, {
+      workspaceId: "ws-1",
+      title: "Metrics Table",
+      initialBlocks: [
+        {
+          type: "table",
+          table: {
+            tableId: "tbl-metrics",
+            title: "Launch Checklist",
+            columns: [
+              { colId: "name", name: "Item", type: "text" },
+              { colId: "score", name: "Score", type: "number" },
+              { colId: "done", name: "Done", type: "checkbox" },
+            ],
+            rows: {
+              r1: {
+                rowId: "r1",
+                cells: {
+                  name: { value: "Beta", version: 1, updatedAt: "2026-12-09T00:00:00Z", updatedBy: ADA.actorId },
+                  score: { value: 20, version: 1, updatedAt: "2026-12-09T00:00:00Z", updatedBy: ADA.actorId },
+                  done: { value: false, version: 1, updatedAt: "2026-12-09T00:00:00Z", updatedBy: ADA.actorId },
+                },
+                createdAt: "2026-12-09T00:00:00Z",
+                createdBy: ADA.actorId,
+                updatedAt: "2026-12-09T00:00:00Z",
+                updatedBy: ADA.actorId,
+              },
+              r2: {
+                rowId: "r2",
+                cells: {
+                  name: { value: "Alpha", version: 1, updatedAt: "2026-12-09T00:00:00Z", updatedBy: ADA.actorId },
+                  score: { value: 10, version: 1, updatedAt: "2026-12-09T00:00:00Z", updatedBy: ADA.actorId },
+                  done: { value: true, version: 1, updatedAt: "2026-12-09T00:00:00Z", updatedBy: ADA.actorId },
+                },
+                createdAt: "2026-12-09T00:00:00Z",
+                createdBy: ADA.actorId,
+                updatedAt: "2026-12-09T00:00:00Z",
+                updatedBy: ADA.actorId,
+              },
+            },
+            rowOrder: ["r1", "r2"],
+          },
+        },
+      ],
+    });
+
+    const tbl = (page.blocks[0] as { type: "table"; table: TableData }).table;
+    const tsvMatrix = parseSpreadsheetPaste("Beta Updated\t42\ttrue\nGamma New\t99\tno\n");
+    expect(tsvMatrix).toEqual([
+      ["Beta Updated", "42", "true"],
+      ["Gamma New", "99", "no"],
+    ]);
+    const htmlMatrix = parseSpreadsheetPaste(
+      "",
+      "<table><tr><td>X</td><td>7</td></tr><tr><td>Y</td><td>8</td></tr></table>",
+    );
+    expect(htmlMatrix).toEqual([
+      ["X", "7"],
+      ["Y", "8"],
+    ]);
+
+    const plan = buildSpreadsheetPastePlan(tbl, 1, 0, tsvMatrix, (i) => `row_added_${i}`);
+    expect(plan.cellsToUpdateCount).toBe(3); // r2 updated (3 cells)
+    expect(plan.rowsToAddCount).toBe(1); // 1 new row added
+
+    const applied = await store.humanBatchTablePatch(ADA, page.pageId, "tbl-metrics", plan.applyPatch);
+    expect(applied.insertedRowIds).toEqual(["row_added_1"]);
+    expect(applied.table.rowOrder).toEqual(["r1", "r2", "row_added_1"]);
+    expect(applied.table.rows["r2"]!.cells["name"]!.value).toBe("Beta Updated");
+    expect(applied.table.rows["r2"]!.cells["score"]!.value).toBe(42);
+    expect(applied.table.rows["row_added_1"]!.cells["name"]!.value).toBe("Gamma New");
+    expect(applied.table.rows["row_added_1"]!.cells["done"]!.value).toBe(false);
+
+    // Single-step atomic Undo reverts the entire paste cleanly!
+    const undone = await store.humanBatchTablePatch(ADA, page.pageId, "tbl-metrics", plan.undoPatch);
+    expect(undone.table.rowOrder).toEqual(["r1", "r2"]);
+    expect(undone.table.rows["row_added_1"]).toBeUndefined();
+    expect(undone.table.rows["r2"]!.cells["name"]!.value).toBe("Alpha");
+    expect(undone.table.rows["r2"]!.cells["score"]!.value).toBe(10);
+
+    // 2c. Personal sort & filter NEVER mutate shared table.rowOrder
+    const personalSorted = computePersonalTableRowOrder(undone.table, {
+      sortBy: { colId: "score", desc: false },
+    });
+    expect(personalSorted).toEqual(["r2", "r1"]);
+    expect(undone.table.rowOrder).toEqual(["r1", "r2"]); // unchanged!
+
+    const personalFiltered = computePersonalTableRowOrder(undone.table, { filterText: "alpha" });
+    expect(personalFiltered).toEqual(["r2"]);
+    expect(undone.table.rowOrder).toEqual(["r1", "r2"]);
+
+    // Explicit "Apply order to shared table" updates shared rowOrder
+    const nextSharedOrder = computeSharedReorderFromPersonalView(undone.table, personalSorted);
+    const reordered = await store.humanReorderTableRows(ADA, page.pageId, "tbl-metrics", nextSharedOrder);
+    expect(reordered.rowOrder).toEqual(["r2", "r1"]);
+  });
+
+  it("3. macOS Viewer Explicit Dirty Hook: native/macos/hq2-viewer/main.swift checks window.__hq2Dirty before [contenteditable] fallback", () => {
+    const swiftPath = resolve("native/macos/hq2-viewer/main.swift");
+    expect(existsSync(swiftPath)).toBe(true);
+    const src = readFileSync(swiftPath, "utf8");
+    const dirtyIdx = src.indexOf('typeof window.__hq2Dirty === "function"');
+    const ceIdx = src.indexOf('document.querySelectorAll("[contenteditable]")');
+    expect(dirtyIdx).toBeGreaterThan(0);
+    expect(ceIdx).toBeGreaterThan(dirtyIdx);
+
+    // Extract hasUnsavedInput body and evaluate against mock window/document
+    const fnMatch = /const hasUnsavedInput = \(\) => \{([\s\S]*?)\n  \};/.exec(src);
+    expect(fnMatch).not.toBeNull();
+    const runHasUnsaved = (dirtyFn: (() => boolean) | undefined, contentEditableText: string) => {
+      const mockWindow: Record<string, unknown> = {};
+      if (dirtyFn) mockWindow.__hq2Dirty = dirtyFn;
+      const mockDocument = {
+        querySelectorAll: (sel: string) =>
+          sel === "[contenteditable]"
+            ? [{ isContentEditable: true, textContent: contentEditableText }]
+            : [],
+      };
+      const isTextField = () => false;
+      const fn = new Function("window", "document", "isTextField", fnMatch![1]!);
+      return Boolean(fn(mockWindow, mockDocument, isTextField));
+    };
+
+    // Living Page synced with text in Tiptap [contenteditable] -> __hq2Dirty()=false overrides fallback!
+    expect(runHasUnsaved(() => false, "Synced document prose")).toBe(false);
+    // Living Page dirty -> __hq2Dirty()=true keeps viewer loaded!
+    expect(runHasUnsaved(() => true, "")).toBe(true);
+    // Non-Page artifact without __hq2Dirty -> falls back cleanly to [contenteditable] heuristic!
+    expect(runHasUnsaved(undefined, "Draft note")).toBe(true);
+    expect(runHasUnsaved(undefined, "   ")).toBe(false);
+  });
+
+  it("4. Daemon Live Ask Bridge: wakes admitted agent with pre-seeded excerpt + IDs, drives waiting_to_deliver -> claimed -> answered / failed + retry, and leaks ZERO messages to Board", async () => {
+    const dir = makeTempDir("hq2-s2-ask-");
+    const store = new PageAuthorityStore({ dataDir: dir });
+    const page = await store.createPrivatePage(ADA, {
+      workspaceId: "ws-1",
+      title: "API Launch Plan",
+      initialBlocks: [
+        {
+          type: "table",
+          table: {
+            tableId: "tbl-tasks",
+            title: "Tasks",
+            columns: [
+              { colId: "task", name: "Task", type: "text" },
+              { colId: "status", name: "Status", type: "status", options: ["todo", "done"] },
+            ],
+            rows: {
+              "row-9": {
+                rowId: "row-9",
+                cells: {
+                  task: { value: "Verify OAuth", version: 1, updatedAt: "2026-12-09T00:00:00Z", updatedBy: ADA.actorId },
+                  status: { value: "todo", version: 1, updatedAt: "2026-12-09T00:00:00Z", updatedBy: ADA.actorId },
+                },
+                createdAt: "2026-12-09T00:00:00Z",
+                createdBy: ADA.actorId,
+                updatedAt: "2026-12-09T00:00:00Z",
+                updatedBy: ADA.actorId,
+              },
+            },
+            rowOrder: ["row-9"],
+          },
+        },
+      ],
+    });
+    await store.admitAgent(ADA, page.pageId, {
+      actorId: AGENT_NEO.actorId,
+      handle: AGENT_NEO.handle,
+      harness: "claude",
+      supportsIsolation: true,
+      isolatedSessionId: "sess-neo",
+    });
+
+    const deliveredPrompts: Array<{ sessionId: string; prompt: string }> = [];
+    let neoState = {
+      id: "sess-neo",
+      name: "neo",
+      kind: "persistent",
+      status: "completed",
+      desiredState: "running",
+      runtimeMode: "protocol",
+      attachedClients: 0,
+      quotaPaused: false,
+      busy: false,
+      hasPendingPermission: false,
+      remoteDisconnected: false,
+    };
+
+    const bridge = new PageAskBridge({
+      findSessionForRecipient: (recipientId) =>
+        recipientId === AGENT_NEO.actorId ? { ...neoState } : null,
+      getSessionById: (id) => (id === "sess-neo" ? { ...neoState } : null),
+      getAskDispatchContext: async (pid, askId) => store.getAskDispatchContext(pid, askId),
+      getTaskState: async (pid, taskId) => {
+        const read = store.pageRead(ADA, { pageId: pid, includeBlocks: false, includeAsks: true });
+        return read.tasks?.find((t) => t.taskId === taskId) ?? null;
+      },
+      claimTask: (pid, tid, aid) => store.claimTask(pid, tid, aid),
+      recordTaskDisconnected: (pid, tid) => store.recordTaskDisconnected(pid, tid),
+      markTaskEndedWithoutAnswer: (pid, tid, aid, reason) =>
+        store.markTaskEndedWithoutAnswer(pid, tid, aid, reason),
+      deliverPromptToSession: async (sessionId, prompt) => {
+        deliveredPrompts.push({ sessionId, prompt });
+      },
+    });
+
+    // 4a. Busy agent holds Ask in waiting_to_deliver, then claims & delivers when idle
+    neoState.busy = true;
+    neoState.status = "working";
+    const askReceipt1 = await store.pageApply(ADA, {
+      pageId: page.pageId,
+      opId: "op-ask-1",
+      ops: [
+        {
+          op: "ask_peer",
+          key: "a1",
+          recipientIds: [AGENT_NEO.actorId],
+          instruction: "Check OAuth row and propose status=done",
+          tableId: "tbl-tasks",
+          targetRowIds: ["row-9"],
+        },
+      ],
+    });
+    expect(askReceipt1.dispatchIntents).toHaveLength(1);
+    const intent1 = askReceipt1.dispatchIntents[0]!;
+    await bridge.handleDispatchIntents(askReceipt1.dispatchIntents);
+    expect(deliveredPrompts).toHaveLength(0);
+    let task1 = store.pageRead(ADA, { pageId: page.pageId, includeAsks: true }).tasks!.find((t) => t.taskId === intent1.taskId)!;
+    expect(task1.status).toBe("waiting_to_deliver");
+
+    // Agent becomes idle -> flushes queue -> status becomes claimed & pre-seeded prompt delivered!
+    neoState.busy = false;
+    neoState.status = "completed";
+    await bridge.flushQueuedForSession("sess-neo");
+    expect(deliveredPrompts).toHaveLength(1);
+    expect(deliveredPrompts[0]!.prompt).toContain(page.pageId);
+    expect(deliveredPrompts[0]!.prompt).toContain(intent1.askId);
+    expect(deliveredPrompts[0]!.prompt).toContain(intent1.taskId);
+    expect(deliveredPrompts[0]!.prompt).toContain(intent1.attemptId);
+    expect(deliveredPrompts[0]!.prompt).toContain("row-9");
+    expect(deliveredPrompts[0]!.prompt).toContain("Verify OAuth");
+    expect(deliveredPrompts[0]!.prompt).toContain("NEVER post routine Page edits");
+    task1 = store.pageRead(ADA, { pageId: page.pageId, includeAsks: true }).tasks!.find((t) => t.taskId === intent1.taskId)!;
+    expect(task1.status).toBe("claimed");
+
+    // Agent answers via page_apply with answerFor -> answered!
+    const ansRes = await store.pageApply(
+      { ...AGENT_NEO, isolatedPageId: page.pageId },
+      {
+        pageId: page.pageId,
+        opId: "op-ans-1",
+        ops: [
+          {
+            op: "propose_edit",
+            key: "e1",
+            tableId: "tbl-tasks",
+            cells: [
+              {
+                rowId: "row-9",
+                colId: "status",
+                expectedValue: "todo",
+                expectedType: "status",
+                proposedValue: "done",
+              },
+            ],
+            answerFor: { askId: intent1.askId, taskId: intent1.taskId, attemptId: intent1.attemptId },
+          },
+        ],
+      },
+    );
+    expect(ansRes.ok).toBe(true);
+    await bridge.onSessionTurnEnded("sess-neo");
+    task1 = store.pageRead(ADA, { pageId: page.pageId, includeAsks: true }).tasks!.find((t) => t.taskId === intent1.taskId)!;
+    expect(task1.status).toBe("answered");
+
+    // 4b. Agent turn ends WITHOUT calling answerFor -> status transitions cleanly to failed, and Retry mints fresh attemptId
+    const askReceipt2 = await store.pageApply(ADA, {
+      pageId: page.pageId,
+      opId: "op-ask-2",
+      ops: [
+        {
+          op: "ask_peer",
+          key: "a2",
+          recipientIds: [AGENT_NEO.actorId],
+          instruction: "Summarize risks",
+        },
+      ],
+    });
+    const intent2 = askReceipt2.dispatchIntents[0]!;
+    await bridge.handleDispatchIntents(askReceipt2.dispatchIntents);
+    await bridge.onSessionTurnEnded("sess-neo");
+    let task2 = store.pageRead(ADA, { pageId: page.pageId, includeAsks: true }).tasks!.find((t) => t.taskId === intent2.taskId)!;
+    expect(task2.status).toBe("failed");
+    expect(task2.failureReason).toContain("ended without answering");
+
+    const retried = await store.retryTask(ADA, page.pageId, intent2.taskId);
+    expect(retried.dispatchIntent.attemptId).not.toBe(intent2.attemptId);
+    await bridge.handleDispatchIntents([retried.dispatchIntent]);
+    task2 = store.pageRead(ADA, { pageId: page.pageId, includeAsks: true }).tasks!.find((t) => t.taskId === intent2.taskId)!;
+    expect(task2.status).toBe("claimed");
+    expect(task2.attemptNumber).toBe(2);
+
+    // 4c. Stopped/quota-paused session fails cleanly
+    neoState.status = "stopped";
+    neoState.desiredState = "stopped";
+    const askReceipt3 = await store.pageApply(ADA, {
+      pageId: page.pageId,
+      opId: "op-ask-3",
+      ops: [{ op: "ask_peer", key: "a3", recipientIds: [AGENT_NEO.actorId], instruction: "Draft FAQ" }],
+    });
+    await bridge.handleDispatchIntents(askReceipt3.dispatchIntents);
+    const task3 = store
+      .pageRead(ADA, { pageId: page.pageId, includeAsks: true })
+      .tasks!.find((t) => t.taskId === askReceipt3.dispatchIntents[0]!.taskId)!;
+    expect(task3.status).toBe("failed");
+    expect(task3.failureReason).toContain("stopped");
+
+    // 4d. Zero Board leakage on Hq2Daemon during routine Page edits, proposals, comments, and Asks!
+    const daemonHome = makeTempDir("hq2-s2-daemon-");
+    const boardRouter = new BoardRouter({});
+    const postSpy = vi.spyOn(boardRouter, "postMessage").mockResolvedValue({} as never);
+    const replySpy = vi.spyOn(boardRouter, "replyToThread").mockResolvedValue({} as never);
+    const daemon = new Hq2Daemon({
+      hq2Home: daemonHome,
+      boardRouter,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    cleanups.push(() => daemon.shutdown({ stopSessions: false }));
+
+    const dPage = await daemon.pageStore.createPrivatePage(ADA, {
+      workspaceId: "default",
+      title: "Daemon Zero Leakage Page",
+    });
+    await daemon.pageStore.humanMutateBlocks(ADA, {
+      pageId: dPage.pageId,
+      addBlocks: [{ block: { type: "paragraph", text: "Routine edit" } }],
+    });
+    await daemon.pageStore.pageApply(ADA, {
+      pageId: dPage.pageId,
+      opId: "op-comment-1",
+      ops: [{ op: "comment", key: "c1", text: "Routine comment", quotedText: "Routine edit" }],
+    });
+    expect(postSpy).not.toHaveBeenCalled();
+    expect(replySpy).not.toHaveBeenCalled();
+  });
+
+  it("5. TUI Thread Page Tab & Lazy Pages List: lazy resolveThread (materialize:false), explicit Create & open, and /pages + New private page", async () => {
+    const teamSession = makeAgent("s-neo", "neo", { teamId: "team-1", boardProfile: "neo" });
+    const snap = makeSnapshot({
+      sessions: [teamSession],
+      teams: [
+        {
+          id: "team-1",
+          name: "alpha",
+          repoRoot: "/repo/alpha",
+          boardChannel: "alpha",
+          createdAt: "2026-12-09T10:00:00Z",
+        },
+      ],
+    });
+    const threadSummary: BoardThreadSummary = {
+      id: "th-42",
+      channel: "alpha",
+      title: "Design review",
+      preview: "Let us review the launch plan",
+      authorLabel: "ada",
+      isHuman: true,
+      labels: {},
+      replyCount: 1,
+      createdAt: "2026-12-09T10:00:00Z",
+      updatedAt: "2026-12-09T10:05:00Z",
+    };
+    const threadObj: BoardThread = {
+      root: {
+        id: "th-42",
+        channel: "alpha",
+        text: "Design review\nLet us review the launch plan",
+        createdAt: "2026-12-09T10:00:00Z",
+        by: { name: "ada", profile: "ada" },
+      },
+      replies: [
+        {
+          id: "msg-2",
+          channel: "alpha",
+          threadId: "th-42",
+          text: "Ready to help",
+          createdAt: "2026-12-09T10:05:00Z",
+          by: { name: "neo", profile: "neo" },
+        },
+      ],
+    };
+
+    const resolveCalls: Array<{ materialize?: boolean }> = [];
+    const openedUrls: string[] = [];
+    const listPagesSpy = vi.fn(async () => [
+      {
+        pageId: "pg_existing_1",
+        title: "Architecture Spec",
+        visibility: "private" as const,
+        seq: 4,
+        updatedAt: "2026-12-09T10:05:00Z",
+        openReviewCount: 1,
+        stalledAskCount: 0,
+      },
+    ]);
+    const createPrivateSpy = vi.fn(async (params: { workspaceId?: string; title: string }) => ({
+      pageId: "pg_new_priv",
+      title: params.title,
+    }));
+    const mintRedeemSpy = vi.fn(async (params: { pageId: string }) => ({
+      pageId: params.pageId,
+      url: `http://127.0.0.1:4444/p/${params.pageId}/redeem?code=onetime123`,
+    }));
+
+    const backend = makeTuiBackend(snap, {
+      listBoardThreads: async () => [threadSummary],
+      readBoardThread: async () => threadObj,
+      listPages: listPagesSpy,
+      createPrivatePage: createPrivateSpy,
+      mintPageRedeemUrl: mintRedeemSpy,
+      openUrlInBrowser: (url) => {
+        openedUrls.push(url);
+        return true;
+      },
+      resolveThreadPage: async ({ threadBinding, materialize }): Promise<ThreadPageResolution> => {
+        resolveCalls.push({ materialize });
+        if (materialize) {
+          return {
+            materialized: true,
+            pageId: "pg_thread_42",
+            title: "Design review",
+            workspaceId: threadBinding.workspaceId,
+            threadBinding,
+            audiencePreview: [],
+            page: {
+              pageId: "pg_thread_42",
+              materialized: true,
+              title: "Design review",
+              visibility: "thread",
+              ownerId: "human:operator",
+              archived: false,
+              seq: 1,
+              docGeneration: 1,
+              blocks: [],
+              proposals: [],
+              asks: [],
+              tasks: [],
+              members: [],
+            },
+          };
+        }
+        return {
+          materialized: false,
+          pageId: "pg_thread_42",
+          title: "Design review",
+          workspaceId: threadBinding.workspaceId,
+          threadBinding,
+          audiencePreview: [{ actorId: "human:operator", handle: "operator", kind: "human", role: "owner" }],
+        };
+      },
+    });
+
+    const tui = await renderTui(
+      React.createElement(WorkspaceApp, {
+        initialSnapshot: snap,
+        backend,
+        cwd: "/repo/alpha",
+      }),
+      { columns: 140, rows: 36 },
+    );
+    cleanups.push(() => tui.unmount());
+    await tui.settle();
+
+    // 5a. Lazy Pages list: listPages is NOT called before opening /pages
+    expect(listPagesSpy).not.toHaveBeenCalled();
+
+    // Type `/pages` in the composer and submit
+    tui.stdin.write("/pages\r");
+    await tui.settle();
+    expect(listPagesSpy).toHaveBeenCalledTimes(1);
+    const pagesFrame = tui.lastFrame();
+    expect(pagesFrame).toContain("Pages (1)");
+    expect(pagesFrame).toContain("Architecture Spec");
+
+    // Press Enter on selected page -> mints one-time redeem URL and opens in viewer/browser
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(mintRedeemSpy).toHaveBeenCalledWith({ pageId: "pg_existing_1" });
+    expect(openedUrls[0]).toBe("http://127.0.0.1:4444/p/pg_existing_1/redeem?code=onetime123");
+    expect(openedUrls[0]).not.toContain("token=");
+
+    // Press `n` in Pages drawer -> creates a New private page and opens immediately!
+    tui.stdin.write("n");
+    await tui.settle();
+    expect(createPrivateSpy).toHaveBeenCalledTimes(1);
+    expect(mintRedeemSpy).toHaveBeenCalledWith({ pageId: "pg_new_priv" });
+    expect(openedUrls[1]).toBe("http://127.0.0.1:4444/p/pg_new_priv/redeem?code=onetime123");
+
+    // Close drawer (Esc) and open thread th-42 -> switch to Page tab via `/page`
+    tui.stdin.write("\x1b");
+    await tui.settle();
+    // Move to thread list & open thread th-42
+    tui.stdin.write("\x1b[A"); // up selects thread on team page
+    await tui.settle();
+    tui.stdin.write("\r"); // open thread
+    await tui.settle();
+    expect(resolveCalls).toHaveLength(0); // Opening thread Chat tab does NOT resolve/materialize Page!
+
+    // Switch to Page tab via `/page`
+    tui.stdin.write("/page\r");
+    await tui.settle();
+    expect(resolveCalls).toEqual([{ materialize: false }]); // strictly lazy!
+    expect(tui.lastFrame()).toContain("No page for this thread yet");
+    expect(tui.lastFrame()).toContain("Create & open page");
+
+    // Press Enter on empty Page tab -> explicitly materializes & opens redeem URL!
+    tui.stdin.write("\r");
+    await tui.settle();
+    expect(resolveCalls).toEqual([{ materialize: false }, { materialize: true }]);
+    expect(mintRedeemSpy).toHaveBeenCalledWith({ pageId: "pg_thread_42" });
+    expect(openedUrls[2]).toBe("http://127.0.0.1:4444/p/pg_thread_42/redeem?code=onetime123");
+
+    // Zero hard-coded hex in our new TUI code in SidePanels.tsx
+    const sidePanelsSrc = readFileSync(resolve("src/tui/redesign/SidePanels.tsx"), "utf8");
+    expect(sidePanelsSrc).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+  });
+});

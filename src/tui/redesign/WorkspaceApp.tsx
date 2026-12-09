@@ -138,11 +138,14 @@ import {
   AgentsDrawer,
   ArtifactsDrawer,
   extractArtifactPassageRef,
+  PagesDrawer,
   replyArtifactCardId,
   THREAD_ARTIFACT_CARD_ID,
   ThreadDrawer,
+  type PageListItemSummary,
   type ThreadGuestEntry,
 } from "./SidePanels.js";
+import type { ThreadBinding, ThreadPageResolution } from "../../pages/types.js";
 import { Sidebar, sidebarItemMatchesTarget, type SidebarItem } from "./Sidebar.js";
 import {
   agentStateWord,
@@ -266,6 +269,20 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
     noOpen?: boolean;
   }): Promise<{ ok: boolean; url?: string; error?: string }>;
   openUrlInBrowser?(url: string): boolean;
+  /** Living Pages RPCs (strictly lazy; optional for backwards compatibility with older daemons). */
+  listPages?(params?: { workspaceId?: string; includeArchived?: boolean }): Promise<PageListItemSummary[]>;
+  resolveThreadPage?(params: {
+    threadBinding: ThreadBinding;
+    materialize?: boolean;
+  }): Promise<ThreadPageResolution>;
+  createPrivatePage?(params: {
+    workspaceId?: string;
+    title: string;
+  }): Promise<{ pageId: string; title: string }>;
+  mintPageRedeemUrl?(params: {
+    pageId: string;
+    ttlMs?: number;
+  }): Promise<{ url: string; pageId: string }>;
   /** Short notices from the URL opener (e.g. the hq2 viewer is still building); shown as toasts. */
   onOpenerNotice?(listener: (text: string) => void): () => void;
   openLegacySetupModal?(kind: "new-team" | "new-agent" | "board-setup" | "settings" | "help"): void;
@@ -382,6 +399,8 @@ const SLASH_COMMANDS: PromptCompletionItem[] = [
   { id: "cmd-review", label: "/review", detail: "Review waiting permission or question", insertText: "/review" },
   { id: "cmd-activity", label: "/activity", detail: "Jump to Activity notifications", insertText: "/activity" },
   { id: "cmd-artifacts", label: "/artifacts", detail: "Open conversation artifacts list", insertText: "/artifacts" },
+  { id: "cmd-pages", label: "/pages", detail: "Open Living Pages list", insertText: "/pages" },
+  { id: "cmd-page", label: "/page", detail: "Open thread Page tab or `/page new <title>`", insertText: "/page " },
   { id: "cmd-walkthrough", label: "/walkthrough", detail: "Start live interactive walkthrough in browser", insertText: "/walkthrough " },
   { id: "cmd-queue", label: "/queue", detail: "Queue a message for after the agent's current run", insertText: "/queue " },
   { id: "cmd-group", label: "/group", detail: "Create a new group conversation", insertText: "/group" },
@@ -606,6 +625,17 @@ export function WorkspaceApp({
   } | null>(null);
   const [threadCache, setThreadCache] = useState<Record<string, BoardThread>>({});
   const [threadLoadErrors, setThreadLoadErrors] = useState<Record<string, string>>({});
+  // Living Pages TUI state (strictly lazy — never auto-materializes on view)
+  const [threadTab, setThreadTab] = useState<"chat" | "page">("chat");
+  const [threadPageState, setThreadPageState] = useState<{
+    threadId: string;
+    loading: boolean;
+    error: string | null;
+    resolution: ThreadPageResolution | null;
+  } | null>(null);
+  const [pagesList, setPagesList] = useState<PageListItemSummary[]>([]);
+  const [pagesLoading, setPagesLoading] = useState(false);
+  const [pagesError, setPagesError] = useState<string | null>(null);
   const [optimisticPosts, setOptimisticPosts] = useState<OptimisticPostEntry[]>([]);
   const [optimisticReplies, setOptimisticReplies] = useState<Record<string, OptimisticReplyEntry[]>>({});
   const knownReceiptIdsRef = useRef<Set<string>>(new Set());
@@ -2766,6 +2796,153 @@ export function WorkspaceApp({
     [backend, pushToast],
   );
 
+  // Living Pages helpers (lazy resolution, one-time redeem URL open, and private page creation)
+  const buildActiveThreadBinding = useCallback(
+    (threadId: string): ThreadBinding => {
+      const cachedRootText = threadCache[threadId]?.root.text ?? "";
+      const firstLine = cachedRootText.split("\n").find((l) => l.trim())?.trim();
+      return {
+        workspaceId: "default",
+        source: activeTeam?.boardChannel || activeConvId || "local",
+        threadId,
+        ...(activeTeam ? { teamId: activeTeam.id } : {}),
+        threadTitle: firstLine ? firstLine.slice(0, 80) : threadId,
+      };
+    },
+    [activeConvId, activeTeam, threadCache],
+  );
+
+  const handleOpenPageInViewer = useCallback(
+    async (pageId: string) => {
+      if (!backend.mintPageRedeemUrl) {
+        pushToast("warn", "Living Pages viewer requires the updated hq2d daemon.");
+        return;
+      }
+      try {
+        const res = await backend.mintPageRedeemUrl({ pageId });
+        const opened = backend.openUrlInBrowser ? backend.openUrlInBrowser(res.url) : false;
+        if (!opened) {
+          pushToast("info", `Living Page URL: ${res.url}`);
+        } else {
+          pushToast("info", "Opened Living Page in viewer.");
+        }
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : String(err));
+      }
+    },
+    [backend, pushToast],
+  );
+
+  const loadPagesListLazy = useCallback(async () => {
+    if (!backend.listPages) {
+      setPagesError("Living Pages requires the updated hq2d daemon.");
+      return;
+    }
+    setPagesLoading(true);
+    setPagesError(null);
+    try {
+      const items = await backend.listPages({});
+      setPagesList(items);
+    } catch (err) {
+      setPagesError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPagesLoading(false);
+    }
+  }, [backend]);
+
+  const handleCreatePrivatePage = useCallback(
+    async (rawTitle?: string) => {
+      if (!backend.createPrivatePage) {
+        pushToast("warn", "Living Pages requires the updated hq2d daemon.");
+        return;
+      }
+      const pageTitle = rawTitle?.trim() || "Untitled private page";
+      try {
+        const created = await backend.createPrivatePage({
+          workspaceId: "default",
+          title: pageTitle,
+        });
+        pushToast("info", `Created private page "${created.title}".`);
+        if (sidePanel?.kind === "pages") {
+          void loadPagesListLazy();
+        }
+        await handleOpenPageInViewer(created.pageId);
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : String(err));
+      }
+    },
+    [backend, handleOpenPageInViewer, loadPagesListLazy, pushToast, sidePanel?.kind],
+  );
+
+  const handleCreateAndOpenThreadPage = useCallback(async () => {
+    if (sidePanel?.kind !== "thread") return;
+    if (!backend.resolveThreadPage) {
+      pushToast("warn", "Living Pages requires the updated hq2d daemon.");
+      return;
+    }
+    const threadId = sidePanel.threadId;
+    const binding = buildActiveThreadBinding(threadId);
+    setThreadPageState({ threadId, loading: true, error: null, resolution: null });
+    try {
+      const res = await backend.resolveThreadPage({ threadBinding: binding, materialize: true });
+      setThreadPageState({ threadId, loading: false, error: null, resolution: res });
+      await handleOpenPageInViewer(res.pageId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setThreadPageState({ threadId, loading: false, error: msg, resolution: null });
+      pushToast("error", msg);
+    }
+  }, [backend, buildActiveThreadBinding, handleOpenPageInViewer, pushToast, sidePanel]);
+
+  // Reset thread tab to "chat" when changing threads
+  const openThreadIdForTab = sidePanel?.kind === "thread" ? sidePanel.threadId : null;
+  useEffect(() => {
+    setThreadTab("chat");
+    setThreadPageState(null);
+  }, [openThreadIdForTab]);
+
+  // Strictly lazy thread-page resolution: ONLY fires when the human explicitly opens the Page tab
+  useEffect(() => {
+    if (sidePanel?.kind !== "thread" || threadTab !== "page") return;
+    const threadId = sidePanel.threadId;
+    if (!backend.resolveThreadPage) {
+      setThreadPageState({
+        threadId,
+        loading: false,
+        error: "Living Pages requires the updated hq2d daemon.",
+        resolution: null,
+      });
+      return;
+    }
+    let cancelled = false;
+    setThreadPageState({ threadId, loading: true, error: null, resolution: null });
+    const binding = buildActiveThreadBinding(threadId);
+    void backend
+      .resolveThreadPage({ threadBinding: binding, materialize: false })
+      .then((res) => {
+        if (cancelled) return;
+        setThreadPageState({ threadId, loading: false, error: null, resolution: res });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setThreadPageState({
+          threadId,
+          loading: false,
+          error: err instanceof Error ? err.message : String(err),
+          resolution: null,
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [backend, buildActiveThreadBinding, sidePanel, threadTab]);
+
+  // Strictly lazy Pages list fetch: ONLY fires when opening the Pages drawer
+  useEffect(() => {
+    if (sidePanel?.kind !== "pages") return;
+    void loadPagesListLazy();
+  }, [loadPagesListLazy, sidePanel?.kind]);
+
   const handleOpenPanes = useCallback(async () => {
     if (!activeTeam && !activeGroup) return;
     if (!backend.openTeamPanes || !backend.attachTmuxSession || !backend.saveAndCloseTeamPanes) {
@@ -3122,6 +3299,29 @@ export function WorkspaceApp({
         setFocusRegion("panel");
         return true;
       }
+      if (cmd === "/pages") {
+        setSidePanel({ kind: "pages" });
+        setPanelIdx(0);
+        setFocusRegion("panel");
+        return true;
+      }
+      if (cmd === "/page") {
+        const arg = raw.trim().slice(cmd.length).trim();
+        if (/^new(\s+|$)/i.test(arg)) {
+          const titleArg = arg.replace(/^new\s*/i, "").trim();
+          void handleCreatePrivatePage(titleArg || undefined);
+          return true;
+        }
+        if (sidePanel?.kind === "thread") {
+          setThreadTab("page");
+          setFocusRegion("panel");
+          return true;
+        }
+        setSidePanel({ kind: "pages" });
+        setPanelIdx(0);
+        setFocusRegion("panel");
+        return true;
+      }
       if (cmd === "/new" || cmd === "/team") {
         setLegacyModal({ kind: "new", initialMode: "team" });
         return true;
@@ -3189,6 +3389,8 @@ export function WorkspaceApp({
       snapshot.sessions,
       openTeleportForCurrentView,
       handleTakeControlRequest,
+      handleCreatePrivatePage,
+      sidePanel?.kind,
       interruptSession,
       pushToast,
       backend,
@@ -7542,7 +7744,47 @@ export function WorkspaceApp({
           const a = activeArtifacts[Math.min(panelIdx, activeArtifacts.length - 1)];
           if (a) void handleOpenArtifactBrowser(a.ref);
         }
+      } else if (sidePanel.kind === "pages") {
+        if (key.name === "up" || (!key.ctrl && !key.meta && key.sequence === "k")) {
+          key.preventDefault();
+          setPanelIdx((i) => (pagesList.length ? (i - 1 + pagesList.length) % pagesList.length : 0));
+        } else if (key.name === "down" || (!key.ctrl && !key.meta && key.sequence === "j")) {
+          key.preventDefault();
+          setPanelIdx((i) => (pagesList.length ? (i + 1) % pagesList.length : 0));
+        } else if (key.name === "left") {
+          key.preventDefault();
+          setFocusRegion("main");
+        } else if (!key.ctrl && !key.meta && key.sequence === "n") {
+          key.preventDefault();
+          void handleCreatePrivatePage();
+        } else if (key.name === "return" || key.name === "kpenter") {
+          key.preventDefault();
+          const p = pagesList[Math.min(panelIdx, pagesList.length - 1)];
+          if (p) void handleOpenPageInViewer(p.pageId);
+          else void handleCreatePrivatePage();
+        }
       } else if (sidePanel.kind === "thread") {
+        if (threadTab === "page") {
+          if (key.name === "return" || key.name === "kpenter") {
+            key.preventDefault();
+            const res = threadPageState?.resolution;
+            if (res?.materialized) {
+              void handleOpenPageInViewer(res.pageId);
+            } else if (!threadPageState?.loading) {
+              void handleCreateAndOpenThreadPage();
+            }
+            return;
+          }
+          if (!key.ctrl && !key.meta && (key.sequence === "c" || key.name === "left")) {
+            key.preventDefault();
+            setThreadTab("chat");
+            return;
+          }
+        } else if (!key.ctrl && !key.meta && key.sequence === "P") {
+          key.preventDefault();
+          setThreadTab("page");
+          return;
+        }
         // ThreadDrawer READER mode: full `less` command table + passage links + `p` guest list toggle + spatial ←/→/r
         const passages = activeThreadObj
           ? [activeThreadObj.root, ...activeThreadObj.replies]
@@ -7782,6 +8024,19 @@ export function WorkspaceApp({
             ? { label: "Live session →", onClick: toggleHelperView }
             : undefined
         }
+        activeTab={threadTab}
+        onSelectTab={setThreadTab}
+        threadPage={
+          threadPageState && threadPageState.threadId === sidePanel.threadId
+            ? {
+                loading: threadPageState.loading,
+                error: threadPageState.error,
+                resolution: threadPageState.resolution,
+              }
+            : { loading: false, error: null, resolution: null }
+        }
+        onCreateAndOpenThreadPage={() => void handleCreateAndOpenThreadPage()}
+        onOpenThreadPage={(pid) => void handleOpenPageInViewer(pid)}
         ground={T.paper}
         previewBadge={Boolean(snapshot.previewMode && !layout.showSidebar)}
         newMarker={threadNewMarker}
@@ -8320,6 +8575,21 @@ export function WorkspaceApp({
                 }}
                 onClose={handleClosePanel}
               />
+            ) : sidePanel.kind === "pages" ? (
+              <PagesDrawer
+                width={layout.panelWidth}
+                height={bodyHeight}
+                channelTitle={convTitle}
+                pages={pagesList}
+                loading={pagesLoading}
+                error={pagesError}
+                selectedIndex={panelIdx}
+                focused={focusRegion === "panel"}
+                narrowMode={layout.narrowMode}
+                onOpenPage={(pid) => void handleOpenPageInViewer(pid)}
+                onNewPrivatePage={() => void handleCreatePrivatePage()}
+                onClose={handleClosePanel}
+              />
             ) : (
               <ArtifactsDrawer
                 width={layout.panelWidth}
@@ -8423,6 +8693,14 @@ export function WorkspaceApp({
               zoomed: inThread ? readerZoom === "panel" : readerZoom === "main",
               backLabel,
             });
+          } else if (sidePanel?.kind === "pages") {
+            hints = [
+              { key: "↑↓", label: "move" },
+              { key: "↵", label: "open" },
+              { key: "n", label: "new private" },
+              { key: "Esc", label: "close" },
+              jumpHint,
+            ];
           } else {
             // The agents or artifacts drawer.
             hints = [

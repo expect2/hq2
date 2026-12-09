@@ -2,6 +2,7 @@ import type { MarkdownOptions, ScrollBoxRenderable, SyntaxStyle, TextareaRendera
 import { useRenderer } from "@opentui/react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import type { AgentSession, BoardMessage, BoardThread, PendingWorkCleanupRequest } from "../../shared/protocol.js";
+import type { ThreadPageResolution } from "../../pages/types.js";
 import type { ResolvedPointPerson } from "../../shared/workspace.js";
 import type { ArtifactCardAction, ArtifactSummary } from "../../shared/artifacts.js";
 import { ArtifactCard } from "./ArtifactCard.js";
@@ -168,6 +169,16 @@ export interface ThreadDrawerProps {
   computeCompletions?: (draftText: string) => PromptCompletionItem[];
   onSubmitDraft: (plainText: string) => void;
   sending?: boolean;
+  /** Optional Chat | Page tab inside ThreadDrawer (strictly lazy Page resolution). */
+  activeTab?: "chat" | "page";
+  onSelectTab?: (tab: "chat" | "page") => void;
+  threadPage?: {
+    loading: boolean;
+    error?: string | null;
+    resolution?: ThreadPageResolution | null;
+  };
+  onCreateAndOpenThreadPage?: () => void;
+  onOpenThreadPage?: (pageId: string) => void;
   typingNames?: readonly string[];
   reducedMotion?: boolean;
   textareaRef?: MutableRefObject<TextareaRenderable | null>;
@@ -816,11 +827,12 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
               {truncateToWidth(
                 props.threadTitle || "Thread",
                 Math.max(
-                  10,
+                  8,
                   width -
                     Math.min(displayWidth(channelTitle), Math.floor(width * 0.36)) -
                     28 -
-                    (props.previewBadge ? 9 : 0),
+                    (props.previewBadge ? 10 : 0) -
+                    (props.onSelectTab ? 15 : 0),
                 ),
               )}
             </b>
@@ -828,6 +840,27 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
           {props.previewBadge ? <span fg={T.warn}>  PREVIEW</span> : null}
         </text>
         <box flexDirection="row" flexShrink={0} gap={2}>
+          {props.onSelectTab ? (
+            <box flexDirection="row" flexShrink={0} gap={1}>
+              <text
+                wrapMode="none"
+                fg={(props.activeTab ?? "chat") === "chat" ? T.focus : T.muted}
+                onMouseDown={() => props.onSelectTab?.("chat")}
+              >
+                {(props.activeTab ?? "chat") === "chat" ? <b>Chat</b> : "Chat"}
+              </text>
+              <text wrapMode="none" fg={T.border}>
+                │
+              </text>
+              <text
+                wrapMode="none"
+                fg={props.activeTab === "page" ? T.focus : T.muted}
+                onMouseDown={() => props.onSelectTab?.("page")}
+              >
+                {props.activeTab === "page" ? <b>Page</b> : "Page"}
+              </text>
+            </box>
+          ) : null}
           {props.headerAction ? (
             <text wrapMode="none" fg={T.focus} onMouseDown={props.headerAction.onClick}>
               {props.headerAction.label}
@@ -841,6 +874,118 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
       <box height={1} flexShrink={0} width={width}>
         <text fg={T.border}>{"─".repeat(width)}</text>
       </box>
+
+      {props.activeTab === "page" ? (
+        (() => {
+          const tp = props.threadPage;
+          const res = tp?.resolution;
+          const page = res?.page;
+          const openAsks = (page?.tasks ?? []).filter(
+            (t) => t.status === "waiting_to_deliver" || t.status === "claimed",
+          ).length;
+          const pendingProposals = (page?.proposals ?? []).filter((p) => p.status === "pending").length;
+          const collabCount = page?.members?.length ?? res?.audiencePreview.length ?? 0;
+          const innerW = Math.max(24, width - 6);
+          return (
+            <box
+              flexGrow={1}
+              flexShrink={1}
+              flexBasis={0}
+              flexDirection="column"
+              paddingLeft={2}
+              paddingRight={2}
+              paddingTop={1}
+              gap={1}
+              backgroundColor={ground}
+            >
+              {tp?.loading ? (
+                <text fg={T.muted}>Checking thread page…</text>
+              ) : tp?.error ? (
+                <box flexDirection="column" padding={1} backgroundColor={T.elevated}>
+                  <text fg={T.danger}>
+                    <b>Could not load thread page</b>
+                  </text>
+                  <text fg={T.dim}>{truncateToWidth(tp.error, innerW)}</text>
+                </box>
+              ) : !res?.materialized || !page ? (
+                <box flexDirection="column" padding={1} gap={1} backgroundColor={T.elevated}>
+                  <text fg={T.ink}>
+                    <b>No page for this thread yet</b>
+                  </text>
+                  <text fg={T.dim}>
+                    {truncateToWidth(
+                      `Living Pages stay lazy until you create one. Audience: ${collabCount} collaborator${collabCount === 1 ? "" : "s"}.`,
+                      innerW,
+                    )}
+                  </text>
+                  <box flexDirection="row" gap={2} paddingTop={1}>
+                    <text
+                      bg={T.focus}
+                      fg={T.paper}
+                      onMouseDown={props.onCreateAndOpenThreadPage}
+                    >
+                      <b> Create &amp; open page ↗ </b>
+                    </text>
+                    <text fg={T.muted} onMouseDown={() => props.onSelectTab?.("chat")}>
+                      Back to chat
+                    </text>
+                  </box>
+                </box>
+              ) : (
+                <box flexDirection="column" padding={1} gap={1} backgroundColor={T.elevated}>
+                  <text fg={T.ink}>
+                    <b>{truncateToWidth(page.title, innerW)}</b>
+                  </text>
+                  <text>
+                    <span fg={T.working}>rev {page.seq}</span>
+                    <span fg={T.muted}> · </span>
+                    <span fg={openAsks > 0 ? T.warn : T.muted}>
+                      {openAsks} open {openAsks === 1 ? "ask" : "asks"}
+                    </span>
+                    <span fg={T.muted}> · </span>
+                    <span fg={pendingProposals > 0 ? T.warn : T.muted}>
+                      {pendingProposals} pending {pendingProposals === 1 ? "proposal" : "proposals"}
+                    </span>
+                    <span fg={T.muted}> · {collabCount} collaborators</span>
+                  </text>
+                  {page.blocks.length > 0 ? (
+                    <box flexDirection="column" paddingTop={1}>
+                      {page.blocks.slice(0, 4).map((blk) => {
+                        const summary =
+                          blk.type === "heading" || blk.type === "paragraph" || blk.type === "callout"
+                            ? blk.text
+                            : blk.type === "table"
+                              ? `[Table: ${blk.table.title ?? blk.table.tableId} · ${blk.table.rowOrder.length} rows]`
+                              : `[${blk.type}]`;
+                        return (
+                          <text key={blk.blockId} fg={T.dim}>
+                            {truncateToWidth(summary, innerW)}
+                          </text>
+                        );
+                      })}
+                    </box>
+                  ) : (
+                    <text fg={T.muted}>Empty page — open in viewer to start writing.</text>
+                  )}
+                  <box flexDirection="row" gap={2} paddingTop={1}>
+                    <text
+                      bg={T.focus}
+                      fg={T.paper}
+                      onMouseDown={() => props.onOpenThreadPage?.(res.pageId)}
+                    >
+                      <b> Open in viewer ↗ </b>
+                    </text>
+                    <text fg={T.muted} onMouseDown={() => props.onSelectTab?.("chat")}>
+                      Back to chat
+                    </text>
+                  </box>
+                </box>
+              )}
+            </box>
+          );
+        })()
+      ) : (
+        <>
 
       {/* Guests of the thread (agents invited from elsewhere): one row; `p` lists them, ↑↓ choose, `x` twice removes. */}
       {guests.length === 1 ? (
@@ -1007,6 +1152,8 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         controlRef={props.promptControlRef}
         onFocusClick={props.onFocusComposer}
       />
+        </>
+      )}
     </box>
   );
 });
@@ -1426,6 +1573,141 @@ export const ArtifactsDrawer = memo(function ArtifactsDrawer(props: ArtifactsDra
                     {a.annotationCount === 1 ? "note" : "notes"}
                   </text>
                   <text fg={T.focus}>Open in browser ↗</text>
+                </box>
+              </box>
+            );
+          })
+        )}
+      </scrollbox>
+    </box>
+  );
+});
+
+// =========================================================================
+// 4. Living Pages Drawer (lazy list + New private page — NO hard-coded hex!)
+// =========================================================================
+
+export interface PageListItemSummary {
+  pageId: string;
+  title: string;
+  visibility: "thread" | "private";
+  seq: number;
+  updatedAt: string;
+  archived?: boolean;
+  openReviewCount?: number;
+  stalledAskCount?: number;
+  unreadCount?: number;
+}
+
+export interface PagesDrawerProps {
+  width: number;
+  height: number;
+  channelTitle: string;
+  pages: readonly PageListItemSummary[];
+  loading: boolean;
+  error?: string | null;
+  selectedIndex: number;
+  focused: boolean;
+  narrowMode: boolean;
+  onOpenPage: (pageId: string) => void;
+  onNewPrivatePage: () => void;
+  onClose: () => void;
+}
+
+export const PagesDrawer = memo(function PagesDrawer(props: PagesDrawerProps) {
+  const { width, height, channelTitle, pages, loading, error, selectedIndex, focused, narrowMode } = props;
+  const innerW = Math.max(20, width - 4);
+
+  return (
+    <box flexDirection="column" width={width} height={height} backgroundColor={T.pane}>
+      <box
+        height={1}
+        flexShrink={0}
+        width={width}
+        paddingLeft={2}
+        paddingRight={2}
+        flexDirection="row"
+        justifyContent="space-between"
+      >
+        <text onMouseDown={narrowMode ? props.onClose : undefined}>
+          {narrowMode ? <span fg={T.focus}>‹ {channelTitle}  ·  </span> : null}
+          <span fg={T.ink}>
+            <b>Pages ({pages.length})</b>
+          </span>
+        </text>
+        <box flexDirection="row" gap={2}>
+          <text fg={T.focus} onMouseDown={props.onNewPrivatePage}>
+            n new private
+          </text>
+          <text fg={T.muted} onMouseDown={props.onClose}>
+            Esc close
+          </text>
+        </box>
+      </box>
+      <box height={1} width={width}>
+        <text fg={T.border}>{"─".repeat(width)}</text>
+      </box>
+
+      <scrollbox
+        flexGrow={1}
+        flexShrink={1}
+        flexBasis={0}
+        width={width}
+        backgroundColor={T.pane}
+        viewportCulling={true}
+        verticalScrollbarOptions={nativeScrollbarOptions(T.pane)}
+        paddingTop={1}
+      >
+        {loading ? (
+          <box paddingLeft={2} paddingTop={1}>
+            <text fg={T.muted}>Loading pages…</text>
+          </box>
+        ) : error ? (
+          <box paddingLeft={2} paddingTop={1}>
+            <text fg={T.danger}>{truncateToWidth(error, innerW)}</text>
+          </box>
+        ) : pages.length === 0 ? (
+          <box flexDirection="column" paddingLeft={2} paddingTop={1} gap={1}>
+            <text fg={T.muted}>No Living Pages yet.</text>
+            <text bg={T.focus} fg={T.paper} onMouseDown={props.onNewPrivatePage}>
+              <b> + New private page </b>
+            </text>
+          </box>
+        ) : (
+          pages.map((p, idx) => {
+            const isSel = focused && idx === selectedIndex;
+            const reviews = p.openReviewCount ?? 0;
+            const stalled = p.stalledAskCount ?? 0;
+            return (
+              <box
+                key={p.pageId}
+                flexDirection="column"
+                width={width - 2}
+                marginLeft={1}
+                marginBottom={1}
+                paddingLeft={1}
+                paddingRight={1}
+                backgroundColor={isSel ? T.selection : T.elevated}
+                onMouseDown={() => props.onOpenPage(p.pageId)}
+              >
+                <box height={1} flexDirection="row" justifyContent="space-between">
+                  <text>
+                    <span fg={p.visibility === "private" ? T.focus : T.working}>
+                      {p.visibility === "private" ? "private" : "thread"}
+                    </span>
+                    <span fg={T.ink}>
+                      <b>  {truncateToWidth(p.title, Math.max(10, innerW - 20))}</b>
+                    </span>
+                  </text>
+                  <text fg={T.muted}>{formatSpecTimestamp(p.updatedAt)}</text>
+                </box>
+                <box height={1} flexDirection="row" justifyContent="space-between">
+                  <text>
+                    <span fg={T.muted}>rev {p.seq}</span>
+                    {reviews > 0 ? <span fg={T.warn}> · {reviews} review</span> : null}
+                    {stalled > 0 ? <span fg={T.warn}> · {stalled} ask</span> : null}
+                  </text>
+                  <text fg={T.focus}>Open ↗</text>
                 </box>
               </box>
             );

@@ -115,6 +115,32 @@ export interface PageAuthorityStoreOptions {
     pageId: string,
     event: { type: string; seq: number; docGeneration: number; payload?: unknown },
   ) => void;
+  /** Invoked after durable commit whenever Ask tasks produce PostCommitDispatchIntents. */
+  onDispatchIntents?: (intents: PostCommitDispatchIntent[]) => void;
+}
+
+export interface AskDispatchContext {
+  pageId: string;
+  title: string;
+  seq: number;
+  docGeneration: number;
+  ask: PageAsk;
+  targetBlocks: Array<{
+    blockId: string;
+    type: PageBlock["type"];
+    version: number;
+    excerpt: string;
+  }>;
+  targetTable?: {
+    blockId: string;
+    tableId: string;
+    title?: string;
+    columns: Array<{ colId: string; name: string; type: TableColumnType; options?: string[] }>;
+    rows: Array<{
+      rowId: string;
+      cells: Record<string, { value: unknown; version: number }>;
+    }>;
+  };
 }
 
 export interface PageApplyInternalOptions {
@@ -777,6 +803,7 @@ export class PageAuthorityStore {
   private readonly logFn?: PageAuthorityStoreOptions["log"];
   private readonly onMemberRevokedCb?: PageAuthorityStoreOptions["onMemberRevoked"];
   private readonly onPageEventCb?: PageAuthorityStoreOptions["onPageEvent"];
+  private readonly onDispatchIntentsCb?: PageAuthorityStoreOptions["onDispatchIntents"];
 
   private readonly threadBindings = new Map<string, string>(); // bindingKey -> pageId
   private readonly standingAdmissions = new Map<string, StandingTeamAdmission>(); // teamId -> admission
@@ -791,6 +818,7 @@ export class PageAuthorityStore {
   private readonly pageEventListeners = new Set<
     (pageId: string, event: { type: string; seq: number; docGeneration: number; payload?: unknown }) => void
   >();
+  private readonly dispatchIntentListeners = new Set<(intents: PostCommitDispatchIntent[]) => void>();
   private indexDiskSig: string | null = null;
   private readonly pageDiskSigs = new Map<string, string>();
 
@@ -806,6 +834,7 @@ export class PageAuthorityStore {
     this.logFn = options?.log;
     this.onMemberRevokedCb = options?.onMemberRevoked;
     this.onPageEventCb = options?.onPageEvent;
+    this.onDispatchIntentsCb = options?.onDispatchIntents;
 
     mkdirSync(this.pagesDir, { recursive: true });
     mkdirSync(this.assetsDir, { recursive: true });
@@ -832,6 +861,28 @@ export class PageAuthorityStore {
   ): () => void {
     this.pageEventListeners.add(listener);
     return () => this.pageEventListeners.delete(listener);
+  }
+
+  onDispatchIntents(listener: (intents: PostCommitDispatchIntent[]) => void): () => void {
+    this.dispatchIntentListeners.add(listener);
+    return () => this.dispatchIntentListeners.delete(listener);
+  }
+
+  private emitDispatchIntents(intents: PostCommitDispatchIntent[]): void {
+    if (intents.length === 0) return;
+    const cloned = deepClone(intents);
+    try {
+      this.onDispatchIntentsCb?.(cloned);
+    } catch {
+      // isolate listener errors
+    }
+    for (const cb of this.dispatchIntentListeners) {
+      try {
+        cb(deepClone(intents));
+      } catch {
+        // isolate listener errors
+      }
+    }
   }
 
   private emitMemberRevoked(pageId: string, actorId: string): void {
@@ -1482,7 +1533,12 @@ export class PageAuthorityStore {
           role: m.role,
           ...(m.harness ? { harness: m.harness } : {}),
         })),
-        page: this.buildReadResult(existing, { includeBlocks: true, includeProposals: true }),
+        page: this.buildReadResult(existing, {
+          includeBlocks: true,
+          includeProposals: true,
+          includeComments: true,
+          includeAsks: true,
+        }),
       };
     }
 
@@ -1515,6 +1571,36 @@ export class PageAuthorityStore {
         ...(m.harness ? { harness: m.harness } : {}),
       })),
     };
+  }
+
+  /**
+   * Explicitly materializes a 1:1 thread page on human/editor request (idempotent if already materialized).
+   */
+  async materializeThreadPage(
+    actor: PageActor,
+    binding: ThreadBinding,
+  ): Promise<ThreadPageResolution> {
+    this.assertNotWorkHelper(actor);
+    const key = threadBindingKey(binding);
+    const pageId = this.threadBindings.get(key) ?? deterministicThreadPageId(binding);
+    await this.withPageLock(pageId, () => {
+      this.refreshFromDiskIfChanged();
+      if (this.pages.has(pageId)) {
+        const existing = this.pages.get(pageId)!;
+        this.assertAccess(actor, existing, "read");
+        return;
+      }
+      const { draft, draftYDoc } = this.buildInitialThreadPageDraft(actor, binding);
+      this.commitPageTransaction(draft, draftYDoc, { newThreadBinding: binding });
+      this.opLog("page.materialized", "ok", { pageId: draft.pageId, actorId: actor.actorId });
+      this.emitPageEvent(draft.pageId, {
+        type: "page.materialized",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { actorId: actor.actorId },
+      });
+    });
+    return this.resolveThreadPage(actor, binding);
   }
 
   /**
@@ -1817,6 +1903,18 @@ export class PageAuthorityStore {
       this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       this.opLog("invite.revoked", "ok", { pageId, actorId: actor.actorId });
     });
+  }
+
+  lookupInviteByToken(token: string): { pageId: string; invite: PageInvite } | null {
+    this.refreshFromDiskIfChanged();
+    for (const [pid, page] of this.pages.entries()) {
+      for (const inv of Object.values(page.invites)) {
+        if (inv.token === token) {
+          return { pageId: pid, invite: deepClone(inv) };
+        }
+      }
+    }
+    return null;
   }
 
   async redeemInvite(
@@ -2962,6 +3060,143 @@ export class PageAuthorityStore {
     });
   }
 
+  /**
+   * Atomically applies a rectangular spreadsheet paste or single-step atomic Undo patch on a table.
+   * Supports inserting rows, updating cell values, and deleting rows (for paste undo) in one transaction.
+   */
+  async humanBatchTablePatch(
+    actor: PageActor,
+    pageId: string,
+    tableId: string,
+    patch: {
+      upsertRows?: Array<{ rowId?: string; cells: Record<string, unknown>; afterRowId?: string | null }>;
+      updateCells?: Array<{ rowId: string; colId: string; value: unknown }>;
+      deleteRowIds?: string[];
+      summary?: string;
+    },
+  ): Promise<{ seq: number; insertedRowIds: string[]; updatedCells: number; table: TableData }> {
+    return this.withPageLock(pageId, () => {
+      const page = this.requirePage(pageId);
+      this.assertAccess(actor, page, "human_edit");
+      this.assertNotArchived(page);
+      const draft = deepClone(page);
+      const tableBlock = this.requireTableBlock(draft, tableId);
+      const now = this.nowIso();
+      const colById = new Map(tableBlock.table.columns.map((c) => [c.colId, c]));
+      const insertedRowIds: string[] = [];
+      let updatedCells = 0;
+
+      if (patch.deleteRowIds && patch.deleteRowIds.length > 0) {
+        const toDel = new Set(patch.deleteRowIds);
+        for (const rid of toDel) {
+          delete tableBlock.table.rows[rid];
+        }
+        tableBlock.table.rowOrder = tableBlock.table.rowOrder.filter((id) => !toDel.has(id));
+      }
+
+      if (patch.upsertRows && patch.upsertRows.length > 0) {
+        for (const spec of patch.upsertRows) {
+          const rowId = spec.rowId?.trim() || `row_${randomUUID().slice(0, 10)}`;
+          const cells: Record<string, TableCell> = {};
+          for (const col of tableBlock.table.columns) {
+            const rawVal = spec.cells[col.colId];
+            if (rawVal !== undefined) {
+              if (!validateCellValueForType(rawVal, col.type, col.options)) {
+                throw new PageAuthorityError(
+                  "invalid_cell_value",
+                  `Value is incompatible with column "${col.name}" (${col.type}).`,
+                  400,
+                );
+              }
+              cells[col.colId] = {
+                value: rawVal,
+                version: 1,
+                updatedAt: now,
+                updatedBy: actor.actorId,
+              };
+            }
+          }
+          const isNew = !tableBlock.table.rows[rowId];
+          tableBlock.table.rows[rowId] = {
+            rowId,
+            cells,
+            createdAt: now,
+            createdBy: actor.actorId,
+            updatedAt: now,
+            updatedBy: actor.actorId,
+          };
+          if (isNew) {
+            insertedRowIds.push(rowId);
+            if (spec.afterRowId !== undefined) {
+              if (spec.afterRowId === null) {
+                tableBlock.table.rowOrder.unshift(rowId);
+              } else {
+                const idx = tableBlock.table.rowOrder.indexOf(spec.afterRowId);
+                if (idx >= 0) tableBlock.table.rowOrder.splice(idx + 1, 0, rowId);
+                else tableBlock.table.rowOrder.push(rowId);
+              }
+            } else {
+              tableBlock.table.rowOrder.push(rowId);
+            }
+          }
+        }
+      }
+
+      if (patch.updateCells && patch.updateCells.length > 0) {
+        for (const edit of patch.updateCells) {
+          const row = tableBlock.table.rows[edit.rowId];
+          const col = colById.get(edit.colId);
+          if (!row || !col) continue;
+          if (!validateCellValueForType(edit.value, col.type, col.options)) {
+            throw new PageAuthorityError(
+              "invalid_cell_value",
+              `Value is incompatible with column "${col.name}" (${col.type}).`,
+              400,
+            );
+          }
+          const prev = row.cells[edit.colId];
+          row.cells[edit.colId] = {
+            value: edit.value,
+            version: (prev?.version ?? 0) + 1,
+            updatedAt: now,
+            updatedBy: actor.actorId,
+          };
+          row.updatedAt = now;
+          row.updatedBy = actor.actorId;
+          updatedCells += 1;
+        }
+      }
+
+      tableBlock.version += 1;
+      tableBlock.updatedAt = now;
+      tableBlock.updatedBy = actor.actorId;
+      draft.updatedAt = now;
+      draft.lastHumanEditAt = now;
+      this.appendChange(draft, {
+        kind: "human_edit",
+        actorId: actor.actorId,
+        actorHandle: actor.handle,
+        blockId: tableBlock.blockId,
+        summary: patch.summary ?? `${actor.handle} updated table ${tableBlock.table.title ?? tableId}`,
+      });
+      const draftDoc = cloneYDoc(this.ensureYDoc(pageId, page));
+      writeStateToYDoc(draftDoc, draft);
+      this.commitPageTransaction(draft, draftDoc);
+      this.emitPageEvent(pageId, {
+        type: "table.patched",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { tableId, actorId: actor.actorId },
+      });
+      return {
+        seq: draft.seq,
+        insertedRowIds,
+        updatedCells,
+        table: deepClone(tableBlock.table),
+      };
+    });
+  }
+
   async humanChangeTableColumnType(
     actor: PageActor,
     pageId: string,
@@ -3332,6 +3567,9 @@ export class PageAuthorityStore {
         docGeneration: draft.docGeneration,
         payload: { opId: req.opId, actorId: actor.actorId },
       });
+      if (receipt.dispatchIntents.length > 0) {
+        this.emitDispatchIntents(receipt.dispatchIntents);
+      }
       return receipt;
     });
   }
@@ -4580,6 +4818,12 @@ export class PageAuthorityStore {
         summary: `${actor.handle} resolved a comment thread`,
       });
       this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
+      this.emitPageEvent(pageId, {
+        type: "comment.updated",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { commentThreadId, status: "resolved" },
+      });
       return deepClone(thread);
     });
   }
@@ -4609,6 +4853,12 @@ export class PageAuthorityStore {
         summary: `${actor.handle} reopened a comment thread`,
       });
       this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
+      this.emitPageEvent(pageId, {
+        type: "comment.updated",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { commentThreadId, status: "open" },
+      });
       return deepClone(thread);
     });
   }
@@ -4634,6 +4884,12 @@ export class PageAuthorityStore {
       task.endedWithoutAnswer = false;
       task.updatedAt = now;
       this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
+      this.emitPageEvent(pageId, {
+        type: "ask.task_updated",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { taskId: task.taskId, askId: task.askId, status: task.status },
+      });
       return deepClone(task);
     });
   }
@@ -4665,6 +4921,12 @@ export class PageAuthorityStore {
       task.disconnected = true;
       task.updatedAt = this.nowIso();
       this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
+      this.emitPageEvent(pageId, {
+        type: "ask.task_updated",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { taskId: task.taskId, askId: task.askId, status: task.status, disconnected: true },
+      });
       return deepClone(task);
     });
   }
@@ -4691,6 +4953,17 @@ export class PageAuthorityStore {
       task.failureReason = reason ?? "Ended without an answer";
       task.updatedAt = this.nowIso();
       this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
+      this.emitPageEvent(pageId, {
+        type: "ask.task_updated",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: {
+          taskId: task.taskId,
+          askId: task.askId,
+          status: task.status,
+          failureReason: task.failureReason,
+        },
+      });
       return deepClone(task);
     });
   }
@@ -4720,6 +4993,12 @@ export class PageAuthorityStore {
         summary: `${actor.handle} cancelled Ask for ${task.recipientHandle}`,
       });
       this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
+      this.emitPageEvent(pageId, {
+        type: "ask.task_updated",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { taskId: task.taskId, askId: task.askId, status: task.status },
+      });
       return deepClone(task);
     });
   }
@@ -4753,19 +5032,105 @@ export class PageAuthorityStore {
       task.updatedAt = now;
       this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
       this.opLog("ask_task.retried", "ok", { pageId, actorId: actor.actorId });
+      const dispatchIntent: PostCommitDispatchIntent = {
+        taskId: task.taskId,
+        askId: task.askId,
+        pageId,
+        recipientId: task.recipientId,
+        recipientHandle: task.recipientHandle,
+        attemptId: freshAttemptId,
+        instruction: ask.instruction,
+      };
+      this.emitPageEvent(pageId, {
+        type: "ask.retried",
+        seq: draft.seq,
+        docGeneration: draft.docGeneration,
+        payload: { taskId: task.taskId, askId: task.askId, attemptId: freshAttemptId },
+      });
+      this.emitDispatchIntents([dispatchIntent]);
       return {
         task: deepClone(task),
-        dispatchIntent: {
-          taskId: task.taskId,
-          askId: task.askId,
-          pageId,
-          recipientId: task.recipientId,
-          recipientHandle: task.recipientHandle,
-          attemptId: freshAttemptId,
-          instruction: ask.instruction,
-        },
+        dispatchIntent,
       };
     });
+  }
+
+  /**
+   * Builds a self-contained pre-seeded context excerpt for waking an admitted agent on a Page Ask.
+   */
+  getAskDispatchContext(pageId: string, askId: string): AskDispatchContext | null {
+    this.refreshFromDiskIfChanged();
+    const page = this.pages.get(pageId);
+    if (!page) return null;
+    const ask = page.asks[askId];
+    if (!ask) return null;
+
+    const targetBlocks: AskDispatchContext["targetBlocks"] = [];
+    if (ask.blockId) {
+      const blk = page.blocks.find((b) => b.blockId === ask.blockId);
+      if (blk) {
+        targetBlocks.push({
+          blockId: blk.blockId,
+          type: blk.type,
+          version: blk.version,
+          excerpt: extractBlockText(blk).slice(0, 1200),
+        });
+      }
+    } else if (!ask.tableId) {
+      for (const blk of page.blocks.slice(0, 6)) {
+        targetBlocks.push({
+          blockId: blk.blockId,
+          type: blk.type,
+          version: blk.version,
+          excerpt: extractBlockText(blk).slice(0, 400),
+        });
+      }
+    }
+
+    let targetTable: AskDispatchContext["targetTable"];
+    if (ask.tableId) {
+      const tblBlk = page.blocks.find(
+        (b): b is TableBlock => b.type === "table" && b.table.tableId === ask.tableId,
+      );
+      if (tblBlk) {
+        const rowIds =
+          ask.targetRowIds && ask.targetRowIds.length > 0
+            ? ask.targetRowIds
+            : tblBlk.table.rowOrder.slice(0, 20);
+        const rows: NonNullable<AskDispatchContext["targetTable"]>["rows"] = [];
+        for (const rid of rowIds) {
+          const row = tblBlk.table.rows[rid];
+          if (!row) continue;
+          const cells: Record<string, { value: unknown; version: number }> = {};
+          for (const [cid, cell] of Object.entries(row.cells)) {
+            cells[cid] = { value: cell.value, version: cell.version };
+          }
+          rows.push({ rowId: row.rowId, cells });
+        }
+        targetTable = {
+          blockId: tblBlk.blockId,
+          tableId: tblBlk.table.tableId,
+          ...(tblBlk.table.title ? { title: tblBlk.table.title } : {}),
+          columns: tblBlk.table.columns.map((c) => ({
+            colId: c.colId,
+            name: c.name,
+            type: c.type,
+            ...(c.options ? { options: [...c.options] } : {}),
+          })),
+          rows,
+        };
+      }
+    }
+
+    return {
+      pageId: page.pageId,
+      title: page.title,
+      seq: page.seq,
+      docGeneration: page.docGeneration,
+      ask: deepClone(ask),
+      targetBlocks,
+      ...(targetTable ? { targetTable } : {}),
+    };
   }
 
   getAskTaskDisplayState(

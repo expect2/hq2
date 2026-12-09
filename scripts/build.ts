@@ -61,6 +61,21 @@ await esbuild.build({
   external: ["quickjs-emscripten"],
 });
 
+// 2c. Build Living Pages collaborative web editor bundle (dist/page-web.js + dist/page-web.css)
+await esbuild.build({
+  entryPoints: [resolve(rootDir, "src/pages/web/main.tsx")],
+  outfile: resolve(distDir, "page-web.js"),
+  bundle: true,
+  platform: "browser",
+  format: "esm",
+  target: "es2022",
+  jsx: "automatic",
+  jsxImportSource: "react",
+  define: {
+    "process.env.NODE_ENV": '"production"',
+  },
+});
+
 // 3. Build CLI/TUI entry bundle (externals for native OpenTUI/React/esbuild)
 await esbuild.build({
   entryPoints: [resolve(rootDir, "src/cli/index.ts")],
@@ -93,4 +108,6 @@ try {
   // ignore
 }
 
-console.log("Built dist/hq2d.mjs, dist/plugin-runner.mjs, dist/page-codemode-worker.mjs, dist/cli.mjs");
+console.log(
+  "Built dist/hq2d.mjs, dist/plugin-runner.mjs, dist/page-codemode-worker.mjs, dist/page-web.js, dist/page-web.css, dist/cli.mjs",
+);

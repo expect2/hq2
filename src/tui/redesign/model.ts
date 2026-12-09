@@ -50,7 +50,8 @@ export type SidePanelState =
   | null
   | { kind: "thread"; threadId: string }
   | { kind: "agents" }
-  | { kind: "artifacts" };
+  | { kind: "artifacts" }
+  | { kind: "pages" };
 
 export type FocusRegion = "sidebar" | "main" | "panel" | "composer" | "panel-composer";
 
@@ -87,7 +88,7 @@ export function computeResponsiveLayout(
   rows: number,
   hasPanel: boolean,
   sidebarRevealed: boolean,
-  panelKind?: "thread" | "agents" | "artifacts",
+  panelKind?: "thread" | "agents" | "artifacts" | "pages",
   zoomedPane?: "main" | "panel" | null,
   splitThreadWithMain = false,
 ): ResponsiveLayout {

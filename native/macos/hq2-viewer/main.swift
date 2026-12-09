@@ -79,6 +79,9 @@ let pageScriptSource = #"""
     }, 0);
   }, true);
   const hasUnsavedInput = () => {
+    if (typeof window.__hq2Dirty === "function") {
+      try { return Boolean(window.__hq2Dirty()); } catch (_) {}
+    }
     for (const el of document.querySelectorAll("textarea, input")) {
       if (!isTextField(el) || el.disabled || el.readOnly) continue;
       if (el.value.trim() !== "" && el.value !== el.defaultValue) return true;
