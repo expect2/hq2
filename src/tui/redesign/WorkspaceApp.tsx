@@ -1977,6 +1977,13 @@ export function WorkspaceApp({
     return [];
   }, [activeTeam, activeGroup, activeSolo, snapshot.sessions, snapshot.assistant?.session]);
 
+  const activeSlackAssignments = useMemo(() => {
+    const all = snapshot.localSlackAssignments ?? [];
+    if (all.length === 0) return [];
+    const memberIds = new Set(activeMembers.map((m) => m.id));
+    return memberIds.size > 0 ? all.filter((a) => memberIds.has(a.targetSessionId)) : all;
+  }, [snapshot.localSlackAssignments, activeMembers]);
+
   const disconnectedHosts = useMemo(
     () => collectDisconnectedHosts(snapshot.hosts),
     [snapshot.hosts],
@@ -7456,10 +7463,22 @@ export function WorkspaceApp({
       }
 
       if (sidePanel.kind === "agents") {
-        const count = 1 + activeMembers.length + activeTeamHelpers.length;
-        const selectedMember = panelIdx > 0 && panelIdx <= activeMembers.length ? activeMembers[panelIdx - 1] : undefined;
+        const count =
+          1 + activeMembers.length + activeTeamHelpers.length + activeSlackAssignments.length;
+        const selectedMember =
+          panelIdx > 0 && panelIdx <= activeMembers.length
+            ? activeMembers[panelIdx - 1]
+            : undefined;
+        const helperStart = 1 + activeMembers.length;
+        const helperEnd = helperStart + activeTeamHelpers.length;
         const selectedHelper =
-          panelIdx > activeMembers.length ? activeTeamHelpers[panelIdx - 1 - activeMembers.length] : undefined;
+          panelIdx >= helperStart && panelIdx < helperEnd
+            ? activeTeamHelpers[panelIdx - helperStart]
+            : undefined;
+        const selectedSlackAssignment =
+          panelIdx >= helperEnd
+            ? activeSlackAssignments[panelIdx - helperEnd]
+            : undefined;
         const isDesignatedNotCovering = Boolean(
           selectedMember &&
             activePointPersonDetails?.designated?.id === selectedMember.id &&
@@ -7494,6 +7513,12 @@ export function WorkspaceApp({
           key.preventDefault();
           if (panelIdx === 0) {
             void handleOpenPanes();
+          } else if (selectedSlackAssignment) {
+            backend.openUrlInBrowser?.(selectedSlackAssignment.deepLink);
+            pushToast(
+              "info",
+              `Opened private Slack assignment (${selectedSlackAssignment.slackChannelLabel ?? selectedSlackAssignment.slackChannelId}) in browser.`,
+            );
           } else if (selectedHelper) {
             handleOpenSession(selectedHelper.id);
           } else if (selectedMember) {
@@ -8285,7 +8310,7 @@ export function WorkspaceApp({
                 helpers={activeTeamHelpers}
                 pendingWorkCleanups={snapshot.pendingWorkCleanups}
                 onReviewWorkCleanup={handleReviewWorkCleanup}
-                slackAssignments={snapshot.localSlackAssignments}
+                slackAssignments={activeSlackAssignments}
                 onOpenSlackLink={(url) => {
                   backend.openUrlInBrowser?.(url);
                   pushToast("info", "Opened private Slack assignment in browser.");

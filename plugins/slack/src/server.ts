@@ -2865,7 +2865,16 @@ export function createSlackPluginRuntime(
       const p = (raw ?? {}) as { deliveryId: string };
       return await bridge.reconcilePendingVerdict(String(p?.deliveryId ?? ""), {
         allowRetryIfAbsent: true,
+        forceRetry: true,
       });
+    });
+
+    ctx.registerRpc("slack.verifyAgentDmGrants", async (raw) => {
+      const p = (raw ?? {}) as { agentKey?: string; agentRef?: string; botToken?: string };
+      return await bridge.verifyAgentDmGrants(
+        String(p?.agentKey ?? p?.agentRef ?? ""),
+        typeof p?.botToken === "string" ? p.botToken : undefined,
+      );
     });
 
     ctx.registerRpc("slack.enableAgentDm", async (raw) => {
@@ -2875,6 +2884,7 @@ export function createSlackPluginRuntime(
         botToken?: string;
         redirectUrls?: string[];
         skipManifestUpdate?: boolean;
+        verifiedDmScopes?: boolean;
       };
       const updated = await bridge.enableAgentDm({
         agentRef: String(p.agentRef ?? ""),
@@ -2882,6 +2892,7 @@ export function createSlackPluginRuntime(
         botToken: typeof p.botToken === "string" ? p.botToken : undefined,
         redirectUrls: Array.isArray(p.redirectUrls) ? p.redirectUrls : undefined,
         skipManifestUpdate: Boolean(p.skipManifestUpdate),
+        verifiedDmScopes: Boolean(p.verifiedDmScopes),
       });
       await syncSocketConnection();
       return updated;

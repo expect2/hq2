@@ -487,6 +487,7 @@ export interface SlackPluginHostContext {
       threadId?: string;
       channel?: string;
       assignmentId?: string;
+      sourceMessageId?: string;
       isHuman?: boolean;
     },
   ): Promise<void>;

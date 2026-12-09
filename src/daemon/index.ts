@@ -1,6 +1,6 @@
 import { findSessionTarget } from "../shared/session-target.js";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -444,6 +444,12 @@ export class Hq2Daemon {
   /** Operator-local privacy-safe private Slack assignment summaries keyed by owning pluginId (never leaked to Board/remotes). */
   private readonly localPluginAssignments = new Map<string, LocalSlackAssignmentSummary[]>();
   /**
+   * Daemon-local private prompt bodies for queued private Slack assignments keyed by
+   * `${sessionId}\0${sourceMessageId}`. NEVER serialized into `session.queuedWakeups`,
+   * `session.updated`, `state.json`, or `DaemonSnapshot`!
+   */
+  private readonly privateWakeupPrompts = new Map<string, string>();
+  /**
    * Delivery claims keyed by `${sessionId}\0${boardMessageId}` so concurrent Board polling
    * (`dispatchBoardWakeupBatch`) and direct send receipt delivery (`deliverAgentChannelReply`)
    * never enqueue or deliver the same Board message to the same recipient twice (astra 944).
@@ -700,20 +706,49 @@ export class Hq2Daemon {
           const channel =
             options?.channel?.trim() ||
             (assignmentId ? "slack-private" : "plugin");
-          await this.sendWakeupToSession(
+          const isPrivate = Boolean(assignmentId || this.isPrivateAssignmentThreadId(threadId));
+          const sourceMessageId =
+            options?.sourceMessageId?.trim() ||
+            (isPrivate
+              ? `${threadId}:${createHash("sha256").update(message).digest("hex").slice(0, 16)}`
+              : undefined);
+          const promptKey =
+            isPrivate && sourceMessageId ? `${sessionId}\0${sourceMessageId}` : undefined;
+          if (promptKey) {
+            this.privateWakeupPrompts.set(promptKey, message);
+          }
+
+          const res = await this.sendWakeupToSession(
             sessionId,
             {
               id: randomUUID(),
               threadId,
               channel,
               reason: "plugin",
-              summary: message,
+              // NEVER store private prompt text inside WakeupEvent (which is persisted & broadcast in session.updated/DaemonSnapshot!)
+              summary: isPrivate
+                ? `[Private Slack assignment ${assignmentId ?? threadId}]`
+                : message,
+              ...(sourceMessageId ? { messageId: sourceMessageId } : {}),
               ...(options?.isHuman ? { isHuman: true } : {}),
               ...(assignmentId ? { assignmentId, noBoardCoalesce: true } : {}),
               receivedAt: new Date().toISOString(),
             },
             message,
           );
+          const accepted = Boolean(
+            res.delivered || res.queued || res.steered || res.alreadyClaimed,
+          );
+          if (!accepted) {
+            if (promptKey) this.privateWakeupPrompts.delete(promptKey);
+            throw new Error(
+              res.error ||
+                `Daemon could not accept wakeup for session "${sessionId}" (session unavailable or stopped).`,
+            );
+          }
+          if (promptKey && res.delivered) {
+            this.privateWakeupPrompts.delete(promptKey);
+          }
         },
         publishLocalAssignments: (pluginId, assignments) => {
           if (assignments.length === 0) {
@@ -984,6 +1019,17 @@ export class Hq2Daemon {
           }
         },
         takePendingThreadNotes: (sessionId) => this.takePendingThreadNotes(sessionId),
+        onPrivateTurnCompleted: (sessionId) => {
+          const s = this.state.sessions.find((x) => x.id === sessionId);
+          if (
+            s &&
+            s.desiredState === "running" &&
+            s.queuedWakeups.length > 0 &&
+            !this.flushTimers.has(s.id)
+          ) {
+            this.scheduleWakeupFlush(s.id);
+          }
+        },
         isQuotaPaused: (sessionId) => this.isSessionQuotaPaused(sessionId),
         onQuotaSignal: (sessionId, signal, ctx) => {
           void this.handleSessionQuotaSignal(sessionId, signal, ctx);
@@ -10896,6 +10942,20 @@ export class Hq2Daemon {
     return { ok: true };
   }
 
+  private isPrivateAssignmentThreadId(threadId?: string): boolean {
+    const clean = threadId?.trim().toLowerCase() ?? "";
+    return clean.startsWith("slack-private:") || clean.startsWith("slack-dm:");
+  }
+
+  private isPrivateAssignmentWakeup(event?: Pick<WakeupEvent, "assignmentId" | "noBoardCoalesce" | "threadId">): boolean {
+    if (!event) return false;
+    return Boolean(
+      event.assignmentId?.trim() ||
+        event.noBoardCoalesce === true ||
+        this.isPrivateAssignmentThreadId(event.threadId),
+    );
+  }
+
   private claimWakeupEventDelivery(
     sessionId: string,
     event: WakeupEvent,
@@ -10921,6 +10981,17 @@ export class Hq2Daemon {
       return { claimedKeys: [], effectiveEvent: event };
     }
 
+    const liveSession = this.state.sessions.find((s) => s.id === sessionId);
+    const queuedMessageIds = new Set<string>();
+    if (liveSession) {
+      for (const w of liveSession.queuedWakeups) {
+        if (w.messageId?.trim()) queuedMessageIds.add(w.messageId.trim());
+        for (const m of w.messages ?? []) {
+          if (m.id?.trim()) queuedMessageIds.add(m.id.trim());
+        }
+      }
+    }
+
     const claimedKeys: string[] = [];
     const unclaimedIds = new Set<string>();
     let priorStatus: "delivering" | "delivered" | "queued" | undefined;
@@ -10929,6 +11000,11 @@ export class Hq2Daemon {
       const existing = this.claimedBoardDeliveries.get(key);
       if (existing) {
         if (!priorStatus || existing === "delivered") priorStatus = existing;
+        continue;
+      }
+      if (queuedMessageIds.has(msgId)) {
+        this.claimedBoardDeliveries.set(key, "queued");
+        if (!priorStatus) priorStatus = "queued";
         continue;
       }
       this.claimedBoardDeliveries.set(key, "delivering");
@@ -10996,6 +11072,7 @@ export class Hq2Daemon {
    * `event.threadId`, not waiting on permission/input, not quota-paused, and driver supports native steer.
    */
   private canSteerSessionForWakeup(session: AgentSession, event: WakeupEvent): boolean {
+    if (this.isPrivateAssignmentWakeup(event)) return false;
     if (event.isHuman !== true) return false;
     if (session.runtimeMode !== "protocol") return false;
     if (session.status !== "working") return false;
@@ -11408,6 +11485,7 @@ export class Hq2Daemon {
         return { delivered: false, queued: false };
       }
 
+      const isPrivateWake = this.isPrivateAssignmentWakeup(effectiveEvent);
       const cleanChannel = effectiveEvent.channel.trim().replace(/^#/, "") || undefined;
       const cleanThreadId = effectiveEvent.threadId.trim() || undefined;
       const activeThreadIds = cleanThreadId ? [cleanThreadId] : undefined;
@@ -11431,6 +11509,32 @@ export class Hq2Daemon {
           : undefined;
 
       if (inProtocol) {
+        if (isPrivateWake && effectiveEvent.assignmentId) {
+          // Isolated private Slack assignment: own native conversation, driver & transcript store!
+          // NEVER overwrite session.activeBoardThreadId/Channel/statusDetail or leak prompt text!
+          const privRes = await this.protocolManager.sendPrivateAssignmentMessage(
+            session,
+            effectiveEvent.assignmentId,
+            promptText,
+            beforePromptWriteOpts,
+          );
+          if (privRes.dispatchOutcome === "uncertain") {
+            this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+            this.saveState();
+            return { delivered: false, queued: false, uncertain: true };
+          }
+          if (
+            (privRes.dispatchOutcome === "pre_prompt_failed" || privRes.accepted === false) &&
+            !privRes.queued
+          ) {
+            this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+            this.saveState();
+            return { delivered: false, steered: false, queued: false };
+          }
+          this.markClaimedBoardDeliveries(claim.claimedKeys, privRes.queued ? "queued" : "delivered");
+          this.saveState();
+          return { delivered: !privRes.queued, queued: privRes.queued };
+        }
         const prevDetail = session.statusDetail;
         const prevThreadId = session.activeBoardThreadId;
         const prevThreadIds = session.activeBoardThreadIds;
@@ -11478,6 +11582,30 @@ export class Hq2Daemon {
       }
 
       if (this.supportsProtocol(session.harness) && session.harnessSessionId) {
+        if (isPrivateWake && effectiveEvent.assignmentId) {
+          const privRes = await this.protocolManager.sendPrivateAssignmentMessage(
+            session,
+            effectiveEvent.assignmentId,
+            promptText,
+            beforePromptWriteOpts,
+          );
+          if (privRes.dispatchOutcome === "uncertain") {
+            this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+            this.saveState();
+            return { delivered: false, queued: false, uncertain: true };
+          }
+          if (
+            (privRes.dispatchOutcome === "pre_prompt_failed" || privRes.accepted === false) &&
+            !privRes.queued
+          ) {
+            this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+            this.saveState();
+            return { delivered: false, steered: false, queued: false };
+          }
+          this.markClaimedBoardDeliveries(claim.claimedKeys, privRes.queued ? "queued" : "delivered");
+          this.saveState();
+          return { delivered: !privRes.queued, queued: privRes.queued };
+        }
         await this.tmux.killSession(session.tmuxSession);
         session.runtimeMode = "protocol";
         session.statusDetail = `Wakeup: ${effectiveEvent.threadId}`;
@@ -11550,10 +11678,12 @@ export class Hq2Daemon {
       }
       this.markRoleWakeupDispatched(session.id, effectiveEvent);
       session.status = "working";
-      session.statusDetail = `Wakeup: ${effectiveEvent.threadId}`;
-      session.activeBoardThreadId = cleanThreadId;
-      session.activeBoardThreadIds = activeThreadIds;
-      session.activeBoardChannel = cleanChannel;
+      if (!isPrivateWake) {
+        session.statusDetail = `Wakeup: ${effectiveEvent.threadId}`;
+        session.activeBoardThreadId = cleanThreadId;
+        session.activeBoardThreadIds = activeThreadIds;
+        session.activeBoardChannel = cleanChannel;
+      }
       session.lastActivityAt = new Date().toISOString();
       recordBoardWakeupObserved();
       this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
@@ -12808,10 +12938,16 @@ export class Hq2Daemon {
   private getActiveWorkThreadIds(session?: AgentSession): string[] {
     if (!session) return [];
     if (Array.isArray(session.activeBoardThreadIds) && session.activeBoardThreadIds.length > 0) {
-      return [...new Set(session.activeBoardThreadIds.map((id) => id.trim()).filter(Boolean))];
+      return [
+        ...new Set(
+          session.activeBoardThreadIds
+            .map((id) => id.trim())
+            .filter((id) => Boolean(id) && !this.isPrivateAssignmentThreadId(id)),
+        ),
+      ];
     }
     const single = session.activeBoardThreadId?.trim();
-    return single ? [single] : [];
+    return single && !this.isPrivateAssignmentThreadId(single) ? [single] : [];
   }
 
   private formatAddressedReplyText(text: string, recipient: AgentSession): string {
@@ -15144,7 +15280,11 @@ export class Hq2Daemon {
     const flagSuffix = boardFlags?.trim() ? ` ${boardFlags.trim()}` : "";
     const hashed = (channel: string) => (channel.startsWith("#") ? channel : `#${channel}`);
     const only = wakeups[0]!;
-    if (wakeups.length === 1 && (only.assignmentId || only.noBoardCoalesce)) {
+    if (wakeups.length === 1 && this.isPrivateAssignmentWakeup(only)) {
+      if (only.messageId) {
+        const stored = this.privateWakeupPrompts.get(`${session.id}\0${only.messageId}`);
+        if (stored) return stored;
+      }
       return only.summary;
     }
     if (wakeups.length === 1 && (only.count ?? 1) === 1) {
@@ -15497,8 +15637,12 @@ export class Hq2Daemon {
       return null;
     }
 
+    const isPrivateBatch = Boolean(
+      batch.length === 1 && lastTaken && this.isPrivateAssignmentWakeup(lastTaken),
+    );
     return {
       text,
+      ...(isPrivateBatch && lastTaken?.assignmentId ? { assignmentId: lastTaken.assignmentId } : {}),
       beforeWrite: () => {
         this.markRoleWakeupsSubmitting(session.id, batch);
       },
@@ -15506,6 +15650,9 @@ export class Hq2Daemon {
         try {
           this.retireFlushedWakeupBatch(session, batch);
           for (const w of batch) {
+            if (w.messageId && this.isPrivateAssignmentWakeup(w)) {
+              this.privateWakeupPrompts.delete(`${session.id}\0${w.messageId}`);
+            }
             this.markRoleWakeupDispatched(session.id, w, status);
             if (w.addressedToRole) {
               const ids: string[] = [wakeupOutboxKey(w)];
@@ -15515,7 +15662,7 @@ export class Hq2Daemon {
               this.teleportCoordinator.recordDeliveredIds(session.id, ids);
             }
           }
-          if (status === "dispatched") {
+          if (status === "dispatched" && !isPrivateBatch) {
             session.statusDetail = `Wakeup (${batch.length})`;
             const distinctThreadIds = [
               ...new Set(batch.map((w) => w.threadId.trim()).filter(Boolean)),
@@ -15612,6 +15759,9 @@ export class Hq2Daemon {
         // `state.json` BEFORE clearing `workspace.json` `roleDelivery` markers.
         this.retireFlushedWakeupBatch(session, batch);
         for (const w of batch) {
+          if (w.messageId && this.isPrivateAssignmentWakeup(w)) {
+            this.privateWakeupPrompts.delete(`${session.id}\0${w.messageId}`);
+          }
           this.markRoleWakeupDispatched(session.id, w, status);
           if (w.addressedToRole) {
             const ids: string[] = [wakeupOutboxKey(w)];
@@ -15625,12 +15775,36 @@ export class Hq2Daemon {
         this.broadcast({ type: "session.updated", session });
       };
 
+      const isPrivateBatch = Boolean(
+        batch.length === 1 && lastBatch && this.isPrivateAssignmentWakeup(lastBatch),
+      );
       const hasRoleWakeups = batch.some((w) => w.addressedToRole && w.roleConversationId);
       const flushSendOpts = hasRoleWakeups
         ? { onBeforePromptWrite: () => this.markRoleWakeupsSubmitting(session.id, batch) }
         : undefined;
 
       if (inProtocol) {
+        if (isPrivateBatch && lastBatch?.assignmentId) {
+          const privRes = await this.protocolManager.sendPrivateAssignmentMessage(
+            session,
+            lastBatch.assignmentId,
+            promptText,
+            flushSendOpts,
+          );
+          if (privRes.dispatchOutcome === "uncertain") {
+            commitFlushedBatch("uncertain");
+            return false;
+          }
+          if (
+            (privRes.dispatchOutcome === "pre_prompt_failed" || privRes.accepted === false) &&
+            !privRes.queued
+          ) {
+            this.saveState();
+            return false;
+          }
+          commitFlushedBatch("dispatched");
+          return true;
+        }
         const prevDetail = session.statusDetail;
         const prevThreadId = session.activeBoardThreadId;
         const prevThreadIds = session.activeBoardThreadIds;
@@ -15674,6 +15848,27 @@ export class Hq2Daemon {
       }
 
       if (this.supportsProtocol(session.harness) && session.harnessSessionId) {
+        if (isPrivateBatch && lastBatch?.assignmentId) {
+          const privRes = await this.protocolManager.sendPrivateAssignmentMessage(
+            session,
+            lastBatch.assignmentId,
+            promptText,
+            flushSendOpts,
+          );
+          if (privRes.dispatchOutcome === "uncertain") {
+            commitFlushedBatch("uncertain");
+            return false;
+          }
+          if (
+            (privRes.dispatchOutcome === "pre_prompt_failed" || privRes.accepted === false) &&
+            !privRes.queued
+          ) {
+            this.saveState();
+            return false;
+          }
+          commitFlushedBatch("dispatched");
+          return true;
+        }
         await this.tmux.killSession(session.tmuxSession);
         session.runtimeMode = "protocol";
         session.statusDetail = `Wakeup (${batch.length})`;
@@ -15737,10 +15932,12 @@ export class Hq2Daemon {
         for (const k of tmuxRoleKeys) this.inFlightRoleSubmittingKeys.delete(k);
       }
       session.status = "working";
-      session.statusDetail = `Wakeup (${batch.length})`;
-      session.activeBoardThreadId = lastBatch?.threadId;
-      session.activeBoardThreadIds = activeThreadIds;
-      session.activeBoardChannel = lastChannel;
+      if (!isPrivateBatch) {
+        session.statusDetail = `Wakeup (${batch.length})`;
+        session.activeBoardThreadId = lastBatch?.threadId;
+        session.activeBoardThreadIds = activeThreadIds;
+        session.activeBoardChannel = lastChannel;
+      }
       session.lastActivityAt = new Date().toISOString();
       commitFlushedBatch("dispatched");
       return true;

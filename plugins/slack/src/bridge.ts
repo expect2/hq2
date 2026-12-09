@@ -120,9 +120,18 @@ export function makePrivateAssignmentId(
 export function buildSlackAssignmentDeepLink(
   workspaceTeamId: string,
   slackChannelId: string,
+  rootThreadTs?: string,
 ): string {
+  const cleanChannel = slackChannelId.trim();
+  const cleanTs = rootThreadTs?.trim();
+  if (cleanChannel && cleanTs) {
+    // Exact Slack thread permalink (`p` + ts without dot) so separate private assignments
+    // in the same channel open their exact distinct thread!
+    const compactTs = cleanTs.replace(".", "");
+    return `https://slack.com/archives/${encodeURIComponent(cleanChannel)}/p${encodeURIComponent(compactTs)}`;
+  }
   const params = new URLSearchParams();
-  params.set("channel", slackChannelId.trim());
+  params.set("channel", cleanChannel);
   if (workspaceTeamId.trim()) {
     params.set("team", workspaceTeamId.trim());
   }
@@ -214,6 +223,7 @@ export function evaluatePrivateAddressingGate(params: {
 
   // Scan plain `@name` mentions (for unlinked channels where Identity App may not be invited yet)
   const mentionedSessionsByName: SlackAgentSessionInfo[] = [];
+  let hasUnknownPlainMention = false;
   const plainMentionRe = /(?:^|[\s(])@([a-z0-9][a-z0-9_-]{0,48})\b/gi;
   while ((m = plainMentionRe.exec(text)) !== null) {
     const handle = m[1]!.toLowerCase();
@@ -240,7 +250,9 @@ export function evaluatePrivateAddressingGate(params: {
       if (!mentionedSessionsByName.some((x) => x.id === sessMatch.id)) {
         mentionedSessionsByName.push(sessMatch);
       }
+      continue;
     }
+    hasUnknownPlainMention = true;
   }
 
   const resolveSessionForIdentity = (
@@ -272,23 +284,31 @@ export function evaluatePrivateAddressingGate(params: {
       resolveSessionForIdentity(assignedIdentity)
     : resolveSessionForIdentity(params.dmAgentIdentity);
 
+  const isIdentityForAssignment = (id: SlackAgentIdentity): boolean => {
+    if (!assignment) return false;
+    if (assignedIdentity && id.agentKey === assignedIdentity.agentKey) return true;
+    if (id.sessionId && id.sessionId === assignment.targetSessionId) return true;
+    if (id.agentName.trim().toLowerCase() === assignment.agentName.trim().toLowerCase()) return true;
+    return false;
+  };
+  const isSessionForAssignment = (s: SlackAgentSessionInfo): boolean => {
+    if (!assignment) return false;
+    return (
+      s.id === assignment.targetSessionId ||
+      s.name.trim().toLowerCase() === assignment.agentName.trim().toLowerCase()
+    );
+  };
+
   const explicitlyMentionsAssignedAgent = Boolean(
-    (assignedIdentity &&
-      mentionedIdentities.some((id) => id.agentKey === assignedIdentity.agentKey)) ||
-      (assignment &&
-        mentionedIdentities.some(
-          (id) =>
-            (id.sessionId && id.sessionId === assignment.targetSessionId) ||
-            id.agentName.trim().toLowerCase() === assignment.agentName.trim().toLowerCase(),
-        )) ||
-      (assignment &&
-        mentionedSessionsByName.some(
-          (s) =>
-            s.id === assignment.targetSessionId ||
-            s.name.trim().toLowerCase() === assignment.agentName.trim().toLowerCase(),
-        )) ||
+    mentionedIdentities.some(isIdentityForAssignment) ||
+      mentionedSessionsByName.some(isSessionForAssignment) ||
       (params.dmAgentIdentity &&
         mentionedIdentities.some((id) => id.agentKey === params.dmAgentIdentity!.agentKey)),
+  );
+  const mentionsOtherAgent = Boolean(
+    assignment &&
+      (mentionedIdentities.some((id) => !isIdentityForAssignment(id)) ||
+        mentionedSessionsByName.some((s) => !isSessionForAssignment(s))),
   );
 
   // Strip mentions of hub + assigned agent to test explicit mute commands
@@ -414,7 +434,11 @@ export function evaluatePrivateAddressingGate(params: {
     return { action: "ignore", reason: "muted" };
   }
 
-  if (hasOtherUserMention) {
+  if (mentionsOtherAgent) {
+    return { action: "ignore", reason: "addressed_other_agent" };
+  }
+
+  if (hasOtherUserMention || hasUnknownPlainMention) {
     return { action: "ignore", reason: "addressed_other_user" };
   }
 
@@ -3199,7 +3223,7 @@ export class SlackChannelBridge {
       ...(a.agentKey ? { agentKey: a.agentKey } : {}),
       agentName: a.agentName,
       status: a.status,
-      deepLink: buildSlackAssignmentDeepLink(a.workspaceTeamId, a.slackChannelId),
+      deepLink: buildSlackAssignmentDeepLink(a.workspaceTeamId, a.slackChannelId, a.rootThreadTs),
       updatedAt: a.updatedAt,
       ...(a.lastDeliveryReceipt?.lastError
         ? { lastError: redactSecretsInText(a.lastDeliveryReceipt.lastError) }
@@ -3649,17 +3673,8 @@ export class SlackChannelBridge {
       : undefined;
     const isDm = assignment.kind === "dm";
 
-    // Pre-reaction gate ALREADY passed and inbox is ALREADY durable on disk!
-    // Now add 👀 reaction (best-effort; never blocks agent wake).
-    const reactionToken = isDm ? agentBotToken : tokens.botToken ?? agentBotToken;
-    if (reactionToken) {
-      await this.api.addReaction(reactionToken, item.slackChannelId, item.ts, "eyes").catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.ctx.log(`Slack 👀 reaction skipped for ${msgKey}: ${redactSecretsInText(msg)}`);
-      });
-    }
-
     // Strict thread-only context read via conversations.replies ONLY (NEVER conversations.history!)
+    // Performed BEFORE waking so definite membership removal (`not_in_channel`, etc.) aborts dispatch!
     const readToken = isDm ? agentBotToken : tokens.botToken ?? agentBotToken;
     let threadLines: string[] = [];
     if (readToken) {
@@ -3687,17 +3702,48 @@ export class SlackChannelBridge {
         }
       } catch (err) {
         if (err instanceof SlackApiError && DEFINITE_DELIVERY_UNAVAILABLE_ERRORS.has(err.slackError)) {
+          const failIso = new Date(this.now()).toISOString();
+          const errMsg = redactSecretsInText(err.message);
           assignment.status = "delivery_unavailable";
-          assignment.updatedAt = new Date(this.now()).toISOString();
+          assignment.lastUndeliveredVerdict = assignment.lastUndeliveredVerdict ?? {
+            deliveryId: "",
+            text: "",
+            createdAt: failIso,
+            reason: errMsg,
+          };
+          assignment.updatedAt = failIso;
+          inboundDeliveries[msgKey] = {
+            ...item,
+            status: "uncertain",
+            updatedAt: failIso,
+          };
           await this.saveConfig();
           await this.syncLocalAssignmentsToHost();
+          return false;
         }
-        // Fall back to triggering message text only if thread read unavailable
+        // Fall back to triggering message text only on transient thread read failure
       }
+    }
+
+    // Re-check current assignment state AFTER the async thread read (e.g. concurrent `channel_left` / `not_in_channel`)
+    const liveAssignment = cfg.privateAssignments?.[assignmentId];
+    if (!liveAssignment || liveAssignment.status === "delivery_unavailable") {
+      return false;
+    }
+
+    // Pre-reaction gate ALREADY passed, membership confirmed, and inbox is ALREADY durable on disk!
+    // Now add 👀 reaction (best-effort; never blocks agent wake).
+    const reactionToken = isDm ? agentBotToken : tokens.botToken ?? agentBotToken;
+    if (reactionToken) {
+      await this.api.addReaction(reactionToken, item.slackChannelId, item.ts, "eyes").catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.ctx.log(`Slack 👀 reaction skipped for ${msgKey}: ${redactSecretsInText(msg)}`);
+      });
     }
 
     const turnId = `turn_${randomBytes(6).toString("hex")}`;
     const threadKey = isDm ? `slack-dm:${assignmentId}` : `slack-private:${assignmentId}`;
+    const sourceMessageId = `${isDm ? "slack-dm" : "slack-private"}:${item.slackChannelId}:${item.ts}`;
     const scopeLabel = isDm
       ? `Private 1:1 Slack DM with @${assignment.agentName} (channel ${assignment.slackChannelId}, thread ${assignment.rootThreadTs})`
       : `Unlinked Private Slack Thread (channel ${assignment.slackChannelLabel ?? assignment.slackChannelId}, thread ${assignment.rootThreadTs})`;
@@ -3724,6 +3770,11 @@ export class SlackChannelBridge {
     item.updatedAt = new Date(this.now()).toISOString();
     await this.saveConfig();
 
+    // Final re-check right before waking in case membership dropped during saveConfig()
+    if (cfg.privateAssignments?.[assignmentId]?.status === "delivery_unavailable") {
+      return false;
+    }
+
     try {
       if (!this.ctx.wakeSession) {
         throw new Error("Host context does not provide wakeSession().");
@@ -3732,6 +3783,7 @@ export class SlackChannelBridge {
         threadId: threadKey,
         channel: isDm ? "slack-dm" : "slack-private",
         assignmentId,
+        sourceMessageId,
         isHuman: true,
       });
 
@@ -3921,9 +3973,17 @@ export class SlackChannelBridge {
     const textHash = hashVerdictText(params.text);
     const nowIso = new Date(this.now()).toISOString();
 
-    // If this deliveryId was already recorded, reconcile or return idempotently (NEVER blindly duplicate!)
+    // If this deliveryId was already recorded, strictly verify (assignmentId, textHash) match!
     const existingPending = pendingOutboundVerdicts[deliveryId];
     if (existingPending) {
+      if (
+        existingPending.assignmentId !== assignment.assignmentId ||
+        existingPending.textHash !== textHash
+      ) {
+        throw new Error(
+          `Delivery ID "${deliveryId}" conflicts with an existing verdict (assignment or content mismatch).`,
+        );
+      }
       if (existingPending.status === "delivered") {
         return {
           status: "delivered",
@@ -4181,7 +4241,7 @@ export class SlackChannelBridge {
    */
   async reconcilePendingVerdict(
     deliveryId: string,
-    options?: { allowRetryIfAbsent?: boolean },
+    options?: { allowRetryIfAbsent?: boolean; forceRetry?: boolean },
   ): Promise<{
     status: "delivered" | "uncertain_delivery" | "delivery_unavailable";
     deliveryId: string;
@@ -4315,25 +4375,73 @@ export class SlackChannelBridge {
     }
 
     const normalizedExpected = normalizeVerdictText(pending.text);
-    const matched = allReplies.find((msg) => {
-      const metaPayload = msg.metadata?.event_payload;
-      if (
-        msg.metadata?.event_type === "hq2_verdict" &&
-        metaPayload &&
-        metaPayload.deliveryId === deliveryId
-      ) {
-        return true;
+    // Collect Slack timestamps already owned by ANY OTHER deliveryId so a newer delivery
+    // can NEVER falsely settle using an earlier delivery's message!
+    const claimedByOtherTs = new Set<string>();
+    let latestPriorDeliveredTs: string | undefined;
+    for (const other of Object.values(pendingOutboundVerdicts)) {
+      if (!other || other.deliveryId === deliveryId) continue;
+      if (other.slackTs?.trim()) {
+        claimedByOtherTs.add(other.slackTs.trim());
+        if (other.assignmentId === assignment.assignmentId && other.status === "delivered") {
+          latestPriorDeliveredTs = maxSlackTs(latestPriorDeliveredTs, other.slackTs.trim());
+        }
       }
-      if (!msg.text) return false;
-      if (normalizeVerdictText(msg.text) !== normalizedExpected) return false;
-      // Require bot author match so a human quoting the text never falsely settles delivery
+    }
+    if (
+      assignment.lastDeliveryReceipt?.deliveryId &&
+      assignment.lastDeliveryReceipt.deliveryId !== deliveryId &&
+      assignment.lastDeliveryReceipt.slackTs?.trim()
+    ) {
+      const priorReceiptTs = assignment.lastDeliveryReceipt.slackTs.trim();
+      claimedByOtherTs.add(priorReceiptTs);
+      latestPriorDeliveredTs = maxSlackTs(latestPriorDeliveredTs, priorReceiptTs);
+    }
+
+    const isExpectedBotAuthor = (msg: SlackHistoryMessage): boolean => {
       const msgBotId = msg.bot_id?.trim();
       const msgUser = msg.user?.trim();
       if (pending.botId && msgBotId && msgBotId === pending.botId) return true;
       if (pending.botUserId && msgUser && msgUser === pending.botUserId) return true;
       if (!pending.botId && !pending.botUserId && Boolean(msgBotId)) return true;
       return false;
+    };
+
+    // 1. Exact metadata match on BOTH (assignmentId, deliveryId)
+    const exactMetadataMatch = allReplies.find((msg) => {
+      if (msg.metadata?.event_type !== "hq2_verdict") return false;
+      const metaPayload = msg.metadata?.event_payload;
+      if (!metaPayload || metaPayload.deliveryId !== deliveryId) return false;
+      if (
+        typeof metaPayload.assignmentId === "string" &&
+        metaPayload.assignmentId.trim() &&
+        metaPayload.assignmentId.trim() !== assignment.assignmentId
+      ) {
+        return false;
+      }
+      return Boolean(msg.ts && !claimedByOtherTs.has(msg.ts.trim()));
     });
+
+    // 2. Unambiguous untagged bot message fallback ONLY when:
+    //    - message has NO `hq2_verdict` metadata (a message tagged with a DIFFERENT deliveryId NEVER falls back!)
+    //    - ts is NOT claimed by any other deliveryId
+    //    - ts is strictly newer than all prior delivered verdicts for this assignment
+    //    - exact normalized text + expected bot author match
+    const untaggedFallbackMatches = exactMetadataMatch
+      ? []
+      : allReplies.filter((msg) => {
+          if (msg.metadata?.event_type === "hq2_verdict") return false;
+          if (!msg.ts?.trim() || claimedByOtherTs.has(msg.ts.trim())) return false;
+          if (latestPriorDeliveredTs && compareSlackTs(msg.ts.trim(), latestPriorDeliveredTs) <= 0) {
+            return false;
+          }
+          if (!msg.text || normalizeVerdictText(msg.text) !== normalizedExpected) return false;
+          return isExpectedBotAuthor(msg);
+        });
+
+    const matched =
+      exactMetadataMatch ??
+      (untaggedFallbackMatches.length === 1 ? untaggedFallbackMatches[0] : undefined);
 
     if (matched?.ts) {
       const doneIso = new Date(this.now()).toISOString();
@@ -4369,6 +4477,23 @@ export class SlackChannelBridge {
     if (!exhausted) {
       return await markUncertain(
         "Reconciliation incomplete (thread replies exceeded page limit); delivery status uncertain",
+      );
+    }
+
+    // If the thread already contains a prior/conflicting bot message with identical text (e.g. a
+    // second "Reviewed" round after an earlier "first-review" reply) or multiple ambiguous untagged
+    // matches, keep the receipt visibly `uncertain_delivery` unless explicitly operator-retried!
+    const hasAmbiguousBotMatch =
+      untaggedFallbackMatches.length > 1 ||
+      allReplies.some(
+        (msg) =>
+          Boolean(msg.text) &&
+          normalizeVerdictText(msg.text!) === normalizedExpected &&
+          isExpectedBotAuthor(msg),
+      );
+    if (hasAmbiguousBotMatch && !options?.forceRetry) {
+      return await markUncertain(
+        "Ambiguous prior reply with identical text exists in thread; delivery status uncertain (verify in Slack before retrying)",
       );
     }
 
@@ -4473,10 +4598,42 @@ export class SlackChannelBridge {
   }
 
   /**
+   * Probes whether an agent's bot token actually holds live DM scopes (`im:read`, `im:history`, `im:write`).
+   */
+  async verifyAgentDmGrants(
+    agentRef: string,
+    overrideBotToken?: string,
+  ): Promise<{ verified: boolean; dmChannelId?: string; error?: string }> {
+    const identity = this.resolveAgentIdentity(agentRef);
+    if (!identity) {
+      return { verified: false, error: `No Slack Identity App found for "${agentRef}".` };
+    }
+    const tokens = await this.secretStore.load().catch(() => ({} as SlackTokens));
+    const botToken = overrideBotToken?.trim() || tokens.agentTokens?.[identity.agentKey]?.botToken;
+    if (!botToken) {
+      return { verified: false, error: `No bot token stored for @${identity.agentName}.` };
+    }
+    const cfg = this.getConfig();
+    try {
+      if (cfg.slackUserId) {
+        const dmCh = await this.api.openDmChannel(botToken, cfg.slackUserId);
+        await this.api.getChannelHistory(botToken, dmCh, { limit: 1 });
+        return { verified: true, dmChannelId: dmCh };
+      }
+      await this.api.listChannels(botToken, { types: "im", limit: 1 });
+      return { verified: true };
+    } catch (err) {
+      const msg = err instanceof Error ? redactSecretsInText(err.message) : String(err);
+      return { verified: false, error: msg };
+    }
+  }
+
+  /**
    * Enables optional per-agent 1:1 DM inbox by REUSING the agent's already-installed Identity App:
    * - Updates its manifest via `apps.manifest.update` (auto-rotating config token & persisting refresh token first!)
    *   to add `im:read`, `im:history`, `im:write`, `message.im`, and `socket_mode_enabled: true`
    *   while keeping `interactivity.is_enabled: false` (phone approvals stay strictly on Hub DM!).
+   * - Verifies live DM grants unless already confirmed by OAuth reinstall (`verifiedDmScopes: true`).
    * - Saves the agent's Socket Mode `appToken` (`xapp-...`) and optional refreshed `botToken` (`xoxb-...`)
    *   into `secretStore` under `agentTokens[agentKey]`.
    */
@@ -4486,6 +4643,7 @@ export class SlackChannelBridge {
     botToken?: string;
     redirectUrls?: string[];
     skipManifestUpdate?: boolean;
+    verifiedDmScopes?: boolean;
   }): Promise<SlackAgentIdentity> {
     const identity = this.resolveAgentIdentity(params.agentRef);
     if (!identity) {
@@ -4513,6 +4671,15 @@ export class SlackChannelBridge {
         enableDmSocketMode: true,
       });
       await this.api.updateAppManifest(configToken, identity.appId, dmManifest);
+    }
+
+    if (!params.verifiedDmScopes) {
+      const grantCheck = await this.verifyAgentDmGrants(identity.agentKey, params.botToken);
+      if (!grantCheck.verified) {
+        throw new Error(
+          `DM scopes not verified for @${identity.agentName} (reinstall required at https://api.slack.com/apps/${identity.appId}/oauth): ${grantCheck.error ?? "missing_scope"}`,
+        );
+      }
     }
 
     await this.secretStore.save({

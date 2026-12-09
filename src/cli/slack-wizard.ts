@@ -1453,7 +1453,22 @@ export interface SlackAgentDmWizardResult {
   agentName: string;
   appId: string;
   reusedExistingApp: true;
-  dmEnabled: true;
+  dmEnabled: boolean;
+  needsReinstall?: boolean;
+  reason?: string;
+}
+
+const REQUIRED_DM_BOT_SCOPES = ["im:read", "im:history", "im:write"] as const;
+
+function hasRequiredDmScopes(scopeCsv?: string): boolean {
+  if (!scopeCsv?.trim()) return false;
+  const granted = new Set(
+    scopeCsv
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  return REQUIRED_DM_BOT_SCOPES.every((req) => granted.has(req));
 }
 
 /**
@@ -1476,6 +1491,7 @@ export async function runSlackAgentDmEnableWizard(
   const oauthTimeoutMs = deps.oauthTimeoutMs ?? 180_000;
 
   const state = await deps.client.call<{
+    slackUserId?: string | null;
     workspaceTeamId?: string | null;
     hasConfigToken?: boolean;
     agentIdentities: Array<{
@@ -1540,6 +1556,8 @@ export async function runSlackAgentDmEnableWizard(
 
     // Reinstall OAuth to grant the newly added DM scopes
     let refreshedBotToken: string | undefined;
+    let dmGrantsVerified = false;
+    let dmGrantReason: string | undefined;
     const secretLookup = await deps.client
       .call<{ clientSecret: string | null }>("plugin.rpc", {
         pluginId: "slack",
@@ -1579,6 +1597,11 @@ export async function runSlackAgentDmEnableWizard(
           throw new CrossWorkspaceOAuthError(metadata.expectedWorkspaceTeamId, exchanged.teamId);
         }
         refreshedBotToken = validateBotToken(exchanged.accessToken);
+        if (hasRequiredDmScopes(exchanged.scope)) {
+          dmGrantsVerified = true;
+        } else {
+          dmGrantReason = `OAuth reinstall did not grant all required DM scopes (${REQUIRED_DM_BOT_SCOPES.join(", ")}).`;
+        }
         out(`Reinstalled @${identity.agentName} OAuth scopes cleanly.`);
       } catch (err) {
         if (err instanceof CrossWorkspaceOAuthError) {
@@ -1609,6 +1632,65 @@ export async function runSlackAgentDmEnableWizard(
       }
     }
 
+    // Verify live DM grants whenever OAuth reinstall didn't already confirm im:read/im:history/im:write!
+    if (!dmGrantsVerified) {
+      if (refreshedBotToken) {
+        try {
+          if (state.slackUserId) {
+            const dmCh = await api.openDmChannel(refreshedBotToken, state.slackUserId);
+            await api.getChannelHistory(refreshedBotToken, dmCh, { limit: 1 });
+          } else {
+            await api.listChannels(refreshedBotToken, { types: "im", limit: 1 });
+          }
+          dmGrantsVerified = true;
+        } catch (err) {
+          dmGrantReason =
+            err instanceof Error
+              ? redactSecretsInText(err.message)
+              : "DM scope verification failed on refreshed bot token.";
+        }
+      } else {
+        try {
+          const check = await deps.client.call<{ verified?: boolean; error?: string }>(
+            "plugin.rpc",
+            {
+              pluginId: "slack",
+              method: "slack.verifyAgentDmGrants",
+              params: { agentKey: identity.agentKey },
+            },
+          );
+          if (check?.verified === true) {
+            dmGrantsVerified = true;
+          } else {
+            dmGrantReason =
+              check?.error ||
+              "Existing channel-only identity has not been reinstalled with DM scopes (im:read, im:history, im:write).";
+          }
+        } catch (err) {
+          dmGrantReason =
+            err instanceof Error
+              ? redactSecretsInText(err.message)
+              : "Could not verify DM scopes on existing identity.";
+        }
+      }
+    }
+
+    if (!dmGrantsVerified) {
+      const reason =
+        dmGrantReason ||
+        `Reinstall @${identity.agentName} at https://api.slack.com/apps/${identity.appId}/oauth to grant im:read, im:history, and im:write before enabling 1:1 DMs.`;
+      out(`DM inbox for @${identity.agentName} is NOT enabled yet (reinstall required): ${reason}`);
+      return {
+        agentKey: identity.agentKey,
+        agentName: identity.agentName,
+        appId: identity.appId,
+        reusedExistingApp: true,
+        dmEnabled: false,
+        needsReinstall: true,
+        reason,
+      };
+    }
+
     out(
       `Generate an App-Level Token (connections:write) for @${identity.agentName} at https://api.slack.com/apps/${identity.appId}/general`,
     );
@@ -1625,6 +1707,7 @@ export async function runSlackAgentDmEnableWizard(
         appToken,
         ...(refreshedBotToken ? { botToken: refreshedBotToken } : {}),
         skipManifestUpdate: true,
+        verifiedDmScopes: true,
       },
     });
 

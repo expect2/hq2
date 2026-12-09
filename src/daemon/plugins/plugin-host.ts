@@ -56,6 +56,7 @@ export interface PluginHostBridge {
       threadId?: string;
       channel?: string;
       assignmentId?: string;
+      sourceMessageId?: string;
       isHuman?: boolean;
     },
   ): Promise<void>;
@@ -791,6 +792,7 @@ export class PluginHost {
             threadId?: string;
             channel?: string;
             assignmentId?: string;
+            sourceMessageId?: string;
             isHuman?: boolean;
           };
         };

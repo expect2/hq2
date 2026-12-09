@@ -1,15 +1,20 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import type { ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runSlackAgentDmEnableWizard, type SlackWizardDaemonClient } from "../src/cli/slack-wizard.js";
 import { coalesceWakeup } from "../src/daemon/board-merge.js";
 import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import { installPlugin } from "../src/daemon/plugins/installer.js";
+import type { SpawnProcessFn } from "../src/daemon/protocol-runner.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
 import type {
   AgentSession,
+  DaemonEvent,
   DaemonSnapshot,
   LocalSlackAssignmentSummary,
   WakeupEvent,
@@ -21,12 +26,15 @@ import {
   buildSlackAssignmentDeepLink,
   evaluatePrivateAddressingGate,
   makePrivateAssignmentId,
+  SlackChannelBridge,
+  type SlackBridgeDeps,
 } from "../plugins/slack/src/bridge.js";
 import { startLocalSlackOAuthServer } from "../plugins/slack/src/oauth-server.js";
 import type { SlackSecretStore } from "../plugins/slack/src/secrets.js";
 import { createSlackPluginRuntime } from "../plugins/slack/src/server.js";
 import {
   SlackApiClient,
+  SlackApiError,
   type SlackHistoryMessage,
   type WebSocketLike,
 } from "../plugins/slack/src/socket-mode.js";
@@ -693,7 +701,10 @@ describe("Slack Phase 2 — A61@1 Row 1: Unlinked Private Assignments, Reverse-O
     expect(localRow.agentName).toBe("neon");
     expect(localRow.slackChannelId).toBe("G_PRIV_SEC");
     expect(localRow.status).toBe("active");
-    expect(localRow.deepLink).toBe(buildSlackAssignmentDeepLink("T_WORK", "G_PRIV_SEC"));
+    expect(localRow.deepLink).toBe(
+      buildSlackAssignmentDeepLink("T_WORK", "G_PRIV_SEC", rootPrivTs),
+    );
+    expect(localRow.deepLink).toBe("https://slack.com/archives/G_PRIV_SEC/p1700000100000001");
     expect(JSON.stringify(localRow)).not.toContain("PRIVATE_SECRET_ALPHA");
 
     // Verify TUI Activity model & SidePanels status formatting
@@ -1660,5 +1671,633 @@ describe("Slack Phase 2 — A61@1 Row 4: Optional Per-Agent 1:1 DM Inbox & Stric
     expect(resFprint.reconciled).toBe(true);
     expect(resFprint.slackTs).toBe("1700005100.000888");
     expect(fprintPostCount).toBe(1);
+  });
+});
+
+describe("Slack Phase 2 — Pass 2 Hardening (Astra A67@1 + Hydrogen _185)", () => {
+  it("isolates native conversation IDs, transcript files, busy queues, Board routing, and session.updated events between simultaneous public and private turns on the same agent", async () => {
+    const hq2Home = makeTempDir("hq2-p2-native-iso-");
+    let spawnSeq = 0;
+    const spawnedDrivers: Array<{
+      id: number;
+      nativeSessionId: string;
+      prompts: string[];
+      resumeArg?: string;
+      completeTurn: (replyText: string) => void;
+    }> = [];
+
+    // Deterministic fake Claude stream-json child process supporting independent concurrent turns
+    const spawnProcess: SpawnProcessFn = (_cmd, args) => {
+      const id = ++spawnSeq;
+      const resumeIdx = args.indexOf("--resume");
+      const resumeArg = resumeIdx >= 0 ? args[resumeIdx + 1] : undefined;
+      const nativeSessionId = resumeArg ?? `native-conv-${id}`;
+      const child = new EventEmitter() as unknown as ChildProcess & {
+        stdin: PassThrough;
+        stdout: PassThrough;
+        stderr: PassThrough;
+        killed: boolean;
+        kill: () => boolean;
+      };
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.killed = false;
+      child.kill = () => {
+        child.killed = true;
+        child.emit("close", 0, null);
+        return true;
+      };
+
+      const record = {
+        id,
+        nativeSessionId,
+        prompts: [] as string[],
+        resumeArg,
+        completeTurn: (replyText: string) => {
+          child.stdout.write(
+            `${JSON.stringify({
+              type: "assistant",
+              message: { content: [{ type: "text", text: replyText }] },
+            })}\n`,
+          );
+          child.stdout.write(
+            `${JSON.stringify({
+              type: "result",
+              subtype: "success",
+              session_id: nativeSessionId,
+              result: replyText,
+            })}\n`,
+          );
+        },
+      };
+      spawnedDrivers.push(record);
+
+      let buf = "";
+      child.stdin.on("data", (chunk: Buffer | string) => {
+        buf += chunk.toString();
+        const lines = buf.split("\n");
+        buf = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          try {
+            const msg = JSON.parse(line) as {
+              type?: string;
+              message?: { content?: string };
+            };
+            if (msg.type === "user" && typeof msg.message?.content === "string") {
+              record.prompts.push(msg.message.content);
+              // Emit init frame with this conversation's distinct native session_id immediately
+              child.stdout.write(
+                `${JSON.stringify({
+                  type: "system",
+                  subtype: "init",
+                  session_id: nativeSessionId,
+                })}\n`,
+              );
+            }
+          } catch {
+            // ignore
+          }
+        }
+      });
+
+      return child;
+    };
+
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(),
+      enablePlugins: false,
+      enableBoardPolling: false,
+      installGlobalHooks: false,
+      spawnProtocolProcess: spawnProcess,
+    });
+    cleanups.push(() => daemon.shutdown({ stopSessions: false }));
+
+    const internals = daemon as unknown as {
+      state: { sessions: AgentSession[] };
+      protocolManager: {
+        getTranscript: (s: AgentSession) => { items: Array<{ text?: string }> };
+        getPrivateAssignmentRuntime: (
+          sessionId: string,
+          assignmentId: string,
+        ) => {
+          runtimeKey: string;
+          harnessSessionId?: string;
+          transcriptPath: string;
+          items: Array<{ text?: string }>;
+          busy: boolean;
+        };
+      };
+      pluginHost: {
+        bridge: {
+          wakeSession: (
+            sessionId: string,
+            message: string,
+            options?: {
+              threadId?: string;
+              channel?: string;
+              assignmentId?: string;
+              sourceMessageId?: string;
+              isHuman?: boolean;
+            },
+          ) => Promise<void>;
+        };
+      };
+      resolveAgentSendThread: (
+        sender: AgentSession,
+        team: undefined,
+        explicitThreadId?: string,
+      ) => { mode: string; threadId?: string };
+      broadcast: (event: DaemonEvent) => void;
+    };
+
+    const broadcastedEvents: DaemonEvent[] = [];
+    const origBroadcast = internals.broadcast.bind(daemon);
+    internals.broadcast = (evt: DaemonEvent) => {
+      broadcastedEvents.push(structuredClone(evt));
+      origBroadcast(evt);
+    };
+
+    const nowIso = new Date().toISOString();
+    const session: AgentSession = {
+      id: "sess_neon_real",
+      name: "neon",
+      host: "local",
+      harness: "claude",
+      settings: { permissions: "auto" },
+      cwd: hq2Home,
+      tmuxSession: "hq2-neon",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "completed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: nowIso,
+      lastActivityAt: nowIso,
+    };
+    internals.state.sessions.push(session);
+
+    // 1. Start a PRIVATE Slack assignment turn on idle session -> runs in isolated native conversation!
+    const privAssignId = "priv_iso_alpha12";
+    await internals.pluginHost.bridge.wakeSession(
+      session.id,
+      "PRIVATE_SECRET_OMEGA: review secret key rotation",
+      {
+        threadId: `slack-private:${privAssignId}`,
+        channel: "slack-private",
+        assignmentId: privAssignId,
+        sourceMessageId: "slack-private:G_SEC:1700000100.000001",
+        isHuman: true,
+      },
+    );
+
+    // 2. Simultaneously start a PUBLIC Board turn on the SAME agent!
+    await daemon.sendWakeupToSession(
+      session.id,
+      {
+        id: "w_pub_1",
+        threadId: "board_pub_thread_1",
+        channel: "hq/core",
+        reason: "mention",
+        summary: "PUBLIC_FACT_DELTA: update README",
+        messageId: "board_msg_pub_1",
+        isHuman: true,
+        receivedAt: nowIso,
+      },
+      "PUBLIC_FACT_DELTA: update README",
+    );
+
+    // Both conversations launched as TWO COMPLETELY DISTINCT native processes/conversations!
+    expect(spawnedDrivers).toHaveLength(2);
+    const privDriver = spawnedDrivers[0]!;
+    const pubDriver = spawnedDrivers[1]!;
+    expect(privDriver.nativeSessionId).not.toBe(pubDriver.nativeSessionId);
+    expect(privDriver.resumeArg).toBeUndefined();
+    expect(pubDriver.resumeArg).toBeUndefined();
+
+    // Wait for init frames to register native IDs
+    await vi.waitFor(() => {
+      expect(session.harnessSessionId).toBe(pubDriver.nativeSessionId);
+      expect(
+        internals.protocolManager.getPrivateAssignmentRuntime(session.id, privAssignId)
+          .harnessSessionId,
+      ).toBe(privDriver.nativeSessionId);
+    });
+
+    // Public Board routing state is strictly the public thread — NEVER polluted by slack-private:*!
+    expect(session.activeBoardThreadId).toBe("board_pub_thread_1");
+    expect(session.activeBoardChannel).toBe("hq/core");
+    expect(internals.resolveAgentSendThread(session, undefined)).toEqual({
+      mode: "thread",
+      threadId: "board_pub_thread_1",
+      explicit: false,
+    });
+
+    // 3. While public session is busy (`status === "working"`), queue a 2nd private message ->
+    //    MUST NOT leak private body text into session.queuedWakeups, session.updated, or DaemonSnapshot!
+    await internals.pluginHost.bridge.wakeSession(
+      session.id,
+      "PRIVATE_QUEUED_SECRET_ZETA: follow-up details",
+      {
+        threadId: `slack-private:${privAssignId}`,
+        channel: "slack-private",
+        assignmentId: privAssignId,
+        sourceMessageId: "slack-private:G_SEC:1700000100.000002",
+        isHuman: true,
+      },
+    );
+    expect(session.queuedWakeups).toHaveLength(1);
+    expect(JSON.stringify(session.queuedWakeups)).not.toContain("PRIVATE_QUEUED_SECRET_ZETA");
+    expect(JSON.stringify(session.queuedWakeups)).not.toContain("PRIVATE_SECRET_OMEGA");
+    expect(JSON.stringify(broadcastedEvents)).not.toContain("PRIVATE_QUEUED_SECRET_ZETA");
+    expect(JSON.stringify(broadcastedEvents)).not.toContain("PRIVATE_SECRET_OMEGA");
+    expect(JSON.stringify(daemon.getSnapshot())).not.toContain("PRIVATE_QUEUED_SECRET_ZETA");
+    expect(JSON.stringify(daemon.getSnapshot())).not.toContain("PRIVATE_SECRET_OMEGA");
+
+    // 4. Complete in REVERSE order: PUBLIC finishes first, PRIVATE finishes second!
+    pubDriver.completeTurn("Public verdict: confirmed PUBLIC_FACT_DELTA");
+    privDriver.completeTurn("Private verdict: verified PRIVATE_SECRET_OMEGA");
+
+    await vi.waitFor(() => {
+      const pubItems = internals.protocolManager.getTranscript(session).items;
+      const privRuntime = internals.protocolManager.getPrivateAssignmentRuntime(
+        session.id,
+        privAssignId,
+      );
+      expect(pubItems.some((i) => i.text?.includes("PUBLIC_FACT_DELTA"))).toBe(true);
+      expect(privRuntime.items.some((i) => i.text?.includes("PRIVATE_SECRET_OMEGA"))).toBe(true);
+    });
+
+    // Public transcript file has ZERO private material; private transcript file has ZERO public material!
+    const pubTranscriptText = JSON.stringify(internals.protocolManager.getTranscript(session).items);
+    const privRuntime = internals.protocolManager.getPrivateAssignmentRuntime(
+      session.id,
+      privAssignId,
+    );
+    const privTranscriptFile = readFileSync(privRuntime.transcriptPath, "utf8");
+    expect(pubTranscriptText).toContain("PUBLIC_FACT_DELTA");
+    expect(pubTranscriptText).not.toContain("PRIVATE_SECRET_OMEGA");
+    expect(pubTranscriptText).not.toContain("PRIVATE_QUEUED_SECRET_ZETA");
+    expect(privTranscriptFile).toContain("PRIVATE_SECRET_OMEGA");
+    expect(privTranscriptFile).not.toContain("PUBLIC_FACT_DELTA");
+
+    // Verify `resolveAgentSendThread` also ignores any stray `slack-private:*` or `slack-dm:*` IDs
+    session.activeBoardThreadId = "slack-private:priv_should_ignore";
+    session.activeBoardThreadIds = ["slack-dm:priv_should_ignore"];
+    expect(internals.resolveAgentSendThread(session, undefined)).toEqual({
+      mode: "standalone-direct",
+    });
+  });
+
+  it("propagates daemon wake failure when target session is absent and deduplicates queued wakes across plugin restart", async () => {
+    const hq2Home = makeTempDir("hq2-p2-wake-dedupe-");
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(),
+      enablePlugins: false,
+      enableBoardPolling: false,
+      installGlobalHooks: false,
+    });
+    cleanups.push(() => daemon.shutdown({ stopSessions: false }));
+
+    const internals = daemon as unknown as {
+      state: { sessions: AgentSession[] };
+      pluginHost: { bridge: { wakeSession: (...args: unknown[]) => Promise<void> } };
+    };
+
+    const makeBridge = (restoredCfg?: ReturnType<typeof makeBaseConfig>) => {
+      const cfg = restoredCfg ?? makeBaseConfig();
+      const api = createFakeSlackApi().api;
+      const ctx = {
+        pluginId: "slack",
+        onSessionEvent: () => () => {},
+        respondApprovalOnce: async () => ({ status: "answered" as const }),
+        getPluginApprovalConfig: async () => ({ enabled: true }),
+        listPendingInteractions: async () => [],
+        listSessions: async () => [{ id: "sess_neon", name: "neon", teamId: "team_core" }],
+        wakeSession: vi.fn((...args: unknown[]) => internals.pluginHost.bridge.wakeSession(...args)),
+        handleCli: () => {},
+        storage: {
+          get: async () => undefined,
+          set: async () => {},
+          delete: async () => {},
+        },
+        log: () => {},
+      };
+      const bridge = new SlackChannelBridge({
+        ctx: ctx as unknown as SlackBridgeDeps["ctx"],
+        api,
+        secretStore: new MemorySecretStore({
+          botToken: "xoxb-hub-token",
+          agentTokens: { "team_core:neon": { botToken: "xoxb-neon-token" } },
+        }),
+        now: () => 1750000000000,
+        getConfig: () => cfg as unknown as import("../plugins/slack/src/types.js").SlackPluginConfig,
+        saveConfig: async () => {},
+      });
+      return { cfg, ctx, bridge };
+    };
+
+    const ev = {
+      channelId: "G_REVIEW",
+      userId: "U_OP",
+      teamId: "T_WORK",
+      ts: "1700006000.000001",
+      text: "<@U_NEON> review secret line",
+    };
+    const msgKey = `${ev.channelId}:${ev.ts}`;
+
+    // Case A: Target session does NOT exist on daemon -> wakeSession THROWS -> inbox stays non-delivered!
+    const missing = makeBridge();
+    await missing.bridge.handleUnlinkedChannelEvent(ev);
+    expect(missing.ctx.wakeSession).toHaveBeenCalledTimes(1);
+    expect((missing.cfg.inboundDeliveries as Record<string, { status: string }>)[msgKey]?.status).not.toBe(
+      "delivered",
+    );
+
+    // Case B: Target session is busy -> plugin crashes/restarts while status === "submitting" ->
+    // recovery reuses stable sourceMessageId and keeps session.queuedWakeups length === 1!
+    const nowIso = new Date().toISOString();
+    const busySession: AgentSession = {
+      id: "sess_neon",
+      name: "neon",
+      host: "local",
+      harness: "codex",
+      settings: { permissions: "auto" },
+      cwd: hq2Home,
+      tmuxSession: "hq2-neon",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "working",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: nowIso,
+      lastActivityAt: nowIso,
+    };
+    internals.state.sessions.push(busySession);
+
+    const first = makeBridge();
+    let checkpoint: ReturnType<typeof makeBaseConfig> | undefined;
+    first.ctx.wakeSession.mockImplementation(async (...args: unknown[]) => {
+      await internals.pluginHost.bridge.wakeSession(...args);
+      checkpoint = structuredClone(first.cfg);
+    });
+    await first.bridge.handleUnlinkedChannelEvent(ev);
+    expect(busySession.queuedWakeups).toHaveLength(1);
+    expect((checkpoint?.inboundDeliveries as Record<string, { status: string }>)[msgKey]?.status).toBe(
+      "submitting",
+    );
+
+    const restarted = makeBridge(checkpoint);
+    await restarted.bridge.drainInboundInbox({ includeUncertain: true });
+    expect(busySession.queuedWakeups).toHaveLength(1);
+    expect(
+      (restarted.cfg.inboundDeliveries as Record<string, { status: string }>)[msgKey]?.status,
+    ).toBe("delivered");
+  });
+
+  it("aborts wake before calling wakeSession when conversations.replies returns not_in_channel", async () => {
+    const fakeApi = createFakeSlackApi({
+      onReplies: () => ({ ok: false, error: "not_in_channel" }),
+    });
+    const host = createFakeHost({
+      initialStorage: { "slack:config:v1": makeBaseConfig() },
+      sessions: [{ id: "sess_neon", name: "neon", teamId: "team_core" }],
+    });
+    const runtime = createSlackPluginRuntime(host.ctx, {
+      secretStore: new MemorySecretStore({
+        botToken: "xoxb-hub-token",
+        agentTokens: { "team_core:neon": { botToken: "xoxb-neon-token" } },
+      }),
+      api: fakeApi.api,
+      webSocketFactory: (url) => new FakeWebSocket(url),
+    });
+    await runtime.activate();
+    cleanups.push(() => runtime.dispose());
+
+    const res = await runtime.bridge.handleUnlinkedChannelEvent({
+      channelId: "G_REMOVED",
+      userId: "U_OP",
+      teamId: "T_WORK",
+      ts: "1700007000.000001",
+      text: "<@U_NEON> check this",
+    });
+    expect(runtime.getConfig().privateAssignments?.[res.assignmentId!]?.status).toBe(
+      "delivery_unavailable",
+    );
+    expect(host.wakes).toHaveLength(0);
+    expect(fakeApi.calls.filter((c) => c.method === "reactions.add")).toHaveLength(0);
+  });
+
+  it("rejects conflicting deliveryId reuse and keeps repeated identical verdicts distinct after a lost Slack ACK", async () => {
+    const rootTs = "1700008000.000001";
+    const assignmentId = makePrivateAssignmentId("T_WORK", "G_REV_2", rootTs);
+    const previousTs = "1700008001.000001";
+    let callIdx = 0;
+
+    const fakeApi = createFakeSlackApi({
+      onPostMessage: () => {
+        callIdx++;
+        if (callIdx === 1) {
+          return { ok: true, channel: "G_REV_2", ts: previousTs };
+        }
+        return new Error("response unavailable");
+      },
+      onReplies: () => ({
+        ok: true,
+        has_more: false,
+        messages: [
+          {
+            ts: previousTs,
+            thread_ts: rootTs,
+            user: "U_NEON",
+            bot_id: "B_NEON",
+            text: "Reviewed",
+            metadata: {
+              event_type: "hq2_verdict",
+              event_payload: { assignmentId, deliveryId: "first-review" },
+            },
+          },
+        ],
+      }),
+    });
+    const host = createFakeHost({
+      initialStorage: {
+        "slack:config:v1": makeBaseConfig({
+          privateAssignments: {
+            [assignmentId]: {
+              assignmentId,
+              kind: "channel",
+              targetSessionId: "sess_neon",
+              agentKey: "team_core:neon",
+              agentName: "neon",
+              workspaceTeamId: "T_WORK",
+              slackChannelId: "G_REV_2",
+              rootThreadTs: rootTs,
+              status: "active",
+              activeHumanUserIds: ["U_OP"],
+              createdAt: "2026-12-09T10:00:00.000Z",
+              updatedAt: "2026-12-09T10:00:00.000Z",
+            },
+          },
+        }),
+      },
+    });
+    const runtime = createSlackPluginRuntime(host.ctx, {
+      secretStore: new MemorySecretStore({
+        botToken: "xoxb-hub-token",
+        agentTokens: { "team_core:neon": { botToken: "xoxb-neon-token" } },
+      }),
+      api: fakeApi.api,
+      webSocketFactory: (url) => new FakeWebSocket(url),
+    });
+    await runtime.activate();
+    cleanups.push(() => runtime.dispose());
+
+    const first = await runtime.deliverPrivateAssignmentVerdict({
+      assignmentId,
+      sessionId: "sess_neon",
+      text: "Reviewed",
+      deliveryId: "first-review",
+    });
+    expect(first).toMatchObject({ status: "delivered", slackTs: previousTs });
+
+    // Conflicting reuse of `first-review` with different text MUST throw!
+    await expect(
+      runtime.deliverPrivateAssignmentVerdict({
+        assignmentId,
+        sessionId: "sess_neon",
+        text: "Different verdict body",
+        deliveryId: "first-review",
+      }),
+    ).rejects.toThrow(/conflicts with an existing verdict/i);
+
+    // Second round with identical text "Reviewed" and lost ACK MUST NOT settle to `previousTs`!
+    const second = await runtime.deliverPrivateAssignmentVerdict({
+      assignmentId,
+      sessionId: "sess_neon",
+      text: "Reviewed",
+      deliveryId: "second-review",
+    });
+    expect(second.status).toBe("uncertain_delivery");
+    expect(second.slackTs).toBeUndefined();
+  });
+
+  it("ignores @other_agent and plain @other_human mentions in active 1-human private threads and builds distinct thread permalinks", () => {
+    const identities = {
+      "team_core:neon": {
+        agentKey: "team_core:neon",
+        sessionId: "sess_neon",
+        teamId: "team_core",
+        teamName: "Core",
+        agentName: "neon",
+        botUserId: "U_NEON",
+        status: "active" as const,
+        createdAt: "2026-12-09T10:00:00.000Z",
+        updatedAt: "2026-12-09T10:00:00.000Z",
+      },
+      "team_core:astra": {
+        agentKey: "team_core:astra",
+        sessionId: "sess_astra",
+        teamId: "team_core",
+        teamName: "Core",
+        agentName: "astra",
+        botUserId: "U_ASTRA",
+        status: "active" as const,
+        createdAt: "2026-12-09T10:00:00.000Z",
+        updatedAt: "2026-12-09T10:00:00.000Z",
+      },
+    };
+    const sessions = [
+      { id: "sess_neon", name: "neon", teamId: "team_core" },
+      { id: "sess_astra", name: "astra", teamId: "team_core" },
+    ];
+    const assignment = {
+      assignmentId: "priv_neon_1",
+      kind: "channel" as const,
+      targetSessionId: "sess_neon",
+      agentKey: "team_core:neon",
+      agentName: "neon",
+      workspaceTeamId: "T_WORK",
+      slackChannelId: "G_PRIV",
+      rootThreadTs: "1700000100.000001",
+      status: "active" as const,
+      activeHumanUserIds: ["U_OP"],
+      createdAt: "2026-12-09T10:00:00.000Z",
+      updatedAt: "2026-12-09T10:00:00.000Z",
+    };
+
+    // Mentions of ANOTHER agent (<@U_ASTRA>, @astra) or plain human (@alice) MUST be ignored!
+    for (const msg of ["<@U_ASTRA> take a look", "@astra can you verify?", "@alice quick note"]) {
+      const dec = evaluatePrivateAddressingGate({
+        text: msg,
+        userId: "U_OP",
+        pairedUserId: "U_OP",
+        assignment,
+        hubBotUserId: "U_HUB",
+        agentIdentities: identities,
+        sessions,
+      });
+      expect(dec.action).toBe("ignore");
+    }
+
+    // Separate private assignments in the SAME channel get distinct thread permalinks!
+    const link1 = buildSlackAssignmentDeepLink("T_WORK", "G_PRIV", "1700000100.000001");
+    const link2 = buildSlackAssignmentDeepLink("T_WORK", "G_PRIV", "1700000200.000009");
+    expect(link1).toBe("https://slack.com/archives/G_PRIV/p1700000100000001");
+    expect(link2).toBe("https://slack.com/archives/G_PRIV/p1700000200000009");
+    expect(link1).not.toBe(link2);
+  });
+
+  it("reports dmEnabled: false (needsReinstall: true) when an operator skips reinstall on a channel-only identity without DM grants", async () => {
+    const client: SlackWizardDaemonClient = {
+      async call<T>(_name: string, p?: Record<string, unknown>) {
+        switch (p?.method) {
+          case "slack.getState":
+            return {
+              workspaceTeamId: "T_WORK",
+              agentIdentities: [
+                {
+                  agentKey: "team_core:neon",
+                  sessionId: "sess_neon",
+                  teamId: "team_core",
+                  teamName: "Core",
+                  agentName: "neon",
+                  appId: "A_NEON",
+                  status: "active",
+                },
+              ],
+            } as T;
+          case "slack.getPendingAgentClientSecret":
+            return { clientSecret: null } as T;
+          case "slack.updateIdentityApp":
+            return { ok: true } as T;
+          case "slack.verifyAgentDmGrants":
+            return { verified: false, error: "Slack API \"conversations.open\" error: missing_scope" } as T;
+          case "slack.enableAgentDm":
+            throw new Error("Should NOT call enableAgentDm when DM grants are unverified!");
+          default:
+            throw new Error(`Unexpected RPC ${String(p?.method)}`);
+        }
+      },
+      async snapshot() {
+        throw new Error("unused");
+      },
+    };
+
+    const res = await runSlackAgentDmEnableWizard({
+      agentRef: "neon",
+      client,
+      startOAuthServer: startLocalSlackOAuthServer,
+      out: () => {},
+      promptSecret: async (q) => (q.includes("xapp-") ? "xapp-unused" : ""),
+    });
+    expect(res.dmEnabled).toBe(false);
+    expect(res.needsReinstall).toBe(true);
+    expect(res.reason).toContain("missing_scope");
   });
 });
