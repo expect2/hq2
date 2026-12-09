@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1291,5 +1291,142 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
 
     await vi.advanceTimersByTimeAsync(1500);
     expect(pollSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("Regression A50@5#1: write-ahead hosted Board ingress survives hub crash between cursor save and transport acceptance", async () => {
+    const root = makeTempHome("hq2-wa-poll-");
+    const firstHome = join(root, "first");
+    const recoveredHome = join(root, "recovered");
+    const { team, fable, neon } = makeTrio();
+    const pausedFable: AgentSession = { ...fable, runtimeMode: "protocol", status: "quota_limited" };
+    const coverNeon: AgentSession = { ...neon, runtimeMode: "protocol", status: "completed" };
+    seedState(firstHome, { teams: [team], sessions: [pausedFable, coverNeon] });
+
+    const boardPost: BoardMessage = {
+      id: "msg_wa_poll_42",
+      channel: team.boardChannel,
+      text: "Can whoever is covering check the handoff?",
+      createdAt: new Date().toISOString(),
+      by: { handle: "meir" },
+    };
+    const makePair = (home: string) => {
+      const router = new BoardRouter({
+        runner: async () => ({ stdout: JSON.stringify([boardPost]), stderr: "" }),
+        useDirectHttp: false,
+      });
+      const daemon = new Hq2Daemon({
+        hq2Home: home,
+        tmux: makeFakeTmux(),
+        boardRouter: router,
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+      });
+      cleanups.push(() => daemon.shutdown());
+      return { router, daemon };
+    };
+
+    const first = makePair(firstHome);
+    first.daemon.workspaceStore.setPointPerson(teamConversationId(team.id), pausedFable.id);
+    first.router.setCursor("older");
+    first.router.seedSeenMessageIds(["older"]);
+
+    let releaseRender!: () => void;
+    let enteredRender!: () => void;
+    const renderGate = new Promise<void>((r) => {
+      releaseRender = r;
+    });
+    const renderStarted = new Promise<void>((r) => {
+      enteredRender = r;
+    });
+    vi.spyOn(
+      first.daemon as unknown as { renderThreadNotes: () => Promise<string> },
+      "renderThreadNotes",
+    ).mockImplementation(async () => {
+      enteredRender();
+      await renderGate;
+      return "";
+    });
+
+    const originalPoll = first.daemon.pollBoardOnce();
+    await renderStarted;
+
+    // Crash snapshot taken AFTER boardSeenMessageIds/cursor persisted and BEFORE transport acceptance
+    cpSync(firstHome, recoveredHome, { recursive: true });
+    const recovered = makePair(recoveredHome);
+    const recState = (recovered.daemon as unknown as { state: Hq2DaemonState }).state;
+    expect(recState.boardSeenMessageIds).toContain(boardPost.id);
+    expect(recState.unassignedRoleQueue?.[teamConversationId(team.id)]?.[0]?.sourceMessageId).toBe(
+      boardPost.id,
+    );
+
+    const accepted: string[] = [];
+    vi.spyOn(
+      recovered.daemon as unknown as { renderThreadNotes: () => Promise<string> },
+      "renderThreadNotes",
+    ).mockResolvedValue(boardPost.text);
+    vi.spyOn(recovered.daemon.protocolManager, "sendMessage").mockImplementation(async (s) => {
+      accepted.push(s.id);
+      return { queued: false, steered: false };
+    });
+
+    await recovered.daemon.pollBoardOnce();
+    await recovered.daemon.reconcileRoleAssignmentsAndHeldQueue();
+    await recovered.daemon.pollBoardOnce();
+    await recovered.daemon.reconcileRoleAssignmentsAndHeldQueue();
+
+    releaseRender();
+    await originalPoll;
+
+    expect(accepted).toEqual([coverNeon.id]);
+    expect(recovered.daemon.getHeldRoleQueue(teamConversationId(team.id))).toHaveLength(0);
+  });
+
+  it("Regression A50@5#2: write-ahead local team post survives first transport rejection + restart and delivers once without duplicating local message", async () => {
+    const home = makeTempHome("hq2-wa-local-");
+    const { team, fable, neon } = makeTrio();
+    const pausedFable: AgentSession = { ...fable, runtimeMode: "protocol", status: "quota_limited" };
+    const coverNeon: AgentSession = { ...neon, runtimeMode: "protocol", status: "completed" };
+    seedState(home, { teams: [team], sessions: [pausedFable, coverNeon] });
+
+    const convId = teamConversationId(team.id);
+    const question = "Check the local post write-ahead handoff";
+
+    const { daemon: first } = createTestDaemon(home);
+    first.workspaceStore.setPointPerson(convId, pausedFable.id);
+    vi.spyOn(
+      first as unknown as { renderThreadNotes: () => Promise<string> },
+      "renderThreadNotes",
+    ).mockResolvedValue(question);
+    const sendSpy = vi
+      .spyOn(first.protocolManager, "sendMessage")
+      .mockRejectedValueOnce(new Error("native session is starting"));
+
+    await first.sendLocalConversationPost({ conversationId: convId, text: question }).catch(() => undefined);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(first.workspaceStore.getLocalMessages(convId).filter((m) => m.text === question)).toHaveLength(1);
+    expect(first.getHeldRoleQueue(convId)).toHaveLength(1);
+
+    await first.shutdown();
+
+    // Restart fresh daemon from the same home -> local message stays single, held item drains once to cover
+    const { daemon: recovered } = createTestDaemon(home);
+    expect(recovered.workspaceStore.getLocalMessages(convId).filter((m) => m.text === question)).toHaveLength(1);
+
+    const accepted: string[] = [];
+    vi.spyOn(
+      recovered as unknown as { renderThreadNotes: () => Promise<string> },
+      "renderThreadNotes",
+    ).mockResolvedValue(question);
+    vi.spyOn(recovered.protocolManager, "sendMessage").mockImplementation(async (s) => {
+      accepted.push(s.id);
+      return { queued: false, steered: false };
+    });
+
+    await recovered.reconcileRoleAssignmentsAndHeldQueue();
+    await recovered.reconcileRoleAssignmentsAndHeldQueue();
+
+    expect(accepted).toEqual([coverNeon.id]);
+    expect(recovered.getHeldRoleQueue(convId)).toHaveLength(0);
   });
 });

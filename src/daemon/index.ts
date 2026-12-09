@@ -2126,12 +2126,10 @@ export class Hq2Daemon {
     );
   }
 
-  private retainUnacceptedRoleWakeupInHeldQueue(sessionId: string, event: WakeupEvent): boolean {
-    if (!event.addressedToRole || !event.roleConversationId) return false;
-    // Roll back any unstarted `"reserved"` assignment (never `"dispatched"`) before re-holding.
-    this.releaseRoleReservationIfUnstarted(sessionId, event);
+  private buildHeldRoleMessagesForWakeup(event: WakeupEvent): HeldRoleMessage[] {
+    if (!event.addressedToRole || !event.roleConversationId) return [];
     const convId = event.roleConversationId.trim();
-    if (!convId) return false;
+    if (!convId) return [];
     const nowIso = new Date().toISOString();
     const items: HeldRoleMessage[] = [];
     if (event.messages && event.messages.length > 0) {
@@ -2167,16 +2165,10 @@ export class Hq2Daemon {
         isHuman: event.isHuman ?? true,
       });
     }
-    let retained = false;
-    for (const item of items) {
-      if (this.enqueueHeldRoleMessage(item)) {
-        retained = true;
-      }
-    }
-    return retained;
+    return items;
   }
 
-  enqueueHeldRoleMessage(item: HeldRoleMessage): boolean {
+  private stageHeldRoleMessageInMemory(item: HeldRoleMessage): boolean {
     const convId = item.conversationId.trim();
     const sourceId = item.sourceMessageId.trim();
     if (!convId || !sourceId) return false;
@@ -2200,6 +2192,49 @@ export class Hq2Daemon {
       return false;
     }
     list.push(item);
+    return true;
+  }
+
+  private retireHeldRoleMessagesForWakeup(event: WakeupEvent): boolean {
+    if (!event.addressedToRole || !event.roleConversationId || !this.state.unassignedRoleQueue) {
+      return false;
+    }
+    const convId = event.roleConversationId.trim();
+    const heldList = this.state.unassignedRoleQueue[convId];
+    if (!heldList || heldList.length === 0) return false;
+    const ids = new Set(this.extractRoleWakeupMessageIds(event));
+    if (ids.size === 0) return false;
+    const before = heldList.length;
+    const remaining = heldList.filter((item) => !ids.has(item.sourceMessageId));
+    if (remaining.length === before) return false;
+    if (remaining.length === 0) {
+      delete this.state.unassignedRoleQueue[convId];
+    } else {
+      this.state.unassignedRoleQueue[convId] = remaining;
+    }
+    if (Object.keys(this.state.unassignedRoleQueue).length === 0) {
+      delete this.state.unassignedRoleQueue;
+    }
+    this.saveState();
+    return true;
+  }
+
+  private retainUnacceptedRoleWakeupInHeldQueue(sessionId: string, event: WakeupEvent): boolean {
+    if (!event.addressedToRole || !event.roleConversationId) return false;
+    // Roll back any unstarted `"reserved"` assignment (never `"dispatched"`) before re-holding.
+    this.releaseRoleReservationIfUnstarted(sessionId, event);
+    const items = this.buildHeldRoleMessagesForWakeup(event);
+    let retained = false;
+    for (const item of items) {
+      if (this.enqueueHeldRoleMessage(item)) {
+        retained = true;
+      }
+    }
+    return retained;
+  }
+
+  enqueueHeldRoleMessage(item: HeldRoleMessage): boolean {
+    if (!this.stageHeldRoleMessageInMemory(item)) return false;
     this.saveState();
     this.broadcastSnapshot();
     return true;
@@ -2757,7 +2792,27 @@ export class Hq2Daemon {
       resolved.mode === "point_person" &&
       (conversationKind === "team" || conversationKind === "group");
 
-    // 3. Deliver via sendWakeupToSession (including remote host forwarding!) and build receipts
+    // 3. Write-ahead durable role ingress for local point_person posts: persist the HeldRoleMessage
+    //    on disk BEFORE attempting the first asynchronous send, guard with `inFlightHeldMessageKeys`,
+    //    and only retire it after recipient acceptance or permanent rejection (A50@5).
+    const localRoleHeldKey = isRoleAddressed ? this.roleAssignmentKey(convId, msg.id) : null;
+    if (isRoleAddressed) {
+      this.enqueueHeldRoleMessage({
+        id: randomUUID(),
+        conversationId: convId,
+        channel,
+        threadId: rootThreadId,
+        sourceMessageId: msg.id,
+        author: "you",
+        summary: text.slice(0, 140),
+        text,
+        createdAt: msg.createdAt,
+        receivedAt: msg.createdAt,
+        isHuman: true,
+      });
+    }
+
+    // 4. Deliver via sendWakeupToSession (including remote host forwarding!) and build receipts
     //    strictly from the ACTUAL `{ delivered, steered, queued, rejected }` result (reviews 479 #1, 480 #1)!
     for (const target of resolved.recipients) {
       const event: WakeupEvent = {
@@ -2781,11 +2836,34 @@ export class Hq2Daemon {
         ],
       };
       const mirrorMessages = params.threadId && rootMsg.id !== msg.id ? [rootMsg, msg] : [msg];
-      const delivery = await this.sendWakeupToSession(target.id, event, undefined, {
-        conversationId: convId,
-        rootMessage: rootMsg,
-        messages: mirrorMessages,
-      });
+      if (localRoleHeldKey) {
+        this.inFlightHeldMessageKeys.add(localRoleHeldKey);
+      }
+      let delivery:
+        | {
+            delivered: boolean;
+            steered?: boolean;
+            queued: boolean;
+            rejected?: boolean;
+            alreadyClaimed?: "delivering" | "delivered" | "queued";
+          }
+        | undefined;
+      try {
+        delivery = await this.sendWakeupToSession(target.id, event, undefined, {
+          conversationId: convId,
+          rootMessage: rootMsg,
+          messages: mirrorMessages,
+        });
+      } catch (err) {
+        if (isRoleAddressed) {
+          this.releaseRoleReservationIfUnstarted(target.id, event);
+        }
+        throw err;
+      } finally {
+        if (localRoleHeldKey) {
+          this.inFlightHeldMessageKeys.delete(localRoleHeldKey);
+        }
+      }
       if (delivery?.steered) {
         steeredSessionIds.push(target.id);
         deliveredSessionIds.push(target.id);
@@ -2795,6 +2873,20 @@ export class Hq2Daemon {
         queuedSessionIds.push(target.id);
       } else if (delivery?.rejected) {
         rejectedSessionIds.push(target.id);
+      }
+      if (isRoleAddressed) {
+        const accepted = Boolean(
+          delivery?.delivered ||
+            delivery?.steered ||
+            delivery?.queued ||
+            delivery?.rejected ||
+            delivery?.alreadyClaimed,
+        );
+        if (accepted) {
+          this.retireHeldRoleMessagesForWakeup(event);
+        } else {
+          this.releaseRoleReservationIfUnstarted(target.id, event);
+        }
       }
     }
     const postTeamId = convId.startsWith("team:") ? convId.slice("team:".length) : undefined;
@@ -7027,6 +7119,17 @@ export class Hq2Daemon {
     if (seenIds.length > 0) {
       this.state.boardSeenMessageIds = seenIds;
       stateDirty = true;
+    }
+    // Write-ahead durable role ingress (A50@5): persist every role-addressed wakeup into
+    // `unassignedRoleQueue[convId]` in the SAME durable `saveState()` step as `boardCursor` /
+    // `boardSeenMessageIds` BEFORE starting any async delivery (`renderThreadNotes` / `sendWakeupToSession`).
+    for (const w of res.wakeups) {
+      if (!w.event.addressedToRole || !w.event.roleConversationId) continue;
+      for (const item of this.buildHeldRoleMessagesForWakeup(w.event)) {
+        if (this.stageHeldRoleMessageInMemory(item)) {
+          stateDirty = true;
+        }
+      }
     }
     if (stateDirty) {
       this.saveState();
@@ -12865,13 +12968,53 @@ export class Hq2Daemon {
 
     const jobs = wakeups.map(async (w) => {
       const s = this.state.sessions.find((x) => x.id === w.sessionId);
-      const res = await this.sendWakeupToSession(w.sessionId, w.event).catch(() => ({
-        delivered: false,
-        steered: false,
-        queued: false,
-        rejected: false,
-        alreadyClaimed: undefined as "delivering" | "delivered" | "queued" | undefined,
-      }));
+      const isRoleEvent = Boolean(w.event.addressedToRole && w.event.roleConversationId);
+      const roleKeys = isRoleEvent
+        ? this.extractRoleWakeupMessageIds(w.event).map((id) =>
+            this.roleAssignmentKey(w.event.roleConversationId!, id),
+          )
+        : [];
+      // If another caller (e.g. direct send receipt) invoked `dispatchBoardWakeupBatch` without
+      // passing through `processBoardPollResult`, ensure the write-ahead held record is durable first.
+      if (isRoleEvent) {
+        let staged = false;
+        for (const item of this.buildHeldRoleMessagesForWakeup(w.event)) {
+          if (this.stageHeldRoleMessageInMemory(item)) staged = true;
+        }
+        if (staged) this.saveState();
+      }
+      // Guard in-flight first sends so a concurrent `reconcileRoleAssignmentsAndHeldQueue()` cannot
+      // double-send the same role message while this attempt is running.
+      if (roleKeys.length > 0 && roleKeys.every((k) => this.inFlightHeldMessageKeys.has(k))) {
+        return;
+      }
+      const addedInFlightKeys: string[] = [];
+      for (const k of roleKeys) {
+        if (!this.inFlightHeldMessageKeys.has(k)) {
+          this.inFlightHeldMessageKeys.add(k);
+          addedInFlightKeys.push(k);
+        }
+      }
+      let res: {
+        delivered: boolean;
+        steered?: boolean;
+        queued: boolean;
+        rejected?: boolean;
+        alreadyClaimed?: "delivering" | "delivered" | "queued";
+      };
+      try {
+        res = await this.sendWakeupToSession(w.sessionId, w.event).catch(() => ({
+          delivered: false,
+          steered: false,
+          queued: false,
+          rejected: false,
+          alreadyClaimed: undefined as "delivering" | "delivered" | "queued" | undefined,
+        }));
+      } finally {
+        for (const k of addedInFlightKeys) {
+          this.inFlightHeldMessageKeys.delete(k);
+        }
+      }
       if (res?.steered) {
         empty.steeredSessionIds.push(w.sessionId);
         empty.deliveredSessionIds.push(w.sessionId);
@@ -12881,11 +13024,19 @@ export class Hq2Daemon {
         empty.queuedSessionIds.push(w.sessionId);
       } else if (res?.rejected) {
         rejectedSessionIds.push(w.sessionId);
-      } else if (!res?.alreadyClaimed && w.event.addressedToRole && w.event.roleConversationId) {
-        // Pre-acceptance transport error or transient refusal after BoardRouter already advanced
-        // its cursor/seenMessageIds: retain the unaccepted role post in `unassignedRoleQueue` so
-        // `reconcileRoleAssignmentsAndHeldQueue()` retries and delivers it once cleanly.
-        this.retainUnacceptedRoleWakeupInHeldQueue(w.sessionId, w.event);
+      }
+      if (isRoleEvent) {
+        const accepted = Boolean(
+          res?.delivered || res?.steered || res?.queued || res?.rejected || res?.alreadyClaimed,
+        );
+        if (accepted) {
+          this.retireHeldRoleMessagesForWakeup(w.event);
+        } else {
+          // Pre-acceptance transport error or transient refusal after BoardRouter already advanced
+          // its cursor/seenMessageIds: release any unstarted reservation and keep the durable held
+          // record in `unassignedRoleQueue` so `reconcileRoleAssignmentsAndHeldQueue()` delivers once.
+          this.retainUnacceptedRoleWakeupInHeldQueue(w.sessionId, w.event);
+        }
       }
       if (
         s &&
