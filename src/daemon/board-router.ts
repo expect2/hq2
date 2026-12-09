@@ -9,6 +9,8 @@ import {
   type BoardMessage,
   type BoardThread,
   type BoardThreadSummary,
+  type HarnessQuotaState,
+  type HeldRoleMessage,
   type Team,
   type VercelTeamInfo,
   type WakeupEvent,
@@ -47,10 +49,18 @@ export interface WorkspaceRoutingContext {
   requireAuthorizedHuman?: boolean;
   /** Optional normalized lower-case trusted external sync principals (e.g. hosted Board sync project IDs). */
   trustedSyncPrincipals?: ReadonlySet<string>;
+  /** Shared per-(host, harness[, bucket]) quota states for automatic point-person failover. */
+  harnessQuotas?: Record<string, HarnessQuotaState>;
+  /** Quota bucket keys currently undergoing a post-reset recovery probe. */
+  probingQuotaKeys?: ReadonlySet<string> | readonly string[];
+  /** Remote host aliases currently disconnected/offline. */
+  disconnectedHosts?: ReadonlySet<string>;
   assistantSession?: AgentSession;
   onAmbiguousMention?: (message: string) => void;
   onGuestReinvited?: (threadId: string, profile: string) => void;
   onDecisionThreadRoot?: (threadId: string, authorProfile: string) => void;
+  /** Called when an unmentioned team/group human message cannot be assigned yet because all running members are unavailable. */
+  onWaitingRoleMessage?: (item: HeldRoleMessage) => void;
 }
 
 const RUNNER_MAX_BUFFER = 16 * 1024 * 1024;
@@ -1515,6 +1525,9 @@ export class BoardRouter {
           removedGuestProfiles: removedGuestsInThread,
           threadParticipantProfiles: participants,
           decisionAuthorProfile,
+          harnessQuotas: workspace.harnessQuotas,
+          probingQuotaKeys: workspace.probingQuotaKeys,
+          disconnectedHosts: workspace.disconnectedHosts,
         });
 
         if (resolved.ambiguity) workspace.onAmbiguousMention?.(resolved.ambiguity);
@@ -1522,12 +1535,37 @@ export class BoardRouter {
           workspace.onGuestReinvited?.(threadId, prof);
         }
 
+        if (resolved.mode === "waiting_point_person" && convId) {
+          const author = msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "human";
+          const trimmedText = msg.text.trim();
+          workspace.onWaitingRoleMessage?.({
+            id: randomUUID(),
+            conversationId: convId,
+            channel,
+            threadId,
+            sourceMessageId: msg.id,
+            author,
+            summary: trimmedText.slice(0, 140),
+            text: trimmedText,
+            createdAt: msg.createdAt,
+            receivedAt: new Date(nowMs).toISOString(),
+            isHuman,
+          });
+          continue;
+        }
+
         const reason: WakeupEvent["reason"] =
           resolved.mode === "mention" || resolved.mode === "all" ? "mention" : "human_reply";
+        const isRoleAddressed = resolved.mode === "point_person" && Boolean(convId);
         for (const targetSession of resolved.recipients) {
+          const event = makeEvent(reason);
+          if (isRoleAddressed && convId) {
+            event.addressedToRole = true;
+            event.roleConversationId = convId;
+          }
           decisions.push({
             sessionId: targetSession.id,
-            event: makeEvent(reason),
+            event,
           });
         }
         continue;

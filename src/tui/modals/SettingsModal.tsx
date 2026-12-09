@@ -8,19 +8,40 @@ import {
   type AssistantStateSnapshot,
   type BoardAuthStatus,
   type ConfigureBoardParams,
+  type DaemonSnapshot,
   type EffortLevel,
   type HarnessId,
   type HarnessProbeResult,
+  type HarnessQuotaState,
   type HostConfig,
   type HostRuntimeState,
   type InstalledPluginStatus,
+  type PluginApprovalConfig,
+  type QuotaConfig,
   type RenderedSystemPromptPreview,
   type RestartAgentsForPromptResult,
+  type SetPluginApprovalsParams,
   type Team,
   type UpdateHq2ConfigParams,
 } from "../../shared/protocol.js";
 import { getAnalyticsStatus, parseAnalyticsEnvOverride } from "../../shared/analytics.js";
+import { isPreviewHq2Home } from "../../shared/paths.js";
 import type { AllTemplatesResult } from "../../shared/templates.js";
+import {
+  collectDisconnectedHosts,
+  DEFAULT_POINT_PERSON_RANKING,
+  normalizeCriteriaOrder,
+  resolveConversationPointPersonDetails,
+  type ModelFamily,
+  type PointPersonCriterion,
+  type PointPersonRankingConfig,
+} from "../../shared/workspace.js";
+import {
+  readOperatorViewerSurface,
+  writeOperatorViewerSurface,
+  type ViewerSurface,
+  type ViewerSurfaceSource,
+} from "../../daemon/viewer-pref.js";
 import { setReducedMotion } from "../animations.js";
 import { sanitizePastedText } from "../clipboard.js";
 import { loadTuiPrefs, saveTuiPrefs, type TuiPrefs } from "../prefs.js";
@@ -54,7 +75,10 @@ import { TemplatesModal } from "./TemplatesModal.js";
 export type SettingsSection =
   | "assistant"
   | "agent-prompt"
+  | "point-person"
   | "appearance"
+  | "quota"
+  | "notifications"
   | "board"
   | "teams"
   | "templates"
@@ -64,7 +88,10 @@ export type SettingsSection =
 const ALL_SECTIONS: Array<{ id: SettingsSection; label: string; shortcut: string }> = [
   { id: "assistant", label: "Assistant", shortcut: "S" },
   { id: "agent-prompt", label: "Agent prompt", shortcut: "" },
+  { id: "point-person", label: "Point person", shortcut: "" },
   { id: "appearance", label: "Appearance", shortcut: "" },
+  { id: "quota", label: "Quota", shortcut: "" },
+  { id: "notifications", label: "Notifications", shortcut: "" },
   { id: "board", label: "Board", shortcut: "B" },
   // Shown only when the host can open Team Settings (`onOpenTeamSettings`); no single-letter shortcut.
   { id: "teams", label: "Teams", shortcut: "" },
@@ -72,6 +99,26 @@ const ALL_SECTIONS: Array<{ id: SettingsSection; label: string; shortcut: string
   { id: "plugins", label: "Plugins", shortcut: "P" },
   { id: "hosts", label: "Hosts", shortcut: "H" },
 ];
+
+const CRITERIA_PRESETS: PointPersonCriterion[][] = [
+  ["family", "size", "effort"],
+  ["size", "effort", "family"],
+  ["effort", "size", "family"],
+  ["family", "effort", "size"],
+  ["size", "family", "effort"],
+  ["effort", "family", "size"],
+];
+
+const CRITERION_LABELS: Record<PointPersonCriterion, string> = {
+  family: "Family",
+  size: "Smaller model",
+  effort: "Lower thinking",
+};
+
+const QUOTA_WARNING_STEPS = [50, 60, 70, 75, 80, 85, 90, 95, 100] as const;
+const QUOTA_RESET_BUFFER_STEPS = [0, 10, 15, 30, 60, 120, 300] as const;
+const NOTIFY_MAX_PER_HOUR_STEPS = [1, 2, 3, 5, 10, 15, 20, 30, 50] as const;
+const VIEWER_SURFACE_OPTIONS: ViewerSurface[] = ["viewer", "browser"];
 
 const EFFORT_CYCLE: Array<EffortLevel | undefined> = [
   undefined,
@@ -140,6 +187,35 @@ export interface SettingsModalProps {
   analyticsEnvPinned?: boolean;
   /** Global Antigravity auto-approve built-in hq2 coordination MCP tools setting (default: true). */
   agyAutoApproveHq2Tools?: boolean;
+  /** Point-person ranking configuration from workspace state. */
+  pointPersonRanking?: PointPersonRankingConfig;
+  /** Saves updated point-person ranking configuration (`workspace.updatePointPersonRanking`). */
+  onUpdatePointPersonRanking?: (next: PointPersonRankingConfig) => Promise<void>;
+  /** Shared quota states for live coverage preview in Point person settings. */
+  harnessQuotas?: Record<string, HarnessQuotaState>;
+  /** Quota bucket keys currently undergoing a post-reset recovery probe. */
+  probingQuotaKeys?: string[];
+  /** Effective quota settings (`snapshot.quotaConfig`). */
+  quotaConfig?: QuotaConfig;
+  /** Effective notifications summary (`snapshot.notificationsConfig`). */
+  notificationsConfig?: DaemonSnapshot["notificationsConfig"];
+  /** Live off-switch for phone / plugin single-action approvals (`snapshot.pluginApprovalsEnabled`). */
+  pluginApprovalsEnabled?: boolean;
+  /** Optional allowlist of team IDs for phone / plugin approvals (`snapshot.pluginApprovalTeamIds`). */
+  pluginApprovalTeamIds?: string[];
+  /** Paired external human actor IDs (`snapshot.pairedHumanActorIds`). */
+  pairedHumanActorIds?: string[];
+  /** Paired external human handles (`snapshot.pairedHumanHandles`). */
+  pairedHumanHandles?: string[];
+  /** Slack-synced Board channels (`snapshot.slackSyncedChannels`). */
+  slackSyncedChannels?: string[];
+  /** Saves live phone / plugin approvals toggle (`config.setPluginApprovals`). */
+  onSetPluginApprovals?: (params: SetPluginApprovalsParams) => Promise<PluginApprovalConfig | void>;
+  /** True when running in preview mode (disables operator viewer preference writes). */
+  previewMode?: boolean;
+  /** Optional custom viewer-surface reader/writer for isolated tests. */
+  viewerSurfaceInfo?: { surface: ViewerSurface; source: ViewerSurfaceSource };
+  onChangeViewerSurface?: (next: ViewerSurface) => void;
   /** Teams listed in the Teams section (`snapshot.teams`). */
   teams?: Team[];
   /** Sessions for live preview in the Agent prompt section (`snapshot.sessions`). */
@@ -163,7 +239,10 @@ const THEME_NOTES: Record<ThemeName, string> = {
   soft: "gentler surfaces & ink",
 };
 
-const APPEARANCE_FIELD_COUNT = 4;
+const APPEARANCE_FIELD_COUNT = 5;
+const POINT_PERSON_FIELD_COUNT = 2;
+const QUOTA_FIELD_COUNT = 5;
+const NOTIFICATIONS_FIELD_COUNT = 4;
 
 function envFlagSet(value: string | undefined): boolean {
   if (value === undefined) return false;
@@ -177,12 +256,20 @@ export function appearanceEnvPins(env: NodeJS.ProcessEnv = process.env): {
   mouse?: string;
   reducedMotion?: string;
   analytics?: string;
+  viewerSurface?: string;
 } {
-  const out: { theme?: string; mouse?: string; reducedMotion?: string; analytics?: string } = {};
+  const out: {
+    theme?: string;
+    mouse?: string;
+    reducedMotion?: string;
+    analytics?: string;
+    viewerSurface?: string;
+  } = {};
   if (env.HQ2_THEME?.trim()) out.theme = "HQ2_THEME";
   if (envFlagSet(env.HQ2_MOUSE)) out.mouse = "HQ2_MOUSE";
   if (envFlagSet(env.HQ2_REDUCED_MOTION)) out.reducedMotion = "HQ2_REDUCED_MOTION";
   if (parseAnalyticsEnvOverride(env).set) out.analytics = "HQ2_ANALYTICS";
+  if (env.HQ2_VIEWER_SURFACE?.trim()) out.viewerSurface = "HQ2_VIEWER_SURFACE";
   return out;
 }
 
@@ -362,6 +449,14 @@ export function SettingsModal(props: SettingsModalProps) {
   const initialAgyAutoApprove = props.agyAutoApproveHq2Tools !== false;
   const [agyAutoApproveOn, setAgyAutoApproveOn] = useState(initialAgyAutoApprove);
   const agyAutoApproveOnRef = useRef(initialAgyAutoApprove);
+  const initialViewerInfo = useMemo(
+    () => props.viewerSurfaceInfo ?? readOperatorViewerSurface(),
+    [],
+  );
+  const [viewerSurface, setViewerSurface] = useState<ViewerSurface>(initialViewerInfo.surface);
+  const viewerSurfaceRef = useRef<ViewerSurface>(initialViewerInfo.surface);
+  const viewerSurfacePinnedBy =
+    envPins.viewerSurface ?? (initialViewerInfo.source === "env" ? "HQ2_VIEWER_SURFACE" : undefined);
   const [appearanceField, setAppearanceField] = useState(0);
   const appearanceFieldRef = useRef(0);
 
@@ -369,6 +464,180 @@ export function SettingsModal(props: SettingsModalProps) {
     const norm = ((next % APPEARANCE_FIELD_COUNT) + APPEARANCE_FIELD_COUNT) % APPEARANCE_FIELD_COUNT;
     appearanceFieldRef.current = norm;
     setAppearanceField(norm);
+  };
+
+  // ── Point person ranking ──────────────────────────────────────────────────────────────────────
+  const baseRanking = props.pointPersonRanking ?? DEFAULT_POINT_PERSON_RANKING;
+  const initCriteriaOrder = normalizeCriteriaOrder(baseRanking);
+  const initCriteriaIdx = Math.max(
+    0,
+    CRITERIA_PRESETS.findIndex((p) => p.join(",") === initCriteriaOrder.join(",")),
+  );
+  const [ppCriteriaIdx, setPpCriteriaIdx] = useState(initCriteriaIdx);
+  const ppCriteriaIdxRef = useRef(initCriteriaIdx);
+  const [ppFamilyOrder, setPpFamilyOrder] = useState<ModelFamily[]>([...baseRanking.familyOrder]);
+  const ppFamilyOrderRef = useRef<ModelFamily[]>([...baseRanking.familyOrder]);
+  const [ppField, setPpField] = useState(0);
+  const ppFieldRef = useRef(0);
+
+  const updatePpField = (next: number) => {
+    const norm = ((next % POINT_PERSON_FIELD_COUNT) + POINT_PERSON_FIELD_COUNT) % POINT_PERSON_FIELD_COUNT;
+    ppFieldRef.current = norm;
+    setPpField(norm);
+  };
+
+  const buildDraftPointPersonRanking = (): PointPersonRankingConfig => {
+    const criteriaOrder = CRITERIA_PRESETS[ppCriteriaIdxRef.current] ?? CRITERIA_PRESETS[0]!;
+    return {
+      primaryOrder: criteriaOrder[0] === "size" ? "size-first" : "family-first",
+      criteriaOrder: [...criteriaOrder],
+      familyOrder: [...ppFamilyOrderRef.current],
+      smallModelPatterns: [...baseRanking.smallModelPatterns],
+    };
+  };
+
+  const savePointPersonSettings = () => {
+    if (saving) return;
+    if (!props.onUpdatePointPersonRanking) {
+      setError("Updating point person ranking is unavailable in this backend.");
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    setStatusMsg(null);
+    const next = buildDraftPointPersonRanking();
+    void props
+      .onUpdatePointPersonRanking(next)
+      .then(() => {
+        setStatusMsg(`Saved point person ranking (${next.criteriaOrder.join(" → ")})`);
+        setSaving(false);
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : String(err));
+        setSaving(false);
+      });
+  };
+
+  // ── Quota settings ────────────────────────────────────────────────────────────────────────────
+  const initQuotaEnabled = props.quotaConfig?.enabled !== false;
+  const initQuotaWarn = props.quotaConfig?.warningThresholdPct ?? 90;
+  const initQuotaBuffer = props.quotaConfig?.resetBufferSeconds ?? 30;
+  const initQuotaNotify = props.quotaConfig?.notifyTeamChannel !== false;
+  const initQuotaAutoResume = props.quotaConfig?.autoResumeOnReset !== false;
+  const [quotaEnabled, setQuotaEnabled] = useState(initQuotaEnabled);
+  const quotaEnabledRef = useRef(initQuotaEnabled);
+  const [quotaWarnPct, setQuotaWarnPct] = useState(initQuotaWarn);
+  const quotaWarnPctRef = useRef(initQuotaWarn);
+  const [quotaResetBufSec, setQuotaResetBufSec] = useState(initQuotaBuffer);
+  const quotaResetBufSecRef = useRef(initQuotaBuffer);
+  const [quotaNotifyTeam, setQuotaNotifyTeam] = useState(initQuotaNotify);
+  const quotaNotifyTeamRef = useRef(initQuotaNotify);
+  const [quotaAutoResume, setQuotaAutoResume] = useState(initQuotaAutoResume);
+  const quotaAutoResumeRef = useRef(initQuotaAutoResume);
+  const [quotaField, setQuotaField] = useState(0);
+  const quotaFieldRef = useRef(0);
+
+  const updateQuotaField = (next: number) => {
+    const norm = ((next % QUOTA_FIELD_COUNT) + QUOTA_FIELD_COUNT) % QUOTA_FIELD_COUNT;
+    quotaFieldRef.current = norm;
+    setQuotaField(norm);
+  };
+
+  const saveQuotaSettings = () => {
+    if (saving) return;
+    setSaving(true);
+    setError(null);
+    setStatusMsg(null);
+    void props
+      .onUpdateConfig({
+        quota: {
+          enabled: quotaEnabledRef.current,
+          warningThresholdPct: quotaWarnPctRef.current,
+          resetBufferSeconds: quotaResetBufSecRef.current,
+          notifyTeamChannel: quotaNotifyTeamRef.current,
+          autoResumeOnReset: quotaAutoResumeRef.current,
+        },
+      })
+      .then(() => {
+        setStatusMsg(
+          `Saved quota settings (warning ${quotaWarnPctRef.current}%, buffer ${quotaResetBufSecRef.current}s)`,
+        );
+        setSaving(false);
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : String(err));
+        setSaving(false);
+      });
+  };
+
+  // ── Notifications & Phone / Plugin Approvals ──────────────────────────────────────────────────
+  const initNotifEnabled = props.notificationsConfig?.enabled !== false;
+  const initNotifMacos = props.notificationsConfig?.macosBanner !== false;
+  const initNotifMaxPerHour = props.notificationsConfig?.maxPerHour ?? 5;
+  const initPluginApprovals = props.pluginApprovalsEnabled !== false;
+  const [notifEnabled, setNotifEnabled] = useState(initNotifEnabled);
+  const notifEnabledRef = useRef(initNotifEnabled);
+  const [notifMacos, setNotifMacos] = useState(initNotifMacos);
+  const notifMacosRef = useRef(initNotifMacos);
+  const [notifMaxPerHour, setNotifMaxPerHour] = useState(initNotifMaxPerHour);
+  const notifMaxPerHourRef = useRef(initNotifMaxPerHour);
+  const [pluginApprovalsOn, setPluginApprovalsOn] = useState(initPluginApprovals);
+  const pluginApprovalsOnRef = useRef(initPluginApprovals);
+  const [notifField, setNotifField] = useState(0);
+  const notifFieldRef = useRef(0);
+
+  const updateNotifField = (next: number) => {
+    const norm = ((next % NOTIFICATIONS_FIELD_COUNT) + NOTIFICATIONS_FIELD_COUNT) % NOTIFICATIONS_FIELD_COUNT;
+    notifFieldRef.current = norm;
+    setNotifField(norm);
+  };
+
+  const togglePluginApprovalsLive = () => {
+    const prev = pluginApprovalsOnRef.current;
+    const next = !prev;
+    pluginApprovalsOnRef.current = next;
+    setPluginApprovalsOn(next);
+    setError(null);
+    setStatusMsg(null);
+    if (!props.onSetPluginApprovals) {
+      setStatusMsg(`Phone / plugin approvals ${next ? "on" : "off"}`);
+      return;
+    }
+    void props
+      .onSetPluginApprovals({ enabled: next })
+      .then(() => {
+        setStatusMsg(`Saved phone / plugin approvals ${next ? "on" : "off"}`);
+      })
+      .catch((err) => {
+        pluginApprovalsOnRef.current = prev;
+        setPluginApprovalsOn(prev);
+        setError(err instanceof Error ? err.message : String(err));
+      });
+  };
+
+  const saveNotificationsSettings = () => {
+    if (saving) return;
+    setSaving(true);
+    setError(null);
+    setStatusMsg(null);
+    void props
+      .onUpdateConfig({
+        notifications: {
+          enabled: notifEnabledRef.current,
+          macosBanner: notifMacosRef.current,
+          rateLimit: { maxPerHour: notifMaxPerHourRef.current },
+        },
+      })
+      .then(() => {
+        setStatusMsg(
+          `Saved notifications (${notifEnabledRef.current ? "on" : "off"}, max ${notifMaxPerHourRef.current}/hr)`,
+        );
+        setSaving(false);
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : String(err));
+        setSaving(false);
+      });
   };
 
   // ── Teams (opens the existing Team Settings dialog) ───────────────────────────────────────────
@@ -429,7 +698,7 @@ export function SettingsModal(props: SettingsModalProps) {
       reducedOnRef.current = next;
       setReducedOn(next);
       commitAppearance({ reducedMotion: next });
-    } else {
+    } else if (field === 3) {
       if (analyticsPinnedBy) {
         setStatusMsg(null);
         setError(`Local analytics is pinned by ${analyticsPinnedBy} — unset it to change it here.`);
@@ -451,6 +720,36 @@ export function SettingsModal(props: SettingsModalProps) {
           setAnalyticsOn(prev);
           setError(err instanceof Error ? err.message : String(err));
         });
+    } else {
+      if (viewerSurfacePinnedBy) {
+        setStatusMsg(null);
+        setError(`Review viewer is pinned by ${viewerSurfacePinnedBy} — unset it to change it here.`);
+        return;
+      }
+      if (!props.onChangeViewerSurface && (props.previewMode || isPreviewHq2Home())) {
+        setStatusMsg(null);
+        setError("Refused to modify viewer.json from Preview mode — use HQ2_VIEWER_SURFACE instead.");
+        return;
+      }
+      const curIdx = VIEWER_SURFACE_OPTIONS.indexOf(viewerSurfaceRef.current);
+      const next =
+        VIEWER_SURFACE_OPTIONS[
+          ((curIdx < 0 ? 0 : curIdx) + delta + VIEWER_SURFACE_OPTIONS.length) %
+            VIEWER_SURFACE_OPTIONS.length
+        ]!;
+      try {
+        if (props.onChangeViewerSurface) {
+          props.onChangeViewerSurface(next);
+        } else {
+          writeOperatorViewerSurface(next);
+        }
+        viewerSurfaceRef.current = next;
+        setViewerSurface(next);
+        setError(null);
+        setStatusMsg(`Saved review viewer ${next} (next open)`);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     }
   };
 
@@ -516,6 +815,189 @@ export function SettingsModal(props: SettingsModalProps) {
       if (key.name === "return" || key.name === "right" || key.name === "tab" || key.sequence === "l") {
         key.preventDefault();
         updateFocusPane("content");
+        return;
+      }
+      return;
+    }
+
+    // Built-in `point-person` section: ↑/↓ field · ←/→/Space change · ↵/Ctrl+S save.
+    if (curSec === "point-person") {
+      if (key.name === "escape") {
+        key.preventDefault();
+        updateFocusPane("nav");
+        return;
+      }
+      if (key.ctrl && key.name === "s") {
+        key.preventDefault();
+        savePointPersonSettings();
+        return;
+      }
+      if (key.name === "up" || key.sequence === "k") {
+        key.preventDefault();
+        updatePpField(ppFieldRef.current - 1);
+        return;
+      }
+      if (key.name === "down" || key.name === "tab" || key.sequence === "j") {
+        key.preventDefault();
+        updatePpField(ppFieldRef.current + 1);
+        return;
+      }
+      if (key.name === "left" || key.sequence === "h" || key.name === "right" || key.name === "space" || key.sequence === "l") {
+        key.preventDefault();
+        const dir: 1 | -1 = key.name === "left" || key.sequence === "h" ? -1 : 1;
+        if (ppFieldRef.current === 0) {
+          const next = (ppCriteriaIdxRef.current + dir + CRITERIA_PRESETS.length) % CRITERIA_PRESETS.length;
+          ppCriteriaIdxRef.current = next;
+          setPpCriteriaIdx(next);
+        } else {
+          const cur = ppFamilyOrderRef.current;
+          const next =
+            cur.length > 1
+              ? dir > 0
+                ? [...cur.slice(1), cur[0]!]
+                : [cur[cur.length - 1]!, ...cur.slice(0, -1)]
+              : cur;
+          ppFamilyOrderRef.current = next;
+          setPpFamilyOrder(next);
+        }
+        return;
+      }
+      if (key.name === "return" || key.name === "kpenter") {
+        key.preventDefault();
+        savePointPersonSettings();
+        return;
+      }
+      return;
+    }
+
+    // Built-in `quota` section: ↑/↓ field · ←/→/Space change · ↵/Ctrl+S save.
+    if (curSec === "quota") {
+      if (key.name === "escape") {
+        key.preventDefault();
+        updateFocusPane("nav");
+        return;
+      }
+      if (key.ctrl && key.name === "s") {
+        key.preventDefault();
+        saveQuotaSettings();
+        return;
+      }
+      if (key.name === "up" || key.sequence === "k") {
+        key.preventDefault();
+        updateQuotaField(quotaFieldRef.current - 1);
+        return;
+      }
+      if (key.name === "down" || key.name === "tab" || key.sequence === "j") {
+        key.preventDefault();
+        updateQuotaField(quotaFieldRef.current + 1);
+        return;
+      }
+      if (key.name === "left" || key.sequence === "h" || key.name === "right" || key.name === "space" || key.sequence === "l") {
+        key.preventDefault();
+        const dir: 1 | -1 = key.name === "left" || key.sequence === "h" ? -1 : 1;
+        const f = quotaFieldRef.current;
+        if (f === 0) {
+          const next = !quotaEnabledRef.current;
+          quotaEnabledRef.current = next;
+          setQuotaEnabled(next);
+        } else if (f === 1) {
+          const steps = [...QUOTA_WARNING_STEPS];
+          const curIdx = steps.indexOf(quotaWarnPctRef.current as (typeof QUOTA_WARNING_STEPS)[number]);
+          const next =
+            curIdx >= 0
+              ? steps[(curIdx + dir + steps.length) % steps.length]!
+              : dir > 0
+                ? Math.min(100, quotaWarnPctRef.current + 5)
+                : Math.max(50, quotaWarnPctRef.current - 5);
+          quotaWarnPctRef.current = next;
+          setQuotaWarnPct(next);
+        } else if (f === 2) {
+          const steps = [...QUOTA_RESET_BUFFER_STEPS];
+          const curIdx = steps.indexOf(quotaResetBufSecRef.current as (typeof QUOTA_RESET_BUFFER_STEPS)[number]);
+          const next =
+            curIdx >= 0
+              ? steps[(curIdx + dir + steps.length) % steps.length]!
+              : dir > 0
+                ? Math.min(300, quotaResetBufSecRef.current + 15)
+                : Math.max(0, quotaResetBufSecRef.current - 15);
+          quotaResetBufSecRef.current = next;
+          setQuotaResetBufSec(next);
+        } else if (f === 3) {
+          const next = !quotaNotifyTeamRef.current;
+          quotaNotifyTeamRef.current = next;
+          setQuotaNotifyTeam(next);
+        } else if (f === 4) {
+          const next = !quotaAutoResumeRef.current;
+          quotaAutoResumeRef.current = next;
+          setQuotaAutoResume(next);
+        }
+        return;
+      }
+      if (key.name === "return" || key.name === "kpenter") {
+        key.preventDefault();
+        saveQuotaSettings();
+        return;
+      }
+      return;
+    }
+
+    // Built-in `notifications` section: ↑/↓ field · ←/→/Space toggle/cycle · ↵/Ctrl+S save notifications.
+    if (curSec === "notifications") {
+      if (key.name === "escape") {
+        key.preventDefault();
+        updateFocusPane("nav");
+        return;
+      }
+      if (key.ctrl && key.name === "s") {
+        key.preventDefault();
+        saveNotificationsSettings();
+        return;
+      }
+      if (key.name === "up" || key.sequence === "k") {
+        key.preventDefault();
+        updateNotifField(notifFieldRef.current - 1);
+        return;
+      }
+      if (key.name === "down" || key.name === "tab" || key.sequence === "j") {
+        key.preventDefault();
+        updateNotifField(notifFieldRef.current + 1);
+        return;
+      }
+      if (key.name === "left" || key.sequence === "h" || key.name === "right" || key.name === "space" || key.sequence === "l") {
+        key.preventDefault();
+        const dir: 1 | -1 = key.name === "left" || key.sequence === "h" ? -1 : 1;
+        const f = notifFieldRef.current;
+        if (f === 0) {
+          const next = !notifEnabledRef.current;
+          notifEnabledRef.current = next;
+          setNotifEnabled(next);
+        } else if (f === 1) {
+          const next = !notifMacosRef.current;
+          notifMacosRef.current = next;
+          setNotifMacos(next);
+        } else if (f === 2) {
+          const steps = [...NOTIFY_MAX_PER_HOUR_STEPS];
+          const curIdx = steps.indexOf(notifMaxPerHourRef.current as (typeof NOTIFY_MAX_PER_HOUR_STEPS)[number]);
+          const next =
+            curIdx >= 0
+              ? steps[(curIdx + dir + steps.length) % steps.length]!
+              : dir > 0
+                ? Math.min(50, notifMaxPerHourRef.current + 1)
+                : Math.max(1, notifMaxPerHourRef.current - 1);
+          notifMaxPerHourRef.current = next;
+          setNotifMaxPerHour(next);
+        } else if (f === 3) {
+          togglePluginApprovalsLive();
+        }
+        return;
+      }
+      if (key.name === "return" || key.name === "kpenter") {
+        key.preventDefault();
+        if (notifFieldRef.current === 3) {
+          togglePluginApprovalsLive();
+        } else {
+          saveNotificationsSettings();
+        }
         return;
       }
       return;
@@ -764,7 +1246,7 @@ export function SettingsModal(props: SettingsModalProps) {
                 justifyContent="space-between"
                 backgroundColor={isSel ? T.selection : T.pane}
                 height={1}
-                paddingRight={1}
+                paddingRight={sec.shortcut ? 1 : 0}
               >
                 <text wrapMode="none" height={1}>
                   <span fg={isSel ? (focusPane === "nav" ? T.focus : T.dim) : T.faint}>{isSel ? "▸ " : "  "}</span>
@@ -892,6 +1374,249 @@ export function SettingsModal(props: SettingsModalProps) {
               onRestartAgents={props.onRestartAgentsForPrompt}
               onClose={() => updateFocusPane("nav")}
             />
+          ) : activeSection === "point-person" ? (
+            (() => {
+              const criteriaOrder = CRITERIA_PRESETS[ppCriteriaIdx] ?? CRITERIA_PRESETS[0]!;
+              const draftRanking: PointPersonRankingConfig = {
+                primaryOrder: criteriaOrder[0] === "size" ? "size-first" : "family-first",
+                criteriaOrder,
+                familyOrder: ppFamilyOrder,
+                smallModelPatterns: baseRanking.smallModelPatterns,
+              };
+              const rosterCandidates = (props.sessions ?? []).filter(
+                (s) => s.kind !== "assistant" && s.kind !== "work",
+              );
+              const previewDetails = resolveConversationPointPersonDetails({
+                conversationId: "settings-preview",
+                participants: rosterCandidates,
+                ranking: draftRanking,
+                harnessQuotas: props.harnessQuotas,
+                probingQuotaKeys: props.probingQuotaKeys,
+                disconnectedHosts: collectDisconnectedHosts(props.hosts),
+              });
+              const previewDesignated = previewDetails.designated;
+              const previewEffective = previewDetails.effective;
+              return (
+                <DialogFrame
+                  embedded
+                  title="Point person ranking"
+                  embeddedAside="saved to workspace.json"
+                  width={contentW}
+                >
+                  <Note
+                    width={contentW}
+                    text="Chooses who answers unmentioned team or group messages by default (per-conversation overrides always win)."
+                  />
+                  <box marginTop={1} flexDirection="column" flexShrink={0}>
+                    <FieldRow focused={contentFocused && ppField === 0} label="Criteria order" labelWidth={labelW}>
+                      <CycleValue
+                        value={criteriaOrder.map((c) => CRITERION_LABELS[c]).join(" → ")}
+                        focused={contentFocused && ppField === 0}
+                        width={valueW}
+                      />
+                    </FieldRow>
+                    <FieldRow focused={contentFocused && ppField === 1} label="Family priority" labelWidth={labelW}>
+                      <CycleValue
+                        value={ppFamilyOrder.join(" → ")}
+                        focused={contentFocused && ppField === 1}
+                        width={valueW}
+                      />
+                    </FieldRow>
+                  </box>
+
+                  <box marginTop={1} flexDirection="column" flexShrink={0}>
+                    {previewDesignated ? (
+                      <text fg={T.dim} wrapMode="none">
+                        {truncateToWidth(
+                          `Roster preview: ${previewDesignated.name} (${previewDesignated.model || previewDesignated.settings.model || "unknown"}) answers by default`,
+                          contentW,
+                        )}
+                      </text>
+                    ) : (
+                      <Note width={contentW} text="Roster preview: no active team or standalone agents yet." />
+                    )}
+                    {previewDetails.isFallback && previewEffective && previewDesignated ? (
+                      <text fg={T.warn} wrapMode="none">
+                        {truncateToWidth(
+                          `Active coverage: ${previewEffective.name} covering for ${previewDesignated.name}`,
+                          contentW,
+                        )}
+                      </text>
+                    ) : previewDetails.waitingForPointPerson ? (
+                      <text fg={T.warn} wrapMode="none">
+                        Waiting for a point person (all running members currently paused)
+                      </text>
+                    ) : null}
+                    <Note
+                      width={contentW}
+                      text={`Small-model tokens: ${baseRanking.smallModelPatterns.join(", ")}`}
+                    />
+                  </box>
+
+                  <StatusLine text={statusMsg} width={contentW} />
+                  <ErrorLine text={error} />
+
+                  <box flexGrow={1} />
+                  <DialogFooter
+                    width={contentW}
+                    busy={saving}
+                    busyLabel="Saving…"
+                    hints={[
+                      { key: "↑↓", label: "field", priority: 3 },
+                      { key: "←→", label: "change", priority: 2 },
+                      { key: "↵", label: "save", priority: 4 },
+                      { key: "Ctrl+S", label: "save", priority: 0 },
+                      { key: "esc", label: "sections", priority: 1 },
+                    ]}
+                  />
+                </DialogFrame>
+              );
+            })()
+          ) : activeSection === "quota" ? (
+            <DialogFrame embedded title="Quota & Failover" embeddedAside="saved to config.json" width={contentW}>
+              <FieldRow focused={contentFocused && quotaField === 0} label="Quota handling" labelWidth={labelW}>
+                <ToggleValue
+                  on={quotaEnabled}
+                  note="pause exhausted buckets & cover automatically"
+                  width={valueW}
+                />
+              </FieldRow>
+              <FieldRow focused={contentFocused && quotaField === 1} label="Warning threshold" labelWidth={labelW}>
+                <CycleValue
+                  value={`${quotaWarnPct}%`}
+                  note="proactive team heads-up (no handoff)"
+                  focused={contentFocused && quotaField === 1}
+                  width={valueW}
+                />
+              </FieldRow>
+              <FieldRow focused={contentFocused && quotaField === 2} label="Reset buffer" labelWidth={labelW}>
+                <CycleValue
+                  value={`${quotaResetBufSec}s`}
+                  note="wait after reported reset before probing"
+                  focused={contentFocused && quotaField === 2}
+                  width={valueW}
+                />
+              </FieldRow>
+              <FieldRow focused={contentFocused && quotaField === 3} label="Notify team" labelWidth={labelW}>
+                <ToggleValue
+                  on={quotaNotifyTeam}
+                  note="post deduplicated [quota] handoff notice"
+                  width={valueW}
+                />
+              </FieldRow>
+              <FieldRow focused={contentFocused && quotaField === 4} label="Auto-resume" labelWidth={labelW}>
+                <ToggleValue
+                  on={quotaAutoResume}
+                  note="probe & resume paused sessions after reset"
+                  width={valueW}
+                />
+              </FieldRow>
+
+              <box marginTop={1} flexDirection="column" flexShrink={0}>
+                <Note
+                  width={contentW}
+                  text="When the designated point person exhausts quota, the next ranked available teammate covers until recovery is confirmed."
+                />
+              </box>
+
+              <StatusLine text={statusMsg} width={contentW} />
+              <ErrorLine text={error} />
+
+              <box flexGrow={1} />
+              <DialogFooter
+                width={contentW}
+                busy={saving}
+                busyLabel="Saving…"
+                hints={[
+                  { key: "↑↓", label: "field", priority: 3 },
+                  { key: "←→", label: "change", priority: 2 },
+                  { key: "↵", label: "save", priority: 4 },
+                  { key: "Ctrl+S", label: "save", priority: 0 },
+                  { key: "esc", label: "sections", priority: 1 },
+                ]}
+              />
+            </DialogFrame>
+          ) : activeSection === "notifications" ? (
+            (() => {
+              const ntfyTopic = props.notificationsConfig?.ntfyTopic;
+              const ntfyServer = props.notificationsConfig?.ntfyServer || "https://ntfy.sh";
+              const ntfySummary = ntfyTopic
+                ? `ntfy: ${ntfyServer} / ${ntfyTopic}${props.notificationsConfig?.hasToken ? " (token set)" : ""}`
+                : "ntfy: not configured (run `hq2 notify setup`)";
+              const allowlistSummary =
+                props.pluginApprovalTeamIds === undefined
+                  ? "Team allowlist: all teams"
+                  : props.pluginApprovalTeamIds.length === 0
+                    ? "Team allowlist: none"
+                    : `Team allowlist: ${props.pluginApprovalTeamIds.join(", ")}`;
+              const pairedCount =
+                (props.pairedHumanActorIds?.length ?? 0) + (props.pairedHumanHandles?.length ?? 0);
+              const slackCount = props.slackSyncedChannels?.length ?? 0;
+              return (
+                <DialogFrame
+                  embedded
+                  title="Notifications & Phone Approvals"
+                  embeddedAside="saved to config.json"
+                  width={contentW}
+                >
+                  <FieldRow focused={contentFocused && notifField === 0} label="Notifications" labelWidth={labelW}>
+                    <ToggleValue
+                      on={notifEnabled}
+                      note="allow authorized agents to send push alerts"
+                      width={valueW}
+                    />
+                  </FieldRow>
+                  <FieldRow focused={contentFocused && notifField === 1} label="macOS banner" labelWidth={labelW}>
+                    <ToggleValue
+                      on={notifMacos}
+                      note="show local Notification Center banner"
+                      width={valueW}
+                    />
+                  </FieldRow>
+                  <FieldRow focused={contentFocused && notifField === 2} label="Rate limit" labelWidth={labelW}>
+                    <CycleValue
+                      value={`${notifMaxPerHour} / hr`}
+                      note="max notifications per agent per rolling hour"
+                      focused={contentFocused && notifField === 2}
+                      width={valueW}
+                    />
+                  </FieldRow>
+                  <FieldRow focused={contentFocused && notifField === 3} label="Phone approvals" labelWidth={labelW}>
+                    <ToggleValue
+                      on={pluginApprovalsOn}
+                      note="live switch for Slack / plugin approvals"
+                      width={valueW}
+                    />
+                  </FieldRow>
+
+                  <box marginTop={1} flexDirection="column" flexShrink={0}>
+                    <Note width={contentW} text={ntfySummary} />
+                    <Note width={contentW} text={allowlistSummary} />
+                    <Note
+                      width={contentW}
+                      text={`Paired humans: ${pairedCount} · Slack synced channels: ${slackCount}`}
+                    />
+                  </box>
+
+                  <StatusLine text={statusMsg} width={contentW} />
+                  <ErrorLine text={error} />
+
+                  <box flexGrow={1} />
+                  <DialogFooter
+                    width={contentW}
+                    busy={saving}
+                    busyLabel="Saving…"
+                    hints={[
+                      { key: "↑↓", label: "field", priority: 3 },
+                      { key: "←→", label: "change", priority: 2 },
+                      { key: "↵", label: "save", priority: 4 },
+                      { key: "Ctrl+S", label: "save", priority: 0 },
+                      { key: "esc", label: "sections", priority: 1 },
+                    ]}
+                  />
+                </DialogFrame>
+              );
+            })()
           ) : activeSection === "appearance" ? (
             <DialogFrame embedded title="Appearance" embeddedAside="saved to tui.json" width={contentW}>
               <FieldRow focused={contentFocused && appearanceField === 0} label="Theme" labelWidth={labelW}>
@@ -957,6 +1682,20 @@ export function SettingsModal(props: SettingsModalProps) {
                 <ToggleValue
                   on={analyticsOn}
                   note={analyticsPinnedBy ? `pinned by ${analyticsPinnedBy}` : "local-only, no message text"}
+                  width={valueW}
+                />
+              </FieldRow>
+              <FieldRow focused={contentFocused && appearanceField === 4} label="Review viewer" labelWidth={labelW}>
+                <CycleValue
+                  value={viewerSurface}
+                  note={
+                    viewerSurfacePinnedBy
+                      ? `pinned by ${viewerSurfacePinnedBy}`
+                      : viewerSurface === "viewer"
+                        ? "docked macOS window (viewer.json)"
+                        : "default browser (viewer.json)"
+                  }
+                  focused={contentFocused && appearanceField === 4}
                   width={valueW}
                 />
               </FieldRow>

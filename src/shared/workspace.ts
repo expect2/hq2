@@ -1,5 +1,13 @@
 import { describeSessionChoices } from "./session-target.js";
-import type { AgentSession, BoardMessage, EffortLevel, Team } from "./protocol.js";
+import type {
+  AgentSession,
+  BoardMessage,
+  EffortLevel,
+  HarnessQuotaState,
+  HostRuntimeState,
+  Team,
+} from "./protocol.js";
+import { isQuotaExhaustedForSession, isQuotaProbingForSession } from "./quota.js";
 
 /** Known model family identifiers used for configurable point-person ranking. */
 export type ModelFamily = "claude" | "gemini" | "astra" | "other";
@@ -337,35 +345,188 @@ export function resolveGroupMemberSessions(
   return result;
 }
 
+export type PointPersonUnavailableReason = "quota_limited" | "crashed" | "disconnected";
+
+export interface PointPersonAvailabilityOptions {
+  harnessQuotas?: Record<string, HarnessQuotaState>;
+  probingQuotaKeys?: ReadonlySet<string> | readonly string[];
+  disconnectedHosts?: ReadonlySet<string>;
+}
+
+export interface ResolvedPointPerson {
+  /** Session that should answer role-addressed messages right now (`undefined` if none eligible/running). */
+  effective: AgentSession | undefined;
+  /** Designated point person from manual override or ranking (may be temporarily unavailable). */
+  designated: AgentSession | undefined;
+  /** True when `effective` is a temporary cover because `designated` is unavailable. */
+  isFallback: boolean;
+  /** Why `designated` is currently unavailable (set when `isFallback` or `waitingForPointPerson`). */
+  fallbackReason?: PointPersonUnavailableReason;
+  /** True when at least one participant is running, yet every running participant is currently unavailable. */
+  waitingForPointPerson: boolean;
+}
+
+/**
+ * Returns the set of remote host aliases whose runtime state is NOT `"connected"`.
+ */
+export function collectDisconnectedHosts(
+  hosts?: readonly Pick<HostRuntimeState, "alias" | "status">[],
+): Set<string> {
+  const disconnected = new Set<string>();
+  if (!hosts) return disconnected;
+  for (const h of hosts) {
+    if (h.alias && h.alias !== "local" && h.status !== "connected") {
+      disconnected.add(h.alias);
+    }
+  }
+  return disconnected;
+}
+
+/**
+ * Determines whether a running participant is temporarily unavailable to accept new
+ * role-addressed point-person work (disconnected remote host, crashed, quota-exhausted,
+ * or awaiting confirmation of a post-reset recovery probe).
+ *
+ * Quota `warning` and ordinary `working` / `waiting_for_input` statuses stay ELIGIBLE.
+ */
+export function isSessionUnavailableForPointPerson(
+  session: AgentSession,
+  opts?: PointPersonAvailabilityOptions,
+): { unavailable: boolean; reason?: PointPersonUnavailableReason } {
+  if (session.host !== "local" && opts?.disconnectedHosts?.has(session.host)) {
+    return { unavailable: true, reason: "disconnected" };
+  }
+  if (session.status === "crashed") {
+    return { unavailable: true, reason: "crashed" };
+  }
+  if (session.status === "quota_limited") {
+    return { unavailable: true, reason: "quota_limited" };
+  }
+  if (isQuotaExhaustedForSession(opts?.harnessQuotas, session)) {
+    return { unavailable: true, reason: "quota_limited" };
+  }
+  if (isQuotaProbingForSession(opts?.probingQuotaKeys, session)) {
+    return { unavailable: true, reason: "quota_limited" };
+  }
+  return { unavailable: false };
+}
+
+/**
+ * Resolves the designated and effective (possibly covering) point person for a team or group.
+ * - Uses manual override when present among running participants, else the configured ranking comparator.
+ * - Automatically fails over to the next available participant by the same ranking when the
+ *   designated point person is quota-exhausted, probing post-reset recovery, crashed, or on a
+ *   disconnected remote host.
+ * - Reports `waitingForPointPerson: true` when at least one member is running but all running
+ *   members are unavailable.
+ */
+export function resolveConversationPointPersonDetails(options: {
+  conversationId: string;
+  participants: readonly AgentSession[];
+  overrideSessionId?: string;
+  ranking?: PointPersonRankingConfig;
+  harnessQuotas?: Record<string, HarnessQuotaState>;
+  probingQuotaKeys?: ReadonlySet<string> | readonly string[];
+  disconnectedHosts?: ReadonlySet<string>;
+}): ResolvedPointPerson {
+  const ranking = options.ranking ?? DEFAULT_POINT_PERSON_RANKING;
+  const indexedParticipants = options.participants.map((session, index) => ({ session, index }));
+  const running = indexedParticipants.filter(
+    ({ session }) => session.desiredState === "running" && session.status !== "stopped",
+  );
+
+  if (running.length === 0) {
+    if (indexedParticipants.length === 0) {
+      return {
+        effective: undefined,
+        designated: undefined,
+        isFallback: false,
+        waitingForPointPerson: false,
+      };
+    }
+    const manualStopped = options.overrideSessionId
+      ? indexedParticipants.find(({ session }) => session.id === options.overrideSessionId)?.session
+      : undefined;
+    const designated =
+      manualStopped ??
+      [...indexedParticipants].sort((a, b) => comparePointPersonCandidates(a, b, ranking))[0]?.session;
+    return {
+      effective: undefined,
+      designated,
+      isFallback: false,
+      waitingForPointPerson: false,
+    };
+  }
+
+  const manualRunning = options.overrideSessionId
+    ? running.find(({ session }) => session.id === options.overrideSessionId)?.session
+    : undefined;
+  const rankedRunning = [...running].sort((a, b) => comparePointPersonCandidates(a, b, ranking));
+  const designated = manualRunning ?? rankedRunning[0]?.session;
+
+  const availOpts: PointPersonAvailabilityOptions = {
+    harnessQuotas: options.harnessQuotas,
+    probingQuotaKeys: options.probingQuotaKeys,
+    disconnectedHosts: options.disconnectedHosts,
+  };
+  const designatedAvail = designated
+    ? isSessionUnavailableForPointPerson(designated, availOpts)
+    : { unavailable: false };
+
+  if (designated && !designatedAvail.unavailable) {
+    return {
+      effective: designated,
+      designated,
+      isFallback: false,
+      waitingForPointPerson: false,
+    };
+  }
+
+  const available = running.filter(
+    ({ session }) => !isSessionUnavailableForPointPerson(session, availOpts).unavailable,
+  );
+  if (available.length > 0) {
+    const rankedAvailable = [...available].sort((a, b) =>
+      comparePointPersonCandidates(a, b, ranking),
+    );
+    return {
+      effective: rankedAvailable[0]!.session,
+      designated,
+      isFallback: true,
+      fallbackReason: designatedAvail.reason,
+      waitingForPointPerson: false,
+    };
+  }
+
+  return {
+    effective: undefined,
+    designated,
+    isFallback: false,
+    fallbackReason: designatedAvail.reason,
+    waitingForPointPerson: true,
+  };
+}
+
 /**
  * Resolves the active point person for a conversation (team or group).
  * - Only participants of that conversation are eligible (`hq2` only if explicitly a participant).
  * - Respects explicit manual override if that member is still an active participant.
- * - Falls back cleanly via configurable model ranking if override is absent, stopped, or removed.
+ * - Fails over automatically to the highest-ranked available member when unavailable.
+ * - Falls back cleanly to the designated stopped participant when zero members are running (legacy callers).
  */
 export function resolveConversationPointPerson(options: {
   conversationId: string;
   participants: readonly AgentSession[];
   overrideSessionId?: string;
   ranking?: PointPersonRankingConfig;
+  harnessQuotas?: Record<string, HarnessQuotaState>;
+  probingQuotaKeys?: ReadonlySet<string> | readonly string[];
+  disconnectedHosts?: ReadonlySet<string>;
 }): AgentSession | undefined {
-  const active = options.participants.filter(
-    (s) => s.desiredState === "running" && s.status !== "stopped",
-  );
-  const pool = active.length > 0 ? active : [...options.participants];
-  if (pool.length === 0) return undefined;
-
-  if (options.overrideSessionId) {
-    const manual = pool.find((s) => s.id === options.overrideSessionId);
-    if (manual) return manual;
-  }
-
-  const ranking = options.ranking ?? DEFAULT_POINT_PERSON_RANKING;
-  const ranked = pool
-    .map((session, index) => ({ session, index }))
-    .sort((a, b) => comparePointPersonCandidates(a, b, ranking));
-
-  return ranked[0]?.session;
+  const details = resolveConversationPointPersonDetails(options);
+  if (details.effective) return details.effective;
+  if (details.waitingForPointPerson) return undefined;
+  return details.designated;
 }
 
 /**
@@ -575,14 +736,31 @@ export interface HumanMessageRecipientInput {
   threadParticipantProfiles?: ReadonlySet<string>;
   /** Lowercase profile of the agent that authored an open decision/question root, if applicable. */
   decisionAuthorProfile?: string;
+  /** Shared per-(host, harness[, bucket]) quota states for point-person failover. */
+  harnessQuotas?: Record<string, HarnessQuotaState>;
+  /** Quota bucket keys currently undergoing a post-reset recovery probe. */
+  probingQuotaKeys?: ReadonlySet<string> | readonly string[];
+  /** Remote host aliases that are currently disconnected/offline. */
+  disconnectedHosts?: ReadonlySet<string>;
 }
 
 export interface HumanMessageRecipientResult {
   ambiguity?: string;
   /** Routing mode that produced this exclusive recipient set. */
-  mode: "all" | "mention" | "decision_author" | "point_person" | "thread_participants" | "none";
+  mode:
+    | "all"
+    | "mention"
+    | "decision_author"
+    | "point_person"
+    | "waiting_point_person"
+    | "thread_participants"
+    | "none";
   /** Running sessions that WILL receive this message (deduplicated). */
   recipients: AgentSession[];
+  /** True when all running members of a team/group are temporarily unavailable and the message is held. */
+  waitingForPointPerson?: boolean;
+  /** Detailed point-person resolution when routing a team/group role-addressed message. */
+  pointPerson?: ResolvedPointPerson;
   /** Explicitly addressed sessions that are currently stopped/unavailable (never redirected!). */
   stoppedTargets: AgentSession[];
   /** Running recipients that are busy/blocked/attached so the message will queue/hold. */
@@ -763,31 +941,48 @@ export function resolveHumanMessageRecipients(
     };
   }
 
-  // 3. Team or Group conversation -> wake ONLY the conversation's point person
+  // 3. Team or Group conversation -> wake ONLY the conversation's effective point person (or hold if all unavailable)
   if (input.conversationKind === "team" || input.conversationKind === "group") {
-    const pointPerson = resolveConversationPointPerson({
+    const details = resolveConversationPointPersonDetails({
       conversationId: input.conversationId ?? "",
       participants: input.participants,
       overrideSessionId: input.pointPersonOverrideId,
       ranking: input.pointPersonRanking,
+      harnessQuotas: input.harnessQuotas,
+      probingQuotaKeys: input.probingQuotaKeys,
+      disconnectedHosts: input.disconnectedHosts,
     });
-    if (pointPerson && isRunning(pointPerson)) {
+    if (details.effective && isRunning(details.effective)) {
       return {
         mode: "point_person",
-        recipients: [pointPerson],
+        recipients: [details.effective],
         stoppedTargets: [],
-        queuedTargets: isSessionBusyOrHeld(pointPerson) ? [pointPerson] : [],
+        queuedTargets: isSessionBusyOrHeld(details.effective) ? [details.effective] : [],
         guestInvites: [],
         reinvitedGuestProfiles: [],
+        pointPerson: details,
+      };
+    }
+    if (details.waitingForPointPerson) {
+      return {
+        mode: "waiting_point_person",
+        recipients: [],
+        waitingForPointPerson: true,
+        stoppedTargets: [],
+        queuedTargets: [],
+        guestInvites: [],
+        reinvitedGuestProfiles: [],
+        pointPerson: details,
       };
     }
     return {
       mode: "none",
       recipients: [],
-      stoppedTargets: pointPerson ? [pointPerson] : [],
+      stoppedTargets: details.designated ? [details.designated] : [],
       queuedTargets: [],
       guestInvites: [],
       reinvitedGuestProfiles: [],
+      pointPerson: details,
     };
   }
 

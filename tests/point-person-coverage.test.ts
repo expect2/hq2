@@ -1,0 +1,914 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BoardRouter } from "../src/daemon/board-router.js";
+import { Hq2Daemon } from "../src/daemon/index.js";
+import type { TmuxController } from "../src/daemon/tmux.js";
+import { harnessQuotaKey } from "../src/shared/quota.js";
+import type {
+  AgentSession,
+  BoardMessage,
+  DaemonSnapshot,
+  HarnessQuotaState,
+  Hq2DaemonState,
+  Team,
+} from "../src/shared/protocol.js";
+import {
+  collectDisconnectedHosts,
+  DEFAULT_POINT_PERSON_RANKING,
+  isSessionUnavailableForPointPerson,
+  resolveConversationPointPersonDetails,
+  resolveHumanMessageRecipients,
+  teamConversationId,
+} from "../src/shared/workspace.js";
+import { resolveComposerAudience } from "../src/tui/redesign/model.js";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) {
+    await fn();
+  }
+});
+
+function makeTempHome(prefix = "hq2-pp-cov-"): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanups.push(() => {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  });
+  return dir;
+}
+
+function makeFakeTmux(
+  sentLog?: Array<{ session: string; text: string }>,
+  liveSessionNames: string[] = ["hq2-s-fable", "hq2-s-neon", "hq2-s-astra"],
+): TmuxController {
+  return {
+    listSessions: async () =>
+      liveSessionNames.map((name) => ({ name, attachedClients: 0, paneDead: false })),
+    hasSession: async (name: string) => liveSessionNames.includes(name),
+    createSession: async () => {},
+    killSession: async () => {},
+    sendText: async (session: string, text: string) => {
+      sentLog?.push({ session, text });
+    },
+    sendKey: async () => {},
+    capturePane: async () => "",
+    setWaitingBanner: async () => {},
+    setSessionOption: async () => {},
+    setSessionEnv: async () => {},
+    getPaneCurrentPath: async () => null,
+    switchClient: async () => {},
+  } as unknown as TmuxController;
+}
+
+function makeSession(overrides: Partial<AgentSession> = {}): AgentSession {
+  const now = new Date().toISOString();
+  const id = overrides.id ?? "sess-1";
+  const name = overrides.name ?? "fable";
+  return {
+    id,
+    name,
+    teamId: "team-improve",
+    boardProfile: `hq2-improve-${name}`,
+    host: "local",
+    harness: "claude",
+    settings: { model: "claude-opus-4-6-fable", effort: "high" },
+    model: "claude-opus-4-6-fable",
+    cwd: "/tmp/repo",
+    tmuxSession: `hq2-${id}`,
+    runtimeMode: "interactive",
+    desiredState: "running",
+    status: "completed",
+    attachedClients: 0,
+    queuedWakeups: [],
+    restartCountWindow: [],
+    createdAt: now,
+    lastActivityAt: now,
+    ...overrides,
+  };
+}
+
+function makeTeam(overrides: Partial<Team> = {}): Team {
+  return {
+    id: "team-improve",
+    name: "hq2-improve",
+    boardChannel: "hq/hq2-improve",
+    cwd: "/tmp/repo",
+    createdAt: new Date().toISOString(),
+    ...overrides,
+  };
+}
+
+function makeTrio() {
+  const team = makeTeam();
+  const fable = makeSession({
+    id: "s-fable",
+    name: "fable",
+    boardProfile: "hq2-improve-fable",
+    harness: "claude",
+    model: "claude-opus-4-6-fable",
+    settings: { model: "claude-opus-4-6-fable", effort: "high" },
+  });
+  const neon = makeSession({
+    id: "s-neon",
+    name: "neon",
+    boardProfile: "hq2-improve-neon",
+    harness: "agy",
+    model: "gemini-4-neon",
+    settings: { model: "gemini-4-neon", effort: "high" },
+  });
+  const astra = makeSession({
+    id: "s-astra",
+    name: "astra",
+    boardProfile: "hq2-improve-astra",
+    harness: "codex",
+    model: "gpt-6.2-astra",
+    settings: { model: "gpt-6.2-astra", effort: "high" },
+  });
+  return { team, fable, neon, astra };
+}
+
+function seedState(home: string, state: Partial<Hq2DaemonState>) {
+  mkdirSync(home, { recursive: true });
+  const full: Hq2DaemonState = {
+    version: 1,
+    sessions: [],
+    teams: [],
+    hosts: [],
+    ...state,
+  };
+  writeFileSync(join(home, "state.json"), JSON.stringify(full, null, 2), "utf8");
+}
+
+function createTestDaemon(
+  home: string,
+  opts?: {
+    sentLog?: Array<{ session: string; text: string }>;
+    boardPosts?: Array<{ channel: string; text: string }>;
+    boardConfigured?: boolean;
+  },
+) {
+  const boardPosts = opts?.boardPosts ?? [];
+  writeFileSync(
+    join(home, "config.json"),
+    JSON.stringify(
+      {
+        ...(opts?.boardConfigured ? { board: { url: "https://board.test.local" } } : {}),
+        quota: {
+          notifyTeamChannel: Boolean(opts?.boardConfigured),
+          autoResumeOnReset: false,
+        },
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+  const runner = vi.fn(async (_cmd: string, args: string[]) => {
+    if (args[0] === "board" && args[1] === "post") {
+      const channel = args[2] ?? "hq/hq2-improve";
+      const text = args[3] ?? "";
+      boardPosts.push({ channel, text });
+      return {
+        stdout: JSON.stringify({
+          message: {
+            id: `msg_notice_${boardPosts.length}`,
+            channel,
+            text,
+            createdAt: new Date().toISOString(),
+            by: { profile: "hq2" },
+          },
+        }),
+        stderr: "",
+      };
+    }
+    return { stdout: JSON.stringify({ messages: [] }), stderr: "" };
+  });
+
+  const boardRouter = new BoardRouter({
+    boardConfig: opts?.boardConfigured ? { url: "https://board.test.local" } : undefined,
+    runner,
+    useDirectHttp: false,
+  });
+
+  const daemon = new Hq2Daemon({
+    hq2Home: home,
+    tmux: makeFakeTmux(opts?.sentLog),
+    boardRouter,
+    enableBoardPolling: false,
+    enablePlugins: false,
+    installGlobalHooks: false,
+  });
+  cleanups.push(() => daemon.shutdown());
+  return { daemon, boardPosts, runner };
+}
+
+describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
+  it("Scenario 1: Fable hits quota while Neon is working -> untagged queues on Neon, explicit @fable stays on Fable, one-line handoff notice posted once", async () => {
+    const home = makeTempHome();
+    const { team, fable, neon, astra } = makeTrio();
+    neon.status = "working";
+    seedState(home, { teams: [team], sessions: [fable, neon, astra] });
+
+    const sentLog: Array<{ session: string; text: string }> = [];
+    const boardPosts: Array<{ channel: string; text: string }> = [];
+    const { daemon } = createTestDaemon(home, { sentLog, boardPosts, boardConfigured: true });
+    await daemon.start({ listenSocket: false });
+
+    const resetsAt = new Date(Date.now() + 60 * 60_000).toISOString();
+    await daemon.handleSessionQuotaSignal(
+      fable.id,
+      {
+        severity: "exhausted",
+        harness: "claude",
+        bucket: "fable",
+        resetsAt,
+        resetConfidence: "exact",
+        window: "seven_day_overage_included",
+        message: "Fable limit reached",
+      },
+      { activeTurnPrompt: "Review PR #42" },
+    );
+
+    // One-line handoff notice included in the deduplicated [quota] notice
+    expect(boardPosts.length).toBe(1);
+    expect(boardPosts[0]!.text).toContain(
+      "Point person temporarily covered by neon until fable recovers.",
+    );
+
+    // Duplicate exhaustion signal in the same window must NOT emit a second transition notice
+    await daemon.handleSessionQuotaSignal(
+      fable.id,
+      {
+        severity: "exhausted",
+        harness: "claude",
+        bucket: "fable",
+        resetsAt,
+        resetConfidence: "exact",
+        window: "seven_day_overage_included",
+        message: "Fable limit reached",
+      },
+      {},
+    );
+    expect(boardPosts.length).toBe(1);
+
+    // Clear any team notice wakeup on Neon so we can cleanly inspect human message routing
+    const snapBefore = daemon.getSnapshot();
+    const neonBefore = snapBefore.sessions.find((s) => s.id === neon.id)!;
+    neonBefore.queuedWakeups = [];
+
+    // 1a. Untagged human message -> queues on Neon (which is working) with addressedToRole: true
+    const untaggedMsg: BoardMessage = {
+      id: "msg_untagged_1",
+      channel: team.boardChannel,
+      text: "Can someone check the build failure?",
+      createdAt: new Date().toISOString(),
+      by: { handle: "meir" },
+    };
+    const untaggedWakeups = daemon.boardRouter.evaluateWakeups(
+      [untaggedMsg],
+      daemon.getSnapshot().sessions,
+      daemon.getSnapshot().teams,
+      Date.now(),
+      daemon.buildWorkspaceRoutingContext(),
+    );
+    expect(untaggedWakeups).toHaveLength(1);
+    expect(untaggedWakeups[0]!.sessionId).toBe(neon.id);
+    expect(untaggedWakeups[0]!.event.addressedToRole).toBe(true);
+    expect(untaggedWakeups[0]!.event.roleConversationId).toBe(teamConversationId(team.id));
+
+    await daemon.sendWakeupToSession(untaggedWakeups[0]!.sessionId, untaggedWakeups[0]!.event);
+    const neonAfter = daemon.getSnapshot().sessions.find((s) => s.id === neon.id)!;
+    expect(neonAfter.queuedWakeups.some((w) => w.messageId === "msg_untagged_1")).toBe(true);
+
+    // 1b. Explicit @fable message -> stays addressed strictly to Fable (never redirected to Neon!)
+    const explicitMsg: BoardMessage = {
+      id: "msg_explicit_fable",
+      channel: team.boardChannel,
+      text: "@fable please double check this once you are back",
+      createdAt: new Date().toISOString(),
+      by: { handle: "meir" },
+    };
+    const explicitWakeups = daemon.boardRouter.evaluateWakeups(
+      [explicitMsg],
+      daemon.getSnapshot().sessions,
+      daemon.getSnapshot().teams,
+      Date.now(),
+      daemon.buildWorkspaceRoutingContext(),
+    );
+    expect(explicitWakeups).toHaveLength(1);
+    expect(explicitWakeups[0]!.sessionId).toBe(fable.id);
+    expect(explicitWakeups[0]!.event.addressedToRole).toBeUndefined();
+
+    await daemon.sendWakeupToSession(explicitWakeups[0]!.sessionId, explicitWakeups[0]!.event);
+    const fableAfter = daemon.getSnapshot().sessions.find((s) => s.id === fable.id)!;
+    expect(fableAfter.queuedWakeups.some((w) => w.messageId === "msg_explicit_fable")).toBe(true);
+  });
+
+  it("Scenario 2: Shared exhausted model bucket skips both (even sibling working); warning causes no handoff; probing keeps cover; disconnected remote host skipped", () => {
+    const team = makeTeam();
+    const fable1 = makeSession({
+      id: "s-fable-1",
+      name: "fable",
+      harness: "claude",
+      model: "claude-opus-4-6-fable",
+      status: "quota_limited",
+    });
+    const fable2 = makeSession({
+      id: "s-fable-2",
+      name: "fable-two",
+      harness: "claude",
+      model: "claude-opus-4-6-fable",
+      status: "working", // Still displays working!
+    });
+    const neon = makeSession({
+      id: "s-neon",
+      name: "neon",
+      harness: "agy",
+      model: "gemini-4-neon",
+      status: "completed",
+    });
+    const remoteAstra = makeSession({
+      id: "s-astra-remote",
+      name: "astra",
+      host: "builder",
+      harness: "codex",
+      model: "gpt-6.2-astra",
+      status: "completed",
+    });
+
+    const quotas: Record<string, HarnessQuotaState> = {
+      [harnessQuotaKey("local", "claude", "fable")]: {
+        host: "local",
+        harness: "claude",
+        bucket: "fable",
+        state: "exhausted",
+        detectedAt: new Date().toISOString(),
+      },
+      [harnessQuotaKey("local", "agy")]: {
+        host: "local",
+        harness: "agy",
+        state: "warning",
+        utilizationPct: 92,
+        detectedAt: new Date().toISOString(),
+      },
+    };
+
+    // 2a. Both Fable siblings share exhausted bucket -> both skipped; Neon has warning -> stays eligible & covers!
+    const details = resolveConversationPointPersonDetails({
+      conversationId: teamConversationId(team.id),
+      participants: [fable1, fable2, neon],
+      ranking: DEFAULT_POINT_PERSON_RANKING,
+      harnessQuotas: quotas,
+    });
+    expect(details.designated?.id).toBe(fable1.id);
+    expect(details.effective?.id).toBe(neon.id);
+    expect(details.isFallback).toBe(true);
+    expect(details.fallbackReason).toBe("quota_limited");
+    expect(details.waitingForPointPerson).toBe(false);
+
+    // 2b. Warning alone on designated point person causes ZERO handoff
+    const warningOnlyQuotas: Record<string, HarnessQuotaState> = {
+      [harnessQuotaKey("local", "claude", "fable")]: {
+        host: "local",
+        harness: "claude",
+        bucket: "fable",
+        state: "warning",
+        utilizationPct: 95,
+        detectedAt: new Date().toISOString(),
+      },
+    };
+    const healthyFable = { ...fable1, status: "completed" as const };
+    const warnDetails = resolveConversationPointPersonDetails({
+      conversationId: teamConversationId(team.id),
+      participants: [healthyFable, neon],
+      ranking: DEFAULT_POINT_PERSON_RANKING,
+      harnessQuotas: warningOnlyQuotas,
+    });
+    expect(warnDetails.effective?.id).toBe(healthyFable.id);
+    expect(warnDetails.isFallback).toBe(false);
+
+    // 2c. Pending recovery probe keeps cover active even after quota bucket cleared!
+    const probingDetails = resolveConversationPointPersonDetails({
+      conversationId: teamConversationId(team.id),
+      participants: [healthyFable, neon],
+      ranking: DEFAULT_POINT_PERSON_RANKING,
+      harnessQuotas: {},
+      probingQuotaKeys: [harnessQuotaKey("local", "claude", "fable")],
+    });
+    expect(probingDetails.designated?.id).toBe(healthyFable.id);
+    expect(probingDetails.effective?.id).toBe(neon.id);
+    expect(probingDetails.isFallback).toBe(true);
+    expect(probingDetails.fallbackReason).toBe("quota_limited");
+
+    // 2d. Disconnected remote host is skipped even if last snapshot showed `completed`
+    const disconnectedHosts = collectDisconnectedHosts([
+      { alias: "local", status: "connected" },
+      { alias: "builder", status: "offline" },
+    ]);
+    expect(
+      isSessionUnavailableForPointPerson(remoteAstra, { disconnectedHosts }),
+    ).toEqual({ unavailable: true, reason: "disconnected" });
+
+    const remoteDetails = resolveConversationPointPersonDetails({
+      conversationId: teamConversationId(team.id),
+      participants: [fable1, remoteAstra],
+      overrideSessionId: remoteAstra.id,
+      ranking: DEFAULT_POINT_PERSON_RANKING,
+      harnessQuotas: quotas,
+      disconnectedHosts,
+    });
+    expect(remoteDetails.designated?.id).toBe(remoteAstra.id);
+    expect(remoteDetails.effective).toBeUndefined();
+    expect(remoteDetails.waitingForPointPerson).toBe(true);
+    expect(remoteDetails.fallbackReason).toBe("disconnected");
+  });
+
+  it("Scenario 3: Fable recovers while Neon is answering -> Neon keeps dispatched turn, next unassigned goes to Fable; manual pin to Astra takes precedence and survives restart", async () => {
+    const home = makeTempHome();
+    const { team, fable, neon, astra } = makeTrio();
+    seedState(home, { teams: [team], sessions: [fable, neon, astra] });
+
+    const sentLog: Array<{ session: string; text: string }> = [];
+    const { daemon } = createTestDaemon(home, { sentLog });
+    await daemon.start({ listenSocket: false });
+
+    // Exhaust Fable
+    await daemon.handleSessionQuotaSignal(
+      fable.id,
+      {
+        severity: "exhausted",
+        harness: "claude",
+        bucket: "fable",
+        resetsAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+        message: "Fable limit reached",
+      },
+      {},
+    );
+
+    // Send first untagged message -> immediately dispatches to Neon (putting Neon into working)
+    const firstMsg: BoardMessage = {
+      id: "msg_turn_1",
+      channel: team.boardChannel,
+      text: "First question while Fable is paused",
+      createdAt: new Date().toISOString(),
+      by: { handle: "meir" },
+    };
+    const firstWakeups = daemon.boardRouter.evaluateWakeups(
+      [firstMsg],
+      daemon.getSnapshot().sessions,
+      daemon.getSnapshot().teams,
+      Date.now(),
+      daemon.buildWorkspaceRoutingContext(),
+    );
+    expect(firstWakeups[0]?.sessionId).toBe(neon.id);
+    await daemon.sendWakeupToSession(firstWakeups[0]!.sessionId, firstWakeups[0]!.event);
+    expect(sentLog.some((s) => s.session === neon.tmuxSession && s.text.includes("First question"))).toBe(
+      true,
+    );
+
+    // Fable recovers while Neon is still answering (`working`)
+    await daemon.clearHarnessQuota("claude", "local", { bucket: "fable", resume: false });
+
+    // Already-dispatched msg_turn_1 stays committed to Neon (re-sending to Fable is refused!)
+    const dupCheck = await daemon.sendWakeupToSession(fable.id, firstWakeups[0]!.event);
+    expect(dupCheck.delivered).toBe(false);
+    expect(dupCheck.alreadyClaimed).toBe("delivered");
+
+    // Next unassigned question goes back to Fable!
+    const secondMsg: BoardMessage = {
+      id: "msg_turn_2",
+      channel: team.boardChannel,
+      text: "Second question after Fable recovers",
+      createdAt: new Date().toISOString(),
+      by: { handle: "meir" },
+    };
+    const secondWakeups = daemon.boardRouter.evaluateWakeups(
+      [secondMsg],
+      daemon.getSnapshot().sessions,
+      daemon.getSnapshot().teams,
+      Date.now(),
+      daemon.buildWorkspaceRoutingContext(),
+    );
+    expect(secondWakeups[0]?.sessionId).toBe(fable.id);
+
+    // Now exhaust Fable again and manually pin Astra during the outage
+    await daemon.handleSessionQuotaSignal(
+      fable.id,
+      {
+        severity: "exhausted",
+        harness: "claude",
+        bucket: "fable",
+        resetsAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+        message: "Fable limit reached again",
+      },
+      {},
+    );
+    await daemon.handleRpcRequest("workspace.setPointPerson", {
+      conversationId: teamConversationId(team.id),
+      sessionId: astra.id,
+    });
+    expect(daemon.resolvePointPersonForConversation(teamConversationId(team.id)).effective?.id).toBe(
+      astra.id,
+    );
+
+    // Fable recovers -> manual pin to Astra MUST remain authoritative!
+    await daemon.clearHarnessQuota("claude", "local", { bucket: "fable", resume: false });
+    expect(daemon.resolvePointPersonForConversation(teamConversationId(team.id)).effective?.id).toBe(
+      astra.id,
+    );
+
+    // Restart daemon -> manual pin to Astra survives restart!
+    await daemon.shutdown();
+    const { daemon: daemon2 } = createTestDaemon(home);
+    await daemon2.start({ listenSocket: false });
+    const afterRestart = daemon2.resolvePointPersonForConversation(teamConversationId(team.id));
+    expect(afterRestart.designated?.id).toBe(astra.id);
+    expect(afterRestart.effective?.id).toBe(astra.id);
+    expect(afterRestart.isFallback).toBe(false);
+  });
+
+  it("Scenario 4: All members exhaust quota -> two posts survive daemon restart -> Astra recovers first -> both assigned in arrival order -> re-observing either ID causes zero duplicate delivery", async () => {
+    const home = makeTempHome();
+    const { team, fable, neon, astra } = makeTrio();
+    seedState(home, { teams: [team], sessions: [fable, neon, astra] });
+
+    const sentLog1: Array<{ session: string; text: string }> = [];
+    const { daemon: daemon1 } = createTestDaemon(home, { sentLog: sentLog1 });
+    await daemon1.start({ listenSocket: false });
+
+    const futureReset = new Date(Date.now() + 60 * 60_000).toISOString();
+    await daemon1.handleSessionQuotaSignal(
+      fable.id,
+      { severity: "exhausted", harness: "claude", bucket: "fable", resetsAt: futureReset, message: "limit" },
+      {},
+    );
+    await daemon1.handleSessionQuotaSignal(
+      neon.id,
+      { severity: "exhausted", harness: "agy", resetsAt: futureReset, message: "limit" },
+      {},
+    );
+    await daemon1.handleSessionQuotaSignal(
+      astra.id,
+      { severity: "exhausted", harness: "codex", resetsAt: futureReset, message: "limit" },
+      {},
+    );
+
+    const convId = teamConversationId(team.id);
+    expect(daemon1.resolvePointPersonForConversation(convId).waitingForPointPerson).toBe(true);
+
+    // Two unaddressed human posts arrive while everyone is exhausted
+    const post1: BoardMessage = {
+      id: "msg_held_1",
+      channel: team.boardChannel,
+      text: "First held question",
+      createdAt: "2026-12-09T10:00:00.000Z",
+      by: { handle: "meir" },
+    };
+    const post2: BoardMessage = {
+      id: "msg_held_2",
+      channel: team.boardChannel,
+      text: "Second held question",
+      createdAt: "2026-12-09T10:01:00.000Z",
+      by: { handle: "meir" },
+    };
+
+    const w1 = daemon1.boardRouter.evaluateWakeups(
+      [post1, post2],
+      daemon1.getSnapshot().sessions,
+      daemon1.getSnapshot().teams,
+      Date.now(),
+      daemon1.buildWorkspaceRoutingContext(),
+    );
+    expect(w1).toHaveLength(0);
+    expect(daemon1.getHeldRoleQueue(convId).map((x) => x.sourceMessageId)).toEqual([
+      "msg_held_1",
+      "msg_held_2",
+    ]);
+
+    // Persist check & full daemon restart
+    await daemon1.shutdown();
+    const persistedState = JSON.parse(readFileSync(join(home, "state.json"), "utf8")) as Hq2DaemonState;
+    expect(persistedState.unassignedRoleQueue?.[convId]?.map((x) => x.sourceMessageId)).toEqual([
+      "msg_held_1",
+      "msg_held_2",
+    ]);
+
+    const sentLog2: Array<{ session: string; text: string }> = [];
+    const { daemon: daemon2 } = createTestDaemon(home, { sentLog: sentLog2 });
+    await daemon2.start({ listenSocket: false });
+
+    // Still held after restart while all remain exhausted
+    expect(daemon2.getHeldRoleQueue(convId).map((x) => x.sourceMessageId)).toEqual([
+      "msg_held_1",
+      "msg_held_2",
+    ]);
+
+    // Astra recovers first -> both assigned to Astra in exact arrival order!
+    // (First dispatches immediately, putting Astra in `working`; second queues on Astra!)
+    await daemon2.clearHarnessQuota("codex", "local", { resume: false });
+
+    expect(daemon2.getHeldRoleQueue(convId)).toHaveLength(0);
+    expect(sentLog2).toHaveLength(1);
+    expect(sentLog2[0]!.session).toBe(astra.tmuxSession);
+    expect(sentLog2[0]!.text).toContain("First held question");
+
+    const astraAfter = daemon2.getSnapshot().sessions.find((s) => s.id === astra.id)!;
+    expect(astraAfter.queuedWakeups.some((w) => w.messageId === "msg_held_2")).toBe(true);
+
+    // Re-observing EITHER source ID (even if Fable now recovers!) causes ZERO duplicate delivery
+    await daemon2.clearHarnessQuota("claude", "local", { bucket: "fable", resume: false });
+    const reobserved = daemon2.boardRouter.evaluateWakeups(
+      [post1, post2],
+      daemon2.getSnapshot().sessions,
+      daemon2.getSnapshot().teams,
+      Date.now(),
+      daemon2.buildWorkspaceRoutingContext(),
+    );
+    for (const d of reobserved) {
+      const res = await daemon2.sendWakeupToSession(d.sessionId, d.event);
+      expect(res.delivered).toBe(false);
+      expect(res.queued).toBe(false);
+    }
+    // Fable received nothing for msg_held_1 or msg_held_2
+    expect(sentLog2.filter((s) => s.session === fable.tmuxSession)).toHaveLength(0);
+    const fableAfter = daemon2.getSnapshot().sessions.find((s) => s.id === fable.id)!;
+    expect(fableAfter.queuedWakeups).toHaveLength(0);
+  });
+
+  it("Scenario 5: Open decision (decision_author) and pending approval on Fable NEVER transfer to Neon when Neon covers role", () => {
+    const { team, fable, neon, astra } = makeTrio();
+    fable.status = "quota_limited";
+    fable.pendingInteraction = {
+      id: "perm-1",
+      kind: "permission",
+      toolName: "Bash",
+      title: "Run rm -rf build",
+      options: [{ id: "allow", label: "Allow once", decision: "allow" }],
+      requestedAt: new Date().toISOString(),
+    };
+    const quotas: Record<string, HarnessQuotaState> = {
+      [harnessQuotaKey("local", "claude", "fable")]: {
+        host: "local",
+        harness: "claude",
+        bucket: "fable",
+        state: "exhausted",
+        detectedAt: new Date().toISOString(),
+      },
+    };
+
+    // Unmentioned decision reply -> STILL goes to Fable (`decision_author`), NEVER Neon!
+    const decisionRes = resolveHumanMessageRecipients({
+      text: "Go with option A",
+      conversationKind: "team",
+      conversationId: teamConversationId(team.id),
+      isThreadReply: true,
+      allSessions: [fable, neon, astra],
+      teams: [team],
+      participants: [fable, neon, astra],
+      pointPersonRanking: DEFAULT_POINT_PERSON_RANKING,
+      decisionAuthorProfile: fable.boardProfile,
+      harnessQuotas: quotas,
+    });
+    expect(decisionRes.mode).toBe("decision_author");
+    expect(decisionRes.recipients.map((s) => s.id)).toEqual([fable.id]);
+
+    // Meanwhile, an ordinary unmentioned team post DOES go to cover Neon
+    const normalRes = resolveHumanMessageRecipients({
+      text: "Check CI status",
+      conversationKind: "team",
+      conversationId: teamConversationId(team.id),
+      isThreadReply: false,
+      allSessions: [fable, neon, astra],
+      teams: [team],
+      participants: [fable, neon, astra],
+      pointPersonRanking: DEFAULT_POINT_PERSON_RANKING,
+      harnessQuotas: quotas,
+    });
+    expect(normalRes.mode).toBe("point_person");
+    expect(normalRes.recipients.map((s) => s.id)).toEqual([neon.id]);
+
+    // Pending approval remains strictly on Fable, never on Neon
+    expect(fable.pendingInteraction?.id).toBe("perm-1");
+    expect(neon.pendingInteraction).toBeUndefined();
+  });
+
+  it("Re-routes unstarted queued role-addressed wakeups when cover hits quota while leaving explicit mentions untouched", async () => {
+    const home = makeTempHome();
+    const { team, fable, neon, astra } = makeTrio();
+    neon.status = "working";
+    seedState(home, { teams: [team], sessions: [fable, neon, astra] });
+
+    const sentLog: Array<{ session: string; text: string }> = [];
+    const { daemon } = createTestDaemon(home, { sentLog });
+    await daemon.start({ listenSocket: false });
+
+    const futureReset = new Date(Date.now() + 60 * 60_000).toISOString();
+    await daemon.handleSessionQuotaSignal(
+      fable.id,
+      { severity: "exhausted", harness: "claude", bucket: "fable", resetsAt: futureReset, message: "limit" },
+      {},
+    );
+
+    const convId = teamConversationId(team.id);
+    // Queue one role-addressed wakeup AND one explicit @neon mention while Neon is working
+    await daemon.sendWakeupToSession(neon.id, {
+      id: "wk-role",
+      threadId: "th-role",
+      channel: team.boardChannel,
+      reason: "human_reply",
+      summary: "Unstarted role message",
+      author: "meir",
+      messageId: "msg_role_reroute",
+      messages: [
+        {
+          id: "msg_role_reroute",
+          author: "meir",
+          createdAt: new Date().toISOString(),
+          text: "Unstarted role message",
+        },
+      ],
+      isHuman: true,
+      receivedAt: new Date().toISOString(),
+      addressedToRole: true,
+      roleConversationId: convId,
+    });
+    await daemon.sendWakeupToSession(neon.id, {
+      id: "wk-explicit",
+      threadId: "th-explicit",
+      channel: team.boardChannel,
+      reason: "mention",
+      summary: "@neon direct ping",
+      author: "meir",
+      messageId: "msg_explicit_neon",
+      messages: [
+        {
+          id: "msg_explicit_neon",
+          author: "meir",
+          createdAt: new Date().toISOString(),
+          text: "@neon direct ping",
+        },
+      ],
+      isHuman: true,
+      receivedAt: new Date().toISOString(),
+    });
+
+    // Now Neon hits quota BEFORE starting either queued wakeup -> role wakeup moves to Astra; explicit stays on Neon!
+    await daemon.handleSessionQuotaSignal(
+      neon.id,
+      { severity: "exhausted", harness: "agy", resetsAt: futureReset, message: "limit" },
+      {},
+    );
+
+    const neonAfter = daemon.getSnapshot().sessions.find((s) => s.id === neon.id)!;
+    expect(neonAfter.queuedWakeups.some((w) => w.messageId === "msg_explicit_neon")).toBe(true);
+    expect(neonAfter.queuedWakeups.some((w) => w.messageId === "msg_role_reroute")).toBe(false);
+    expect(sentLog.some((s) => s.session === astra.tmuxSession && s.text.includes("Unstarted role message"))).toBe(
+      true,
+    );
+  });
+
+  it("Composer preview and actual recipient agree across normal, covering, and waiting states", () => {
+    const { team, fable, neon, astra } = makeTrio();
+    const baseSnapshot: DaemonSnapshot = {
+      daemonPid: 1,
+      hostAlias: "local",
+      sessions: [fable, neon, astra],
+      teams: [team],
+      hosts: [{ alias: "local", target: "local", status: "connected", harnesses: [] }],
+      harnesses: [],
+      boardConfigured: true,
+      pluginViews: [],
+      plugins: [],
+      harnessQuotas: {},
+      probingQuotaKeys: [],
+    };
+    const workspace = {
+      version: 1 as const,
+      groups: [],
+      removedGroupChannels: [],
+      pointPersonByConversation: {},
+      pointPersonRanking: { ...DEFAULT_POINT_PERSON_RANKING },
+      paneLayouts: {},
+      removedThreadGuests: {},
+      localConversations: {},
+      activityReadIds: [],
+      settledDecisionIds: [],
+    };
+
+    // 1. Normal
+    const normalPreview = resolveComposerAudience({
+      target: { kind: "team", teamId: team.id },
+      draft: "Status?",
+      isThread: false,
+      snapshot: baseSnapshot,
+      workspace,
+    });
+    expect(normalPreview.label).toContain("fable answers");
+
+    // 2. Covering (Fable exhausted, Neon covers)
+    const coveringSnap: DaemonSnapshot = {
+      ...baseSnapshot,
+      harnessQuotas: {
+        [harnessQuotaKey("local", "claude", "fable")]: {
+          host: "local",
+          harness: "claude",
+          bucket: "fable",
+          state: "exhausted",
+          detectedAt: new Date().toISOString(),
+        },
+      },
+    };
+    const coveringPreview = resolveComposerAudience({
+      target: { kind: "team", teamId: team.id },
+      draft: "Status?",
+      isThread: false,
+      snapshot: coveringSnap,
+      workspace,
+    });
+    expect(coveringPreview.label).toContain("neon answers · covering for fable");
+
+    // 3. All exhausted -> waiting
+    const waitingSnap: DaemonSnapshot = {
+      ...coveringSnap,
+      harnessQuotas: {
+        ...coveringSnap.harnessQuotas,
+        [harnessQuotaKey("local", "agy")]: {
+          host: "local",
+          harness: "agy",
+          state: "exhausted",
+          detectedAt: new Date().toISOString(),
+        },
+        [harnessQuotaKey("local", "codex")]: {
+          host: "local",
+          harness: "codex",
+          state: "exhausted",
+          detectedAt: new Date().toISOString(),
+        },
+      },
+    };
+    const waitingPreview = resolveComposerAudience({
+      target: { kind: "team", teamId: team.id },
+      draft: "Status?",
+      isThread: false,
+      snapshot: waitingSnap,
+      workspace,
+    });
+    expect(waitingPreview.label).toContain("Waiting for a point person · message saved");
+    expect(waitingPreview.tone).toBe("warn");
+  });
+
+  it("Local TUI send holds message in unassignedRoleQueue when all members are exhausted and drains once on recovery", async () => {
+    const home = makeTempHome();
+    const { team, fable, neon, astra } = makeTrio();
+    seedState(home, { teams: [team], sessions: [fable, neon, astra] });
+
+    const sentLog: Array<{ session: string; text: string }> = [];
+    const { daemon } = createTestDaemon(home, { sentLog });
+    await daemon.start({ listenSocket: false });
+
+    const futureReset = new Date(Date.now() + 60 * 60_000).toISOString();
+    await daemon.handleSessionQuotaSignal(
+      fable.id,
+      { severity: "exhausted", harness: "claude", bucket: "fable", resetsAt: futureReset, message: "limit" },
+      {},
+    );
+    await daemon.handleSessionQuotaSignal(
+      neon.id,
+      { severity: "exhausted", harness: "agy", resetsAt: futureReset, message: "limit" },
+      {},
+    );
+    await daemon.handleSessionQuotaSignal(
+      astra.id,
+      { severity: "exhausted", harness: "codex", resetsAt: futureReset, message: "limit" },
+      {},
+    );
+
+    const convId = teamConversationId(team.id);
+    const localRes = await daemon.sendLocalConversationPost({
+      conversationId: convId,
+      text: "Saved local team message while everyone is paused",
+    });
+    expect(localRes.deliveredSessionIds).toEqual([]);
+    expect(localRes.queuedSessionIds).toEqual([]);
+    expect(daemon.getHeldRoleQueue(convId).map((m) => m.sourceMessageId)).toEqual([
+      localRes.message.id,
+    ]);
+
+    // Neon recovers -> held local message drains once to Neon
+    await daemon.clearHarnessQuota("agy", "local", { resume: false });
+    expect(daemon.getHeldRoleQueue(convId)).toHaveLength(0);
+    expect(sentLog).toHaveLength(1);
+    expect(sentLog[0]!.session).toBe(neon.tmuxSession);
+    expect(sentLog[0]!.text).toContain("Saved local team message while everyone is paused");
+
+    // Second reconcile causes zero extra deliveries
+    await daemon.reconcileRoleAssignmentsAndHeldQueue();
+    expect(sentLog).toHaveLength(1);
+  });
+});

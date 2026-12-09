@@ -2,6 +2,7 @@ import type { MarkdownOptions, ScrollBoxRenderable, SyntaxStyle, TextareaRendera
 import { useRenderer } from "@opentui/react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import type { AgentSession, BoardMessage, BoardThread, PendingWorkCleanupRequest } from "../../shared/protocol.js";
+import type { ResolvedPointPerson } from "../../shared/workspace.js";
 import type { ArtifactCardAction, ArtifactSummary } from "../../shared/artifacts.js";
 import { ArtifactCard } from "./ArtifactCard.js";
 import { OPTIMISTIC_ID_PREFIX } from "../BoardView.js";
@@ -1026,6 +1027,7 @@ export interface AgentsDrawerProps {
   pendingWorkCleanups?: readonly PendingWorkCleanupRequest[];
   onReviewWorkCleanup?: (request: PendingWorkCleanupRequest) => void;
   pointPersonId?: string;
+  pointPersonDetails?: ResolvedPointPerson;
   selectedIndex: number;
   selectedActionIndex?: number;
   focused: boolean;
@@ -1038,7 +1040,19 @@ export interface AgentsDrawerProps {
 }
 
 export const AgentsDrawer = memo(function AgentsDrawer(props: AgentsDrawerProps) {
-  const { width, height, title, channelTitle, members, helpers = [], pointPersonId, selectedIndex, focused, narrowMode } = props;
+  const {
+    width,
+    height,
+    title,
+    channelTitle,
+    members,
+    helpers = [],
+    pointPersonId,
+    pointPersonDetails,
+    selectedIndex,
+    focused,
+    narrowMode,
+  } = props;
   const innerW = Math.max(20, width - 4);
   const visibleHelpers = helpers.filter((h) => h.kind === "work" && Boolean(h.work));
 
@@ -1095,6 +1109,21 @@ export const AgentsDrawer = memo(function AgentsDrawer(props: AgentsDrawerProps)
         verticalScrollbarOptions={nativeScrollbarOptions(T.pane)}
         paddingTop={1}
       >
+        {pointPersonDetails?.waitingForPointPerson ? (
+          <box
+            height={1}
+            width={width - 2}
+            marginLeft={1}
+            marginBottom={1}
+            paddingLeft={1}
+            paddingRight={1}
+            backgroundColor={T.elevated}
+          >
+            <text fg={T.warn} wrapMode="none">
+              Waiting for a point person
+            </text>
+          </box>
+        ) : null}
         {members.length === 0 ? (
           <box paddingLeft={2}>
             <text fg={T.muted}>No agents in this conversation.</text>
@@ -1103,7 +1132,24 @@ export const AgentsDrawer = memo(function AgentsDrawer(props: AgentsDrawerProps)
           members.map((m, idx) => {
             const rowIdx = idx + 1;
             const isSel = focused && selectedIndex === rowIdx;
-            const isPoint = m.id === pointPersonId;
+            const isEffectivePoint = pointPersonDetails
+              ? pointPersonDetails.effective?.id === m.id
+              : m.id === pointPersonId;
+            const isDesignatedPoint = pointPersonDetails?.designated?.id === m.id;
+            const isCovering = Boolean(pointPersonDetails?.isFallback && isEffectivePoint);
+            const isDesignatedPaused = Boolean(
+              isDesignatedPoint &&
+                (pointPersonDetails?.isFallback || pointPersonDetails?.waitingForPointPerson),
+            );
+            const designatedPauseLabel =
+              pointPersonDetails?.fallbackReason === "quota_limited"
+                ? "quota paused"
+                : pointPersonDetails?.fallbackReason === "disconnected"
+                  ? "offline"
+                  : "paused";
+            const isDesignatedOrEffective = pointPersonDetails
+              ? isDesignatedPoint && !pointPersonDetails.isFallback
+              : isEffectivePoint;
             const g = statusGlyph(m.status);
             const activity = m.statusDetail?.trim() || formatHumanStatus(m.status);
             return (
@@ -1124,7 +1170,13 @@ export const AgentsDrawer = memo(function AgentsDrawer(props: AgentsDrawerProps)
                     <span fg={T.ink}>
                       <b>{m.name}</b>
                     </span>
-                    {isPoint ? <span fg={T.focus}>  point person</span> : null}
+                    {isCovering ? (
+                      <span fg={T.focus}>{"  point person · covering"}</span>
+                    ) : isEffectivePoint ? (
+                      <span fg={T.focus}>{"  point person"}</span>
+                    ) : isDesignatedPaused ? (
+                      <span fg={T.warn}>{`  point person · ${designatedPauseLabel}`}</span>
+                    ) : null}
                   </text>
                   <text fg={T.muted}>{m.host}</text>
                 </box>
@@ -1154,7 +1206,7 @@ export const AgentsDrawer = memo(function AgentsDrawer(props: AgentsDrawerProps)
                             },
                           ]
                         : []),
-                      ...(!isPoint
+                      ...(!isDesignatedOrEffective
                         ? [
                             {
                               id: "point" as const,

@@ -987,6 +987,11 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
         params,
       ),
     updateConfig: (params) => client.call<DaemonSnapshot>("config.update", params),
+    setPluginApprovals: (params) =>
+      client.call<import("../shared/protocol.js").PluginApprovalConfig>(
+        "config.setPluginApprovals",
+        params,
+      ),
     sendAssistantMessage: (text) => client.call<AssistantSendResult>("assistant.send", { text }),
     resetAssistant: () => client.call<AssistantStateSnapshot>("assistant.reset", {}),
     getAssistantTranscript: (maxItems) =>

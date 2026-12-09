@@ -59,9 +59,11 @@ import type {
   HarnessProbeResult,
   HarnessQuotaState,
   HarnessSettings,
+  HeldRoleMessage,
   PendingInteractionSnapshotItem,
   PluginApprovalConfig,
   PluginApprovalResponse,
+  RoleMessageAssignment,
   SetPairedHumansParams,
   SetPluginApprovalsParams,
   SetSlackSyncedChannelsParams,
@@ -188,13 +190,17 @@ import { readOperatorViewerIde2Bin } from "./viewer-pref.js";
 import { WorkspaceStore } from "./workspace-store.js";
 import { formatArtifactPostText } from "../shared/artifacts.js";
 import {
+  collectDisconnectedHosts,
   groupConversationId,
+  isSessionUnavailableForPointPerson,
   parseAgentMentions,
+  resolveConversationPointPersonDetails,
   resolveGroupMemberSessions,
   resolveHumanMessageRecipients,
   standaloneConversationId,
   teamConversationId,
   type PointPersonRankingConfig,
+  type ResolvedPointPerson,
   type SavedPaneSlot,
 } from "../shared/workspace.js";
 import { loadHq2Config, readGlobalConfigStrict, readJsonFile, saveGlobalHq2Config, writeJsonAtomic } from "./config.js";
@@ -382,6 +388,10 @@ export class Hq2Daemon {
     string,
     { sessionId: string; prevState: HarnessQuotaState; remainingSessionIds: string[] }
   >();
+  /** Tracks last effective point-person session ID per conversation to emit at most one transition notice per handoff. */
+  private readonly lastEffectivePointPersonByConv = new Map<string, string>();
+  private roleReconcileInFlight = false;
+  private roleReconcilePending = false;
   private readonly preToolUseSince = new Map<string, number>();
   private readonly attachingSessions = new Set<string>();
   private assistantCodeEditGrant: AssistantCodeEditGrant | null = null;
@@ -859,6 +869,9 @@ export class Hq2Daemon {
           this.broadcast({ type: "session.updated", session: this.enrichSessionWithPending(s) });
           if (s.kind === "assistant" || s.kind === "work") {
             this.broadcastSnapshot();
+          }
+          if (s.kind !== "assistant" && s.kind !== "work" && (status === "crashed" || status === "completed")) {
+            void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
           }
         },
         onQueueChanged: (sessionId, queuedCount) => {
@@ -1447,6 +1460,9 @@ export class Hq2Daemon {
     // Re-arm any persisted harness quota reset timers
     this.quotaManager.armTimersOnBoot();
 
+    // Re-evaluate any persisted unassigned role-addressed messages on startup
+    await this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
+
     // Start remote SSH host proxies
     for (const host of this.state.hosts) {
       this.ensureRemoteProxy(host);
@@ -1469,8 +1485,8 @@ export class Hq2Daemon {
     if (this.enableBoardPolling) {
       this.boardRouter.startPolling(
         () => ({
-          sessions: this.state.sessions,
-          teams: this.state.teams,
+          sessions: this.getMergedSessions(),
+          teams: this.getMergedTeams(),
           workspace: this.buildWorkspaceRoutingContext(),
         }),
         (res) => {
@@ -1695,7 +1711,24 @@ export class Hq2Daemon {
       pendingWorkCleanups: this.getMergedPendingWorkCleanups(),
       pluginViews: this.pluginHost.getPluginViews(),
       plugins: this.pluginHost.listStatuses(),
-      harnessQuotas: this.quotaManager.getAllStates(),
+      harnessQuotas: this.getMergedHarnessQuotas(),
+      probingQuotaKeys: this.getMergedProbingQuotaKeys(),
+      quotaConfig: {
+        enabled: this.quotaManager.isEnabled(),
+        warningThresholdPct: this.quotaManager.getWarningThresholdPct(),
+        resetBufferSeconds: Math.round(this.quotaManager.getResetBufferMs() / 1000),
+        notifyTeamChannel: this.quotaManager.shouldNotifyTeamChannel(),
+        autoResumeOnReset: this.quotaManager.shouldAutoResumeOnReset(),
+      },
+      notificationsConfig: {
+        enabled: this.config.notifications?.enabled !== false,
+        provider: this.config.notifications?.provider,
+        macosBanner: this.config.notifications?.macosBanner !== false,
+        maxPerHour: this.config.notifications?.rateLimit?.maxPerHour ?? 5,
+        ntfyServer: this.config.notifications?.ntfy?.server,
+        ntfyTopic: this.config.notifications?.ntfy?.topic,
+        hasToken: Boolean(this.config.notifications?.ntfy?.token),
+      },
       workspace: this.workspaceStore.getSnapshotState(),
       artifacts: this.getMergedArtifacts(),
       previewMode: this.previewMode || undefined,
@@ -1814,6 +1847,9 @@ export class Hq2Daemon {
       authorizedHumanIds,
       requireAuthorizedHuman,
       ...(trustedSyncPrincipals.size > 0 ? { trustedSyncPrincipals } : {}),
+      harnessQuotas: this.getMergedHarnessQuotas(),
+      probingQuotaKeys: this.getMergedProbingQuotaKeys(),
+      disconnectedHosts: this.getDisconnectedHostAliases(),
       assistantSession: this.getAssistantSession(),
       onAmbiguousMention: (text) => this.broadcast({ type: "notice", level: "warn", text }),
       onGuestReinvited: (threadId, profile) => {
@@ -1822,7 +1858,517 @@ export class Hq2Daemon {
       onDecisionThreadRoot: (threadId, authorProfile) => {
         this.workspaceStore.recordDecisionThreadAuthor(threadId, authorProfile);
       },
+      onWaitingRoleMessage: (item) => {
+        this.enqueueHeldRoleMessage(item);
+      },
     };
+  }
+
+  private getMergedHarnessQuotas(): Record<string, HarnessQuotaState> {
+    const merged: Record<string, HarnessQuotaState> = { ...this.quotaManager.getAllStates() };
+    for (const [alias, snap] of this.remoteSnapshots.entries()) {
+      const proxy = this.remoteProxies.get(alias);
+      if (!proxy || proxy.state.status !== "connected") continue;
+      for (const [, st] of Object.entries(snap.harnessQuotas ?? {})) {
+        if (!st) continue;
+        const effectiveHost = st.host === "local" ? alias : st.host;
+        const key = harnessQuotaKey(effectiveHost, st.harness, st.bucket);
+        merged[key] = { ...st, host: effectiveHost };
+      }
+    }
+    return merged;
+  }
+
+  private getMergedProbingQuotaKeys(): string[] {
+    const keys = new Set<string>(this.postResetProbing.keys());
+    for (const [alias, snap] of this.remoteSnapshots.entries()) {
+      const proxy = this.remoteProxies.get(alias);
+      if (!proxy || proxy.state.status !== "connected") continue;
+      for (const rawKey of snap.probingQuotaKeys ?? []) {
+        if (!rawKey) continue;
+        const remapped = rawKey.startsWith("local:") ? `${alias}:${rawKey.slice(6)}` : rawKey;
+        keys.add(remapped);
+      }
+    }
+    return [...keys];
+  }
+
+  private getDisconnectedHostAliases(): Set<string> {
+    return collectDisconnectedHosts(this.getHostRuntimeStates());
+  }
+
+  private getConversationParticipantsAndOverride(conversationId: string): {
+    participants: AgentSession[];
+    overrideSessionId?: string;
+    channel?: string;
+    team?: Team;
+    group?: import("../shared/workspace.js").GroupChat;
+  } {
+    const ws = this.workspaceStore.getState();
+    const allSessions = this.getMergedSessions();
+    const allTeams = this.getMergedTeams();
+    const asst = this.getAssistantSession();
+
+    if (conversationId.startsWith("team:")) {
+      const teamId = conversationId.slice("team:".length);
+      const team = allTeams.find((t) => t.id === teamId);
+      const participants = allSessions.filter(
+        (s) => s.teamId === teamId && s.kind !== "assistant" && s.kind !== "work",
+      );
+      return {
+        participants,
+        overrideSessionId: ws.pointPersonByConversation[conversationId],
+        channel: team?.boardChannel,
+        team,
+      };
+    }
+
+    if (conversationId.startsWith("group:")) {
+      const groupId = conversationId.slice("group:".length);
+      const group = ws.groups.find((g) => g.id === groupId);
+      const participants = group ? resolveGroupMemberSessions(group, allSessions, asst) : [];
+      return {
+        participants,
+        overrideSessionId: ws.pointPersonByConversation[conversationId] ?? group?.pointPersonId,
+        channel: group?.boardChannel,
+        group,
+      };
+    }
+
+    return { participants: [] };
+  }
+
+  resolvePointPersonForConversation(conversationId: string): ResolvedPointPerson {
+    const ws = this.workspaceStore.getState();
+    const { participants, overrideSessionId } = this.getConversationParticipantsAndOverride(conversationId);
+    return resolveConversationPointPersonDetails({
+      conversationId,
+      participants,
+      overrideSessionId,
+      ranking: ws.pointPersonRanking,
+      harnessQuotas: this.getMergedHarnessQuotas(),
+      probingQuotaKeys: this.getMergedProbingQuotaKeys(),
+      disconnectedHosts: this.getDisconnectedHostAliases(),
+    });
+  }
+
+  private roleAssignmentKey(conversationId: string, sourceMessageId: string): string {
+    return `${conversationId}::${sourceMessageId}`;
+  }
+
+  private pruneRoleMessageAssignments(): void {
+    const map = this.state.roleMessageAssignments;
+    if (!map) return;
+    const entries = Object.entries(map);
+    if (entries.length <= 500) return;
+    entries.sort((a, b) => a[1].updatedAt.localeCompare(b[1].updatedAt));
+    const trimmed: Record<string, RoleMessageAssignment> = {};
+    for (const [k, v] of entries.slice(entries.length - 500)) {
+      trimmed[k] = v;
+    }
+    this.state.roleMessageAssignments = trimmed;
+  }
+
+  private isRoleAssigneeCurrentlyEligible(sessionId: string): boolean {
+    const session = this.getMergedSessions().find((s) => s.id === sessionId) ??
+      (this.getAssistantSession()?.id === sessionId ? this.getAssistantSession() : undefined);
+    if (!session || session.desiredState !== "running" || session.status === "stopped") {
+      return false;
+    }
+    const avail = isSessionUnavailableForPointPerson(session, {
+      harnessQuotas: this.getMergedHarnessQuotas(),
+      probingQuotaKeys: this.getMergedProbingQuotaKeys(),
+      disconnectedHosts: this.getDisconnectedHostAliases(),
+    });
+    return !avail.unavailable;
+  }
+
+  private extractRoleWakeupMessageIds(event: WakeupEvent): string[] {
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    const add = (raw?: string) => {
+      const clean = raw?.trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        ids.push(clean);
+      }
+    };
+    if (event.messages?.length) {
+      for (const m of event.messages) add(m.id);
+    }
+    add(event.messageId);
+    return ids;
+  }
+
+  private reserveRoleWakeup(
+    sessionId: string,
+    event: WakeupEvent,
+  ): { allowed: boolean; event: WakeupEvent; reservedKeys: string[] } {
+    if (!event.addressedToRole || !event.roleConversationId) {
+      return { allowed: true, event, reservedKeys: [] };
+    }
+    const convId = event.roleConversationId;
+    const rawIds = this.extractRoleWakeupMessageIds(event);
+    if (rawIds.length === 0) {
+      return { allowed: true, event, reservedKeys: [] };
+    }
+
+    const assignments = (this.state.roleMessageAssignments ??= {});
+    const allowedIds = new Set<string>();
+    const reservedKeys: string[] = [];
+    const nowIso = new Date().toISOString();
+
+    for (const msgId of rawIds) {
+      const key = this.roleAssignmentKey(convId, msgId);
+      const existing = assignments[key];
+      if (existing?.status === "dispatched") {
+        continue;
+      }
+      if (
+        existing?.status === "reserved" &&
+        existing.sessionId !== sessionId &&
+        this.isRoleAssigneeCurrentlyEligible(existing.sessionId)
+      ) {
+        continue;
+      }
+      assignments[key] = {
+        sessionId,
+        status: "reserved",
+        updatedAt: nowIso,
+      };
+      allowedIds.add(msgId);
+      reservedKeys.push(key);
+    }
+
+    if (allowedIds.size === 0) {
+      return { allowed: false, event, reservedKeys: [] };
+    }
+
+    this.pruneRoleMessageAssignments();
+    this.saveState();
+
+    if (allowedIds.size === rawIds.length) {
+      return { allowed: true, event, reservedKeys };
+    }
+
+    const filteredMessages = event.messages?.filter(
+      (m) => !m.id?.trim() || allowedIds.has(m.id.trim()),
+    );
+    const filteredEvent: WakeupEvent = {
+      ...event,
+      messageId:
+        event.messageId?.trim() && allowedIds.has(event.messageId.trim())
+          ? event.messageId
+          : filteredMessages?.[0]?.id,
+      ...(filteredMessages ? { messages: filteredMessages } : {}),
+    };
+    return { allowed: true, event: filteredEvent, reservedKeys };
+  }
+
+  private markRoleWakeupDispatched(sessionId: string, event: WakeupEvent): void {
+    if (!event.addressedToRole || !event.roleConversationId) return;
+    const convId = event.roleConversationId;
+    const rawIds = this.extractRoleWakeupMessageIds(event);
+    if (rawIds.length === 0) return;
+
+    const assignments = (this.state.roleMessageAssignments ??= {});
+    const nowIso = new Date().toISOString();
+    for (const msgId of rawIds) {
+      const key = this.roleAssignmentKey(convId, msgId);
+      assignments[key] = {
+        sessionId,
+        status: "dispatched",
+        updatedAt: nowIso,
+      };
+    }
+    this.pruneRoleMessageAssignments();
+    this.saveState();
+  }
+
+  private releaseRoleReservationIfUnstarted(sessionId: string, event: WakeupEvent): void {
+    if (!event.addressedToRole || !event.roleConversationId || !this.state.roleMessageAssignments) {
+      return;
+    }
+    const convId = event.roleConversationId;
+    const rawIds = this.extractRoleWakeupMessageIds(event);
+    let dirty = false;
+    for (const msgId of rawIds) {
+      const key = this.roleAssignmentKey(convId, msgId);
+      const existing = this.state.roleMessageAssignments[key];
+      if (existing && existing.sessionId === sessionId && existing.status === "reserved") {
+        delete this.state.roleMessageAssignments[key];
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      this.saveState();
+    }
+  }
+
+  enqueueHeldRoleMessage(item: HeldRoleMessage): boolean {
+    const convId = item.conversationId.trim();
+    const sourceId = item.sourceMessageId.trim();
+    if (!convId || !sourceId) return false;
+
+    const key = this.roleAssignmentKey(convId, sourceId);
+    const existingAssignment = this.state.roleMessageAssignments?.[key];
+    if (existingAssignment?.status === "dispatched") {
+      return false;
+    }
+    if (
+      existingAssignment?.status === "reserved" &&
+      this.isRoleAssigneeCurrentlyEligible(existingAssignment.sessionId)
+    ) {
+      return false;
+    }
+
+    const queues = (this.state.unassignedRoleQueue ??= {});
+    const list = (queues[convId] ??= []);
+    if (list.some((x) => x.sourceMessageId === sourceId)) {
+      return false;
+    }
+    list.push(item);
+    this.saveState();
+    this.broadcastSnapshot();
+    return true;
+  }
+
+  getHeldRoleQueue(conversationId: string): HeldRoleMessage[] {
+    return [...(this.state.unassignedRoleQueue?.[conversationId] ?? [])];
+  }
+
+  private extractUnstartedRoleWakeupsToHeldQueue(onlySessionIds?: ReadonlySet<string>): boolean {
+    const quotas = this.getMergedHarnessQuotas();
+    const probingKeys = this.getMergedProbingQuotaKeys();
+    const disconnectedHosts = this.getDisconnectedHostAliases();
+    let changed = false;
+
+    for (const session of this.state.sessions) {
+      if (onlySessionIds && !onlySessionIds.has(session.id)) continue;
+      if (session.queuedWakeups.length === 0) continue;
+
+      const unavailable =
+        session.desiredState !== "running" ||
+        session.status === "stopped" ||
+        isSessionUnavailableForPointPerson(session, {
+          harnessQuotas: quotas,
+          probingQuotaKeys: probingKeys,
+          disconnectedHosts,
+        }).unavailable;
+      if (!unavailable) continue;
+
+      const keep: WakeupEvent[] = [];
+      for (const w of session.queuedWakeups) {
+        if (!w.addressedToRole || !w.roleConversationId) {
+          keep.push(w);
+          continue;
+        }
+        const convId = w.roleConversationId;
+        const snippets =
+          w.messages && w.messages.length > 0
+            ? w.messages
+            : w.messageId
+              ? [
+                  {
+                    id: w.messageId,
+                    author: w.author ?? "human",
+                    createdAt: w.receivedAt,
+                    text: w.summary,
+                  },
+                ]
+              : [];
+
+        const dispatchedSnippets: typeof snippets = [];
+        const unstartedSnippets: typeof snippets = [];
+        for (const snippet of snippets) {
+          const key = this.roleAssignmentKey(convId, snippet.id);
+          const assignment = this.state.roleMessageAssignments?.[key];
+          if (assignment?.status === "dispatched") {
+            dispatchedSnippets.push(snippet);
+          } else {
+            unstartedSnippets.push(snippet);
+            if (assignment && assignment.sessionId === session.id && assignment.status === "reserved") {
+              delete this.state.roleMessageAssignments![key];
+            }
+            this.claimedBoardDeliveries.delete(`${session.id}\0${snippet.id}`);
+          }
+        }
+
+        if (unstartedSnippets.length === 0 && snippets.length > 0) {
+          keep.push(w);
+          continue;
+        }
+
+        if (dispatchedSnippets.length > 0) {
+          keep.push({
+            ...w,
+            messageId: dispatchedSnippets[dispatchedSnippets.length - 1]?.id,
+            messages: dispatchedSnippets,
+            count: dispatchedSnippets.length,
+          });
+        }
+
+        changed = true;
+        const queues = (this.state.unassignedRoleQueue ??= {});
+        const heldList = (queues[convId] ??= []);
+        for (const snippet of unstartedSnippets) {
+          if (heldList.some((h) => h.sourceMessageId === snippet.id)) continue;
+          heldList.push({
+            id: randomUUID(),
+            conversationId: convId,
+            channel: w.channel,
+            threadId: w.threadId,
+            sourceMessageId: snippet.id,
+            author: snippet.author,
+            summary: snippet.text.trim().slice(0, 140),
+            text: snippet.text.trim(),
+            createdAt: snippet.createdAt,
+            receivedAt: w.receivedAt,
+            isHuman: w.isHuman !== false,
+          });
+        }
+      }
+
+      if (keep.length !== session.queuedWakeups.length) {
+        session.queuedWakeups = keep;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.saveState();
+    }
+    return changed;
+  }
+
+  async reconcileRoleAssignmentsAndHeldQueue(): Promise<void> {
+    if (this.shuttingDown) return;
+    if (this.roleReconcileInFlight) {
+      this.roleReconcilePending = true;
+      return;
+    }
+    this.roleReconcileInFlight = true;
+    try {
+      do {
+        this.roleReconcilePending = false;
+        let stateChanged = this.extractUnstartedRoleWakeupsToHeldQueue();
+
+        // Update tracked effective point person map so future outages detect transitions cleanly
+        for (const team of this.getMergedTeams()) {
+          const cid = teamConversationId(team.id);
+          const det = this.resolvePointPersonForConversation(cid);
+          if (det.effective && !det.isFallback) {
+            this.lastEffectivePointPersonByConv.set(cid, det.effective.id);
+          }
+        }
+
+        const queues = this.state.unassignedRoleQueue;
+        if (!queues) {
+          if (stateChanged) this.broadcastSnapshot();
+          continue;
+        }
+
+        for (const convId of Object.keys(queues)) {
+          const heldList = queues[convId];
+          if (!heldList || heldList.length === 0) {
+            delete queues[convId];
+            stateChanged = true;
+            continue;
+          }
+
+          if (this.workspaceStore.isGroupRemoved(convId)) {
+            delete queues[convId];
+            stateChanged = true;
+            continue;
+          }
+
+          const details = this.resolvePointPersonForConversation(convId);
+          const target = details.effective;
+          if (!target) continue;
+
+          while (heldList.length > 0) {
+            // Re-check target eligibility before each item in case it changed mid-drain
+            const liveDetails = this.resolvePointPersonForConversation(convId);
+            const liveTarget = liveDetails.effective;
+            if (!liveTarget) break;
+
+            const item = heldList[0]!;
+            const key = this.roleAssignmentKey(convId, item.sourceMessageId);
+            const existing = this.state.roleMessageAssignments?.[key];
+            if (
+              existing?.status === "dispatched" ||
+              (existing?.status === "reserved" &&
+                existing.sessionId !== liveTarget.id &&
+                this.isRoleAssigneeCurrentlyEligible(existing.sessionId))
+            ) {
+              heldList.shift();
+              stateChanged = true;
+              continue;
+            }
+
+            heldList.shift();
+            stateChanged = true;
+            this.saveState();
+
+            const event: WakeupEvent = {
+              id: randomUUID(),
+              threadId: item.threadId,
+              channel: item.channel,
+              reason: "human_reply",
+              summary: item.summary,
+              author: item.author,
+              messageId: item.sourceMessageId,
+              messages: [
+                {
+                  id: item.sourceMessageId,
+                  author: item.author,
+                  createdAt: item.createdAt,
+                  text: item.text,
+                },
+              ],
+              isHuman: item.isHuman,
+              receivedAt: item.receivedAt,
+              addressedToRole: true,
+              roleConversationId: convId,
+            };
+
+            let deliveredOrQueued = false;
+            try {
+              const res = await this.sendWakeupToSession(liveTarget.id, event);
+              deliveredOrQueued = Boolean(
+                res.delivered || res.queued || res.alreadyClaimed || res.rejected,
+              );
+            } catch {
+              deliveredOrQueued = false;
+            }
+
+            if (!deliveredOrQueued) {
+              // Target became unavailable before accepting delivery — restore item in arrival order and retry next pass
+              heldList.unshift(item);
+              this.saveState();
+              break;
+            }
+          }
+
+          if (heldList.length === 0) {
+            delete queues[convId];
+            stateChanged = true;
+          }
+        }
+
+        if (this.state.unassignedRoleQueue && Object.keys(this.state.unassignedRoleQueue).length === 0) {
+          delete this.state.unassignedRoleQueue;
+          stateChanged = true;
+        }
+
+        if (stateChanged) {
+          this.saveState();
+          this.broadcastSnapshot();
+        }
+      } while (this.roleReconcilePending && !this.shuttingDown);
+    } finally {
+      this.roleReconcileInFlight = false;
+    }
   }
 
   // --- Redesign Workspace: Groups, Point Person, Guests, Panes & Artifacts ---
@@ -2031,6 +2577,9 @@ export class Hq2Daemon {
       pointPersonOverrideId,
       pointPersonRanking: this.workspaceStore.getState().pointPersonRanking,
       removedGuestProfiles: removedGuests,
+      harnessQuotas: this.getMergedHarnessQuotas(),
+      probingQuotaKeys: this.getMergedProbingQuotaKeys(),
+      disconnectedHosts: this.getDisconnectedHostAliases(),
     });
 
     if (resolved.ambiguity) throw new Error(resolved.ambiguity);
@@ -2057,12 +2606,41 @@ export class Hq2Daemon {
       params.threadId
         ? (this.workspaceStore.findLocalThread(params.threadId)?.thread.root ?? msg)
         : msg;
+
+    if (resolved.mode === "waiting_point_person") {
+      this.enqueueHeldRoleMessage({
+        id: randomUUID(),
+        conversationId: convId,
+        channel,
+        threadId: rootThreadId,
+        sourceMessageId: msg.id,
+        author: "you",
+        summary: text.slice(0, 140),
+        text,
+        createdAt: msg.createdAt,
+        receivedAt: msg.createdAt,
+        isHuman: true,
+      });
+      this.broadcast({ type: "board.activity", channel, threadId: rootThreadId });
+      this.broadcastSnapshot();
+      return {
+        message: msg,
+        deliveredSessionIds: [],
+        steeredSessionIds: [],
+        queuedSessionIds: [],
+        stoppedTargetNames: [],
+      };
+    }
+
     const deliveredSessionIds: string[] = [];
     const steeredSessionIds: string[] = [];
     const queuedSessionIds: string[] = [];
     const rejectedSessionIds: string[] = [];
     const reason: WakeupEvent["reason"] =
       resolved.mode === "mention" || resolved.mode === "all" ? "mention" : "human_reply";
+    const isRoleAddressed =
+      resolved.mode === "point_person" &&
+      (conversationKind === "team" || conversationKind === "group");
 
     // 3. Deliver via sendWakeupToSession (including remote host forwarding!) and build receipts
     //    strictly from the ACTUAL `{ delivered, steered, queued, rejected }` result (reviews 479 #1, 480 #1)!
@@ -2077,6 +2655,7 @@ export class Hq2Daemon {
         messageId: msg.id,
         isHuman: true,
         receivedAt: msg.createdAt,
+        ...(isRoleAddressed ? { addressedToRole: true, roleConversationId: convId } : {}),
         messages: [
           {
             id: msg.id,
@@ -3489,8 +4068,66 @@ export class Hq2Daemon {
       }
     }
 
+    if (params.quota !== undefined) {
+      if (params.quota === null) {
+        delete nextConfig.quota;
+      } else {
+        const mergedQuota = {
+          ...(existingGlobal.quota ?? {}),
+          ...params.quota,
+        };
+        if (mergedQuota.warningThresholdPct !== undefined) {
+          mergedQuota.warningThresholdPct = Math.max(
+            1,
+            Math.min(100, Math.round(Number(mergedQuota.warningThresholdPct))),
+          );
+        }
+        if (mergedQuota.resetBufferSeconds !== undefined) {
+          mergedQuota.resetBufferSeconds = Math.max(
+            0,
+            Math.min(3600, Math.round(Number(mergedQuota.resetBufferSeconds))),
+          );
+        }
+        nextConfig.quota = mergedQuota;
+      }
+    }
+
+    if (params.notifications !== undefined) {
+      if (params.notifications === null) {
+        delete nextConfig.notifications;
+      } else {
+        const prevNotif = existingGlobal.notifications ?? {};
+        const mergedNotif = {
+          ...prevNotif,
+          ...(params.notifications.enabled !== undefined
+            ? { enabled: Boolean(params.notifications.enabled) }
+            : {}),
+          ...(params.notifications.macosBanner !== undefined
+            ? { macosBanner: Boolean(params.notifications.macosBanner) }
+            : {}),
+          ...(params.notifications.rateLimit
+            ? {
+                rateLimit: {
+                  ...(prevNotif.rateLimit ?? {}),
+                  ...(params.notifications.rateLimit.maxPerHour !== undefined
+                    ? {
+                        maxPerHour: Math.max(
+                          1,
+                          Math.min(100, Math.round(Number(params.notifications.rateLimit.maxPerHour))),
+                        ),
+                      }
+                    : {}),
+                },
+              }
+            : {}),
+        };
+        nextConfig.notifications = mergedNotif;
+      }
+    }
+
     saveGlobalHq2Config(nextConfig, this.hq2Home);
     this.config = loadHq2Config({ hq2Home: this.hq2Home });
+    this.quotaManager.setConfig(this.config.quota);
     if (!this.isAnalyticsEnabled()) {
       this.clearPendingAnalyticsState();
     }
@@ -4976,6 +5613,7 @@ export class Hq2Daemon {
       }
       // Deliver any completed helper results that finished while this owner was stopped
       void this.flushUndeliveredWorkResultsForOwner(session);
+      void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
       return session;
     }
 
@@ -4988,6 +5626,7 @@ export class Hq2Daemon {
     this.saveState();
     this.broadcast({ type: "session.updated", session });
     this.broadcastSnapshot();
+    void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
     return session;
   }
 
@@ -6206,8 +6845,8 @@ export class Hq2Daemon {
   /** Executes a single deterministic Board poll cycle and dispatches wakeups + helper thread replies. */
   async pollBoardOnce(nowMs = Date.now()) {
     const res = await this.boardRouter.pollOnce(
-      this.state.sessions,
-      this.state.teams,
+      this.getMergedSessions(),
+      this.getMergedTeams(),
       nowMs,
       this.buildWorkspaceRoutingContext(),
     );
@@ -9004,9 +9643,17 @@ export class Hq2Daemon {
       return { delivered: false, queued: false };
     }
 
+    // Single-assignee role reservation BEFORE claim/queue/dispatch so Board poller, TUI, and
+    // reconnect can never send the same role-addressed message to two agents (A49@1).
+    const roleReservation = this.reserveRoleWakeup(resolved.session.id, event);
+    if (!roleReservation.allowed) {
+      return { delivered: false, queued: false, alreadyClaimed: "delivered" };
+    }
+    const reservedEvent = roleReservation.event;
+
     // Atomically claim `(boardMessageId, recipientSessionId)` BEFORE any `await`, queue write,
     // or turn start so polling and send-receipt paths can never double-deliver (astra 944).
-    const claim = this.claimWakeupEventDelivery(resolved.session.id, event);
+    const claim = this.claimWakeupEventDelivery(resolved.session.id, reservedEvent);
     if (claim.alreadyClaimedStatus) {
       return {
         delivered: false,
@@ -9020,6 +9667,7 @@ export class Hq2Daemon {
       const proxy = this.remoteProxies.get(resolved.remoteHost);
       if (!proxy || proxy.state.status !== "connected") {
         this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+        this.releaseRoleReservationIfUnstarted(resolved.session.id, effectiveEvent);
         return { delivered: false, queued: false };
       }
       try {
@@ -9036,15 +9684,18 @@ export class Hq2Daemon {
           mirrorLocalRoot,
         });
         if (remoteRes.delivered || remoteRes.rejected) {
+          this.markRoleWakeupDispatched(resolved.session.id, effectiveEvent);
           this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
         } else if (remoteRes.queued) {
           this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
         } else {
           this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+          this.releaseRoleReservationIfUnstarted(resolved.session.id, effectiveEvent);
         }
         return remoteRes;
       } catch {
         this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+        this.releaseRoleReservationIfUnstarted(resolved.session.id, effectiveEvent);
         return { delivered: false, queued: false };
       }
     }
@@ -9147,6 +9798,7 @@ export class Hq2Daemon {
                 },
               );
               if (steerOutcome.status === "steered") {
+                this.markRoleWakeupDispatched(session.id, effectiveEvent);
                 recordBoardWakeupObserved();
                 this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
                 this.saveState();
@@ -9156,6 +9808,7 @@ export class Hq2Daemon {
                 // The Board post already exists and the harness rejected this correction with a
                 // non-overlap error (already surfaced in the agent's transcript): do NOT queue it
                 // for replay and mark claimed so Board polling does not re-dispatch the same post!
+                this.markRoleWakeupDispatched(session.id, effectiveEvent);
                 this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
                 return {
                   delivered: false,
@@ -9166,7 +9819,7 @@ export class Hq2Daemon {
               }
             }
             coalesceWakeup(session.queuedWakeups, effectiveEvent);
-            recordBoardWakeupObserved();
+            if (!effectiveEvent.addressedToRole) recordBoardWakeupObserved();
             this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
             this.saveState();
             this.broadcast({ type: "session.updated", session });
@@ -9188,7 +9841,7 @@ export class Hq2Daemon {
           }
         }
         coalesceWakeup(session.queuedWakeups, effectiveEvent);
-        recordBoardWakeupObserved();
+        if (!effectiveEvent.addressedToRole) recordBoardWakeupObserved();
         this.markClaimedBoardDeliveries(claim.claimedKeys, "queued");
         this.saveState();
         this.broadcast({ type: "session.updated", session });
@@ -9201,6 +9854,7 @@ export class Hq2Daemon {
       const promptText = customPromptText ?? (await this.renderThreadNotes(session, [effectiveEvent]));
       if (!promptText) {
         this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+        this.releaseRoleReservationIfUnstarted(session.id, effectiveEvent);
         return { delivered: false, queued: false };
       }
 
@@ -9213,6 +9867,7 @@ export class Hq2Daemon {
         session.activeBoardThreadId = cleanThreadId;
         session.activeBoardThreadIds = activeThreadIds;
         session.activeBoardChannel = cleanChannel;
+        this.markRoleWakeupDispatched(session.id, effectiveEvent);
         await this.protocolManager.sendMessage(session, promptText, {
           source: { kind: "board", channel: ch, label: effectiveEvent.reason },
         });
@@ -9229,6 +9884,7 @@ export class Hq2Daemon {
         session.activeBoardThreadId = cleanThreadId;
         session.activeBoardThreadIds = activeThreadIds;
         session.activeBoardChannel = cleanChannel;
+        this.markRoleWakeupDispatched(session.id, effectiveEvent);
         this.saveState();
         this.broadcast({ type: "session.updated", session });
         await this.protocolManager.sendMessage(session, promptText, {
@@ -9240,6 +9896,7 @@ export class Hq2Daemon {
         return { delivered: true, queued: false };
       }
 
+      this.markRoleWakeupDispatched(session.id, effectiveEvent);
       await this.tmux.sendText(session.tmuxSession, promptText, true);
       session.status = "working";
       session.statusDetail = `Wakeup: ${effectiveEvent.threadId}`;
@@ -9254,6 +9911,7 @@ export class Hq2Daemon {
       return { delivered: true, queued: false };
     } catch (err) {
       this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+      this.releaseRoleReservationIfUnstarted(session.id, effectiveEvent);
       throw err;
     }
   }
@@ -9307,6 +9965,7 @@ export class Hq2Daemon {
       if (session.queuedWakeups.length > 0 && !this.flushTimers.has(session.id)) {
         this.scheduleWakeupFlush(session.id);
       }
+      void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
       return true;
     }
 
@@ -9315,6 +9974,7 @@ export class Hq2Daemon {
       session.quotaLimitedUntil = qState.resetsAt;
       session.statusDetail = buildQuotaStatusDetail(qState.resetsAt);
       session.lastActivityAt = new Date().toISOString();
+      void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
       return true;
     }
 
@@ -9449,6 +10109,8 @@ export class Hq2Daemon {
       }
     }
 
+    await this.reconcileRoleAssignmentsAndHeldQueue();
+
     return {
       cleared,
       host: effectiveHost,
@@ -9511,6 +10173,11 @@ export class Hq2Daemon {
     const key = harnessQuotaKey(session.host, session.harness, bucket);
     const probeInfo = this.postResetProbing.get(key);
     const isPostResetProbe = probeInfo?.sessionId === session.id;
+    const teamConvId = session.teamId ? teamConversationId(session.teamId) : undefined;
+    const prevEffectivePointPersonId = teamConvId
+      ? (this.lastEffectivePointPersonByConv.get(teamConvId) ??
+        this.resolvePointPersonForConversation(teamConvId).effective?.id)
+      : undefined;
 
     const rec = this.quotaManager.recordSignal({
       host: session.host,
@@ -9581,7 +10248,23 @@ export class Hq2Daemon {
     });
 
     this.saveState();
+    await this.reconcileRoleAssignmentsAndHeldQueue();
     this.broadcastSnapshot();
+
+    let pointPersonHandoffLine: string | undefined;
+    if (teamConvId) {
+      const nextDetails = this.resolvePointPersonForConversation(teamConvId);
+      if (
+        nextDetails.isFallback &&
+        nextDetails.effective &&
+        nextDetails.designated &&
+        nextDetails.effective.id !== prevEffectivePointPersonId &&
+        this.lastEffectivePointPersonByConv.get(teamConvId) !== nextDetails.effective.id
+      ) {
+        this.lastEffectivePointPersonByConv.set(teamConvId, nextDetails.effective.id);
+        pointPersonHandoffLine = `Point person temporarily covered by ${nextDetails.effective.name} until ${nextDetails.designated.name} recovers.`;
+      }
+    }
 
     const countdown = formatQuotaCountdown(rec.state.resetsAt);
     const harnessLabel = formatQuotaHarnessLabel(session.harness, rec.state.bucket);
@@ -9608,6 +10291,7 @@ export class Hq2Daemon {
       await this.notifyQuotaExhausted(session, rec.state, rec.dedupeKey, {
         originThreadId,
         taskSummary: summarizePromptForNotice(ctx.activeTurnPrompt),
+        pointPersonHandoffLine,
       });
     }
   }
@@ -9718,7 +10402,7 @@ export class Hq2Daemon {
     session: AgentSession,
     quotaState: HarnessQuotaState,
     dedupeKey: string,
-    opts: { originThreadId?: string; taskSummary?: string },
+    opts: { originThreadId?: string; taskSummary?: string; pointPersonHandoffLine?: string },
   ): Promise<void> {
     this.quotaManager.markNotified(session.host, session.harness, dedupeKey, quotaState.bucket);
 
@@ -9788,7 +10472,7 @@ export class Hq2Daemon {
       : "No specific prompt summary captured — check recent thread/git state.";
     const originLine = opts.originThreadId ? `Origin thread: ${opts.originThreadId}` : "";
 
-    const noticeText = await this.renderSystemPrompt(
+    const renderedNoticeText = await this.renderSystemPrompt(
       "quota-team-notice",
       {
         "agent.name": session.name,
@@ -9805,6 +10489,7 @@ export class Hq2Daemon {
         "handoff.originThreadId": opts.originThreadId ?? "",
         "handoff.originLine": originLine,
         "handoff.taskSummary": taskLine,
+        "handoff.pointPersonLine": opts.pointPersonHandoffLine ?? "",
         "board.flags": boardFlags,
         "board.flagSuffix": flagSuffix,
       },
@@ -9813,6 +10498,7 @@ export class Hq2Daemon {
         fallback: [
           `[quota] ${mentions}`,
           `\`${team.name}/${session.name}\` (${harnessLabel}) hit its usage quota. Resets ${resetHuman}; hq2 will automatically ping it back after reset.`,
+          opts.pointPersonHandoffLine ?? "",
           originLine,
           taskLine,
           routingHint,
@@ -9822,7 +10508,11 @@ export class Hq2Daemon {
       },
     );
 
-    if (!noticeText) return;
+    if (!renderedNoticeText) return;
+    const noticeText =
+      opts.pointPersonHandoffLine && !renderedNoticeText.includes(opts.pointPersonHandoffLine)
+        ? `${renderedNoticeText}\n${opts.pointPersonHandoffLine}`
+        : renderedNoticeText;
 
     let handoffThreadId: string | undefined;
     if (this.boardRouter.getResolvedTarget().configured) {
@@ -9947,27 +10637,31 @@ export class Hq2Daemon {
       return score(db) - score(da);
     });
 
-    this.saveState();
-    this.broadcastSnapshot();
-
     const harnessLabel = formatQuotaHarnessLabel(harness, bucket);
     if (withWork.length === 0) {
+      this.saveState();
+      this.broadcastSnapshot();
       this.log("info", `Quota window elapsed for ${key}; no deferred sessions to wake.`);
       this.broadcast({
         type: "notice",
         level: "info",
         text: `Quota reset for ${harnessLabel} (${host}).`,
       });
+      await this.reconcileRoleAssignmentsAndHeldQueue();
       return;
     }
 
     const [probe, ...rest] = withWork;
     const remainingSessionIds = rest.map((s) => s.id);
+    // Record postResetProbing BEFORE broadcasting snapshot so TUI and routing keep the cover
+    // active until the recovery probe confirms health (A49@1).
     this.postResetProbing.set(key, {
       sessionId: probe!.id,
       prevState,
       remainingSessionIds,
     });
+    this.saveState();
+    this.broadcastSnapshot();
 
     this.log(
       "info",
@@ -10003,6 +10697,8 @@ export class Hq2Daemon {
         this.scheduleStaggeredQuotaResume(probe.remainingSessionIds[i]!, (i + 1) * 4_000);
       }
     }
+    this.broadcastSnapshot();
+    void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
   }
 
   private scheduleStaggeredQuotaResume(sessionId: string, delayMs: number): void {
@@ -11926,8 +12622,8 @@ export class Hq2Daemon {
     }
     const wakeups = this.boardRouter.evaluateWakeups(
       [msg],
-      this.state.sessions,
-      this.state.teams,
+      this.getMergedSessions(),
+      this.getMergedTeams(),
       Date.now(),
       this.buildWorkspaceRoutingContext(),
     );
@@ -12801,6 +13497,12 @@ export class Hq2Daemon {
       threadId: w.threadId,
       channel: w.channel,
       count: w.count ?? 1,
+      addressedToRole: Boolean(w.addressedToRole),
+      roleConversationId: w.roleConversationId,
+      event: {
+        ...w,
+        messages: w.messages ? [...w.messages] : undefined,
+      },
     }));
     const lastTaken = taken[taken.length - 1];
     const text = await this.renderThreadNotes(session, session.queuedWakeups);
@@ -12810,7 +13512,20 @@ export class Hq2Daemon {
       text,
       commit: () => {
         for (const t of taken) {
-          const idx = session.queuedWakeups.findIndex((w) => w.threadId === t.threadId);
+          this.markRoleWakeupDispatched(session.id, t.event);
+          if (t.event.addressedToRole) {
+            const ids: string[] = [wakeupOutboxKey(t.event)];
+            for (const m of t.event.messages ?? []) {
+              if (m.id?.trim()) ids.push(`board:${m.id.trim()}`);
+            }
+            this.teleportCoordinator.recordDeliveredIds(session.id, ids);
+          }
+          const idx = session.queuedWakeups.findIndex(
+            (w) =>
+              w.threadId === t.threadId &&
+              Boolean(w.addressedToRole) === t.addressedToRole &&
+              w.roleConversationId === t.roleConversationId,
+          );
           if (idx < 0) continue;
           const current = session.queuedWakeups[idx]!;
           const remaining = (current.count ?? 1) - t.count;
@@ -12894,6 +13609,17 @@ export class Hq2Daemon {
     if (!promptText) {
       this.saveState();
       return false;
+    }
+
+    for (const w of batch) {
+      this.markRoleWakeupDispatched(session.id, w);
+      if (w.addressedToRole) {
+        const ids: string[] = [wakeupOutboxKey(w)];
+        for (const m of w.messages ?? []) {
+          if (m.id?.trim()) ids.push(`board:${m.id.trim()}`);
+        }
+        this.teleportCoordinator.recordDeliveredIds(session.id, ids);
+      }
     }
 
     if (inProtocol) {
@@ -14278,12 +15004,14 @@ export class Hq2Daemon {
           String(p.conversationId ?? ""),
           typeof p.sessionId === "string" && p.sessionId.trim() ? p.sessionId.trim() : null,
         );
+        await this.reconcileRoleAssignmentsAndHeldQueue();
         this.broadcastSnapshot();
         return { ok: true };
       case "workspace.updatePointPersonRanking": {
         const next = this.workspaceStore.updatePointPersonRanking(
           p as Partial<PointPersonRankingConfig>,
         );
+        await this.reconcileRoleAssignmentsAndHeldQueue();
         this.broadcastSnapshot();
         return next;
       }
@@ -14731,6 +15459,9 @@ export class Hq2Daemon {
         });
       }
     }
+    if (this.started && !this.shuttingDown) {
+      void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
+    }
   }
 
   private ensureRemoteProxy(host: HostConfig, autoConnect = true): RemoteHostProxy {
@@ -14746,6 +15477,7 @@ export class Hq2Daemon {
         if (state.status === "connected") {
           void this.reconcileRemoteHost(host.alias, proxy);
         }
+        void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
       },
       onRemoteEvent: (alias, evt) => {
         if (evt.type === "snapshot") {
@@ -14810,6 +15542,7 @@ export class Hq2Daemon {
         .then((snap) => {
           this.applyRemoteSnapshot(host.alias, snap);
           void this.reconcileRemoteHost(host.alias, proxy);
+          void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
           this.broadcastSnapshot();
         })
         .catch(() => {});
@@ -15104,6 +15837,14 @@ export class Hq2Daemon {
         teleportDeliveredIds:
           parsed.teleportDeliveredIds && typeof parsed.teleportDeliveredIds === "object"
             ? parsed.teleportDeliveredIds
+            : undefined,
+        unassignedRoleQueue:
+          parsed.unassignedRoleQueue && typeof parsed.unassignedRoleQueue === "object"
+            ? parsed.unassignedRoleQueue
+            : undefined,
+        roleMessageAssignments:
+          parsed.roleMessageAssignments && typeof parsed.roleMessageAssignments === "object"
+            ? parsed.roleMessageAssignments
             : undefined,
       };
       if (this.reconcileLoadedWorkCleanups(loaded)) {

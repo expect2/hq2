@@ -15,6 +15,7 @@ import type {
 } from "../../shared/protocol.js";
 import type { ArtifactSummary } from "../../shared/artifacts.js";
 import {
+  collectDisconnectedHosts,
   createEmptyWorkspaceState,
   groupConversationId,
   isSessionBusyOrHeld,
@@ -1225,10 +1226,22 @@ export function resolveComposerAudience(options: {
     pointPersonOverrideId: overrideId,
     pointPersonRanking: workspace.pointPersonRanking,
     decisionAuthorProfile: isThread ? decisionAuthorProfile : undefined,
+    harnessQuotas: snapshot.harnessQuotas,
+    probingQuotaKeys: snapshot.probingQuotaKeys,
+    disconnectedHosts: collectDisconnectedHosts(snapshot.hosts),
   });
 
   if (resolved.ambiguity) {
     return { label: resolved.ambiguity, compactLabel: resolved.ambiguity, ambiguity: resolved.ambiguity, guestInvites: [], tone: "warn" };
+  }
+  if (resolved.mode === "waiting_point_person") {
+    return {
+      label: `${basePrefix} · Waiting for a point person · message saved`,
+      mediumLabel: "Waiting for a point person · message saved",
+      compactLabel: "Waiting for a point person · message saved",
+      guestInvites: [],
+      tone: "warn",
+    };
   }
   if (resolved.recipients.length === 0 && resolved.stoppedTargets.length > 0) {
     const stoppedNames = resolved.stoppedTargets.map((s) => s.name).join(", ");
@@ -1305,6 +1318,16 @@ export function resolveComposerAudience(options: {
   if (resolved.mode === "point_person" && resolved.recipients[0]) {
     const pp = resolved.recipients[0];
     const busySuffix = isSessionBusyOrHeld(pp) ? ` · ${readsLaterNote(pp, threadContext)}` : "";
+    if (resolved.pointPerson?.isFallback && resolved.pointPerson.designated) {
+      const desName = resolved.pointPerson.designated.name;
+      return {
+        label: `${basePrefix} · ${pp.name} answers · covering for ${desName}${busySuffix}`,
+        mediumLabel: `${pp.name} answers · covering for ${desName}${busySuffix}`,
+        compactLabel: `${pp.name} answers · covering for ${desName}`,
+        guestInvites: [],
+        tone: "default",
+      };
+    }
     return {
       label: `${basePrefix} · ${pp.name} answers unless you @mention someone${busySuffix}`,
       mediumLabel: busySuffix ? `${basePrefix} · ${pp.name} answers${busySuffix}` : undefined,

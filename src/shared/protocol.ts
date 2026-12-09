@@ -64,6 +64,30 @@ export interface WakeupEvent {
   count?: number;
   /** Distinct authors across the coalesced events. */
   authors?: string[];
+  /** True when routed via default team/group point-person role (never explicit mention/DM/decision). */
+  addressedToRole?: boolean;
+  /** Owning conversation ID (`team:<id>` or `group:<id>`) when `addressedToRole` is true. */
+  roleConversationId?: string;
+}
+
+export interface HeldRoleMessage {
+  id: string;
+  conversationId: string;
+  channel: string;
+  threadId: string;
+  sourceMessageId: string;
+  author: string;
+  summary: string;
+  text: string;
+  createdAt: string;
+  receivedAt: string;
+  isHuman: boolean;
+}
+
+export interface RoleMessageAssignment {
+  sessionId: string;
+  status: "reserved" | "dispatched";
+  updatedAt: string;
 }
 
 export interface ImportedSessionProvenance {
@@ -840,6 +864,14 @@ export interface UpdateHq2ConfigParams {
   assistant?: Partial<AssistantConfig> | null;
   analytics?: Partial<AnalyticsConfig> | null;
   agyAutoApproveHq2Tools?: boolean | null;
+  quota?: Partial<QuotaConfig> | null;
+  notifications?: {
+    enabled?: boolean;
+    macosBanner?: boolean;
+    rateLimit?: {
+      maxPerHour?: number;
+    };
+  } | null;
 }
 
 export interface RosterPresetMember {
@@ -981,6 +1013,10 @@ export interface Hq2DaemonState {
   teleportMoves?: Record<string, TeleportMoveRecord>;
   /** Durable per-session delivered outbox & Board message IDs (capped to 500 per session) for cross-host dedupe. */
   teleportDeliveredIds?: Record<string, string[]>;
+  /** Role-addressed messages waiting while all participants of a conversation are unavailable (persisted across restarts). */
+  unassignedRoleQueue?: Record<string, HeldRoleMessage[]>;
+  /** Single-assignee reservation/dispatch ledger keyed by `${conversationId}::${sourceMessageId}` (bounded to 500 entries). */
+  roleMessageAssignments?: Record<string, RoleMessageAssignment>;
 }
 
 export interface PersistedQueuedPrompt {
@@ -1001,6 +1037,20 @@ export interface DaemonSnapshot {
   hosts: HostRuntimeState[];
   harnesses: HarnessProbeResult[];
   harnessQuotas?: Record<string, HarnessQuotaState>;
+  /** Quota bucket keys (`<host>:<harness>[:<bucket>]`) currently running a post-reset recovery probe. */
+  probingQuotaKeys?: string[];
+  /** Effective quota configuration (for Settings UI). */
+  quotaConfig?: QuotaConfig;
+  /** Effective notifications summary (token omitted, `hasToken` indicator provided). */
+  notificationsConfig?: {
+    enabled?: boolean;
+    provider?: "ntfy";
+    macosBanner?: boolean;
+    maxPerHour?: number;
+    ntfyServer?: string;
+    ntfyTopic?: string;
+    hasToken?: boolean;
+  };
   defaultHarness?: HarnessId;
   /** Operator-configured `ide2` binary path from daemon launch settings (`--ide2-bin` or `HQ2_IDE2_BIN`), read-only. */
   ide2Bin?: string;

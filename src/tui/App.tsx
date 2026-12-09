@@ -212,6 +212,12 @@ export interface Hq2TuiBackend {
     reason?: string;
   }>;
   updateConfig?(params: UpdateHq2ConfigParams): Promise<DaemonSnapshot>;
+  setPluginApprovals?(
+    params: import("../shared/protocol.js").SetPluginApprovalsParams,
+  ): Promise<import("../shared/protocol.js").PluginApprovalConfig>;
+  updatePointPersonRanking?(
+    patch: Partial<import("../shared/workspace.js").PointPersonRankingConfig>,
+  ): Promise<import("../shared/workspace.js").PointPersonRankingConfig>;
   sendAssistantMessage?(text: string): Promise<import("../shared/protocol.js").AssistantSendResult>;
   resetAssistant?(): Promise<AssistantStateSnapshot>;
   getAssistantTranscript?(maxItems?: number): Promise<SessionTranscriptSnapshot>;

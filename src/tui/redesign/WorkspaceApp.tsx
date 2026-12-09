@@ -20,9 +20,10 @@ import {
   type ArtifactCardAction,
 } from "../../shared/artifacts.js";
 import {
+  collectDisconnectedHosts,
   createEmptyWorkspaceState,
   groupConversationId,
-  resolveConversationPointPerson,
+  resolveConversationPointPersonDetails,
   resolveGroupMemberSessions,
   resolveHumanMessageRecipients,
   standaloneConversationId,
@@ -1976,16 +1977,34 @@ export function WorkspaceApp({
     return [];
   }, [activeTeam, activeGroup, activeSolo, snapshot.sessions, snapshot.assistant?.session]);
 
-  const activePointPerson = useMemo(() => {
+  const disconnectedHosts = useMemo(
+    () => collectDisconnectedHosts(snapshot.hosts),
+    [snapshot.hosts],
+  );
+
+  const activePointPersonDetails = useMemo(() => {
     if (!activeTeam && !activeGroup) return undefined;
-    return resolveConversationPointPerson({
+    return resolveConversationPointPersonDetails({
       conversationId: activeConvId,
       participants: activeMembers,
       overrideSessionId:
         workspace.pointPersonByConversation[activeConvId] ?? activeGroup?.pointPersonId,
       ranking: workspace.pointPersonRanking,
+      harnessQuotas: snapshot.harnessQuotas,
+      probingQuotaKeys: snapshot.probingQuotaKeys,
+      disconnectedHosts,
     });
-  }, [activeTeam, activeGroup, activeConvId, activeMembers, workspace]);
+  }, [
+    activeTeam,
+    activeGroup,
+    activeConvId,
+    activeMembers,
+    workspace,
+    snapshot.harnessQuotas,
+    snapshot.probingQuotaKeys,
+    disconnectedHosts,
+  ]);
+  const activePointPerson = activePointPersonDetails?.effective;
 
   /** The team a row of the list belongs to: the team's own row, one of its agents, or its helpers. */
   const sidebarItemTeam = useCallback(
@@ -3138,7 +3157,7 @@ export function WorkspaceApp({
         return true;
       }
       if (cmd === "/ranking") {
-        setDialog({ kind: "ranking" });
+        setLegacyModal({ kind: "settings", section: "point-person" });
         return true;
       }
       if (cmd === "/help") {
@@ -4102,8 +4121,15 @@ export function WorkspaceApp({
         id: "settings-main",
         title: "Settings",
         section: "Actions",
-        detail: "harnesses, Board, hosts, plugins",
+        detail: "all hq2 settings",
         run: () => setLegacyModal({ kind: "settings", section: "appearance" }),
+      },
+      {
+        id: "settings-assistant",
+        title: "Settings: Assistant",
+        section: "Actions",
+        detail: "assistant harness, model, effort, default harness",
+        run: () => setLegacyModal({ kind: "settings", section: "assistant" }),
       },
       {
         id: "settings-agent-prompt",
@@ -4116,8 +4142,64 @@ export function WorkspaceApp({
         id: "ranking",
         title: "Settings: Point person ranking",
         section: "Actions",
-        detail: workspace.pointPersonRanking.primaryOrder,
-        run: () => setDialog({ kind: "ranking" }),
+        detail: workspace.pointPersonRanking.criteriaOrder.join(" → "),
+        run: () => setLegacyModal({ kind: "settings", section: "point-person" }),
+      },
+      {
+        id: "settings-appearance",
+        title: "Settings: Appearance",
+        section: "Actions",
+        detail: "theme, mouse, reduced motion, analytics, review viewer",
+        run: () => setLegacyModal({ kind: "settings", section: "appearance" }),
+      },
+      {
+        id: "settings-quota",
+        title: "Settings: Quota",
+        section: "Actions",
+        detail: "quota thresholds, failover notices, auto-resume",
+        run: () => setLegacyModal({ kind: "settings", section: "quota" }),
+      },
+      {
+        id: "settings-notifications",
+        title: "Settings: Notifications & approvals",
+        section: "Actions",
+        detail: "push notifications, rate limit, phone / plugin approvals",
+        run: () => setLegacyModal({ kind: "settings", section: "notifications" }),
+      },
+      {
+        id: "settings-board",
+        title: "Settings: Board",
+        section: "Actions",
+        detail: "Vercel Board connection & setup",
+        run: () => setLegacyModal({ kind: "settings", section: "board" }),
+      },
+      {
+        id: "settings-teams",
+        title: "Settings: Teams",
+        section: "Actions",
+        detail: "team subagents & helper settings",
+        run: () => setLegacyModal({ kind: "settings", section: "teams" }),
+      },
+      {
+        id: "settings-templates",
+        title: "Settings: Templates",
+        section: "Actions",
+        detail: "cooperation-model & system templates",
+        run: () => setLegacyModal({ kind: "settings", section: "templates" }),
+      },
+      {
+        id: "settings-plugins",
+        title: "Settings: Plugins",
+        section: "Actions",
+        detail: "installed plugins, enable/disable, install",
+        run: () => setLegacyModal({ kind: "settings", section: "plugins" }),
+      },
+      {
+        id: "settings-hosts",
+        title: "Settings: Hosts",
+        section: "Actions",
+        detail: "remote SSH hosts",
+        run: () => setLegacyModal({ kind: "settings", section: "hosts" }),
       },
       {
         id: "help",
@@ -7373,11 +7455,16 @@ export function WorkspaceApp({
         const selectedMember = panelIdx > 0 && panelIdx <= activeMembers.length ? activeMembers[panelIdx - 1] : undefined;
         const selectedHelper =
           panelIdx > activeMembers.length ? activeTeamHelpers[panelIdx - 1 - activeMembers.length] : undefined;
+        const isDesignatedNotCovering = Boolean(
+          selectedMember &&
+            activePointPersonDetails?.designated?.id === selectedMember.id &&
+            !activePointPersonDetails.isFallback,
+        );
         const memberActions: Array<"session" | "workspace" | "point"> = selectedMember
           ? [
               "session",
               ...(selectedMember.cwd ? (["workspace"] as const) : []),
-              ...(selectedMember.id !== activePointPerson?.id ? (["point"] as const) : []),
+              ...(!isDesignatedNotCovering ? (["point"] as const) : []),
             ]
           : [];
         if (key.name === "up" || (!key.ctrl && !key.meta && key.sequence === "k")) {
@@ -8002,7 +8089,15 @@ export function WorkspaceApp({
               title={convTitle}
               subtitle={[
                 `${activeMembers.length} ${activeMembers.length === 1 ? "agent" : "agents"}`,
-                activePointPerson ? `${activePointPerson.name} answers first` : "",
+                activePointPersonDetails?.isFallback &&
+                activePointPersonDetails.effective &&
+                activePointPersonDetails.designated
+                  ? `${activePointPersonDetails.effective.name} answers · covering for ${activePointPersonDetails.designated.name}`
+                  : activePointPersonDetails?.waitingForPointPerson
+                    ? "Waiting for a point person · message saved"
+                    : activePointPerson
+                      ? `${activePointPerson.name} answers first`
+                      : "",
               ]
                 .filter(Boolean)
                 .join(" · ")}
@@ -8186,6 +8281,7 @@ export function WorkspaceApp({
                 pendingWorkCleanups={snapshot.pendingWorkCleanups}
                 onReviewWorkCleanup={handleReviewWorkCleanup}
                 pointPersonId={activePointPerson?.id}
+                pointPersonDetails={activePointPersonDetails}
                 selectedIndex={panelIdx}
                 selectedActionIndex={agentActionIdx}
                 focused={focusRegion === "panel"}

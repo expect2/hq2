@@ -260,6 +260,46 @@ export function ModalHost(props: ModalHostProps) {
           analyticsEnabled={snapshot.analyticsEnabled}
           analyticsEnvPinned={snapshot.analyticsEnvPinned}
           agyAutoApproveHq2Tools={snapshot.agyAutoApproveHq2Tools}
+          pointPersonRanking={snapshot.workspace?.pointPersonRanking}
+          harnessQuotas={snapshot.harnessQuotas}
+          probingQuotaKeys={snapshot.probingQuotaKeys}
+          quotaConfig={snapshot.quotaConfig}
+          notificationsConfig={snapshot.notificationsConfig}
+          pluginApprovalsEnabled={snapshot.pluginApprovalsEnabled}
+          pluginApprovalTeamIds={snapshot.pluginApprovalTeamIds}
+          pairedHumanActorIds={snapshot.pairedHumanActorIds}
+          pairedHumanHandles={snapshot.pairedHumanHandles}
+          slackSyncedChannels={snapshot.slackSyncedChannels}
+          previewMode={snapshot.previewMode}
+          onUpdatePointPersonRanking={
+            backend.updatePointPersonRanking
+              ? async (next) => {
+                  markActed();
+                  const saved = await backend.updatePointPersonRanking!(next);
+                  const refreshed = await backend.getSnapshot().catch(() => null);
+                  if (refreshed) setSnapshot(refreshed);
+                  setNotice({
+                    level: "info",
+                    text: `Point person ranking updated (${saved.criteriaOrder.join(" → ")}).`,
+                  });
+                }
+              : undefined
+          }
+          onSetPluginApprovals={
+            backend.setPluginApprovals
+              ? async (params) => {
+                  markActed();
+                  const cfg = await backend.setPluginApprovals!(params);
+                  const refreshed = await backend.getSnapshot().catch(() => null);
+                  if (refreshed) setSnapshot(refreshed);
+                  setNotice({
+                    level: "info",
+                    text: `Phone / plugin approvals ${cfg.enabled ? "enabled" : "disabled"}.`,
+                  });
+                  return cfg;
+                }
+              : undefined
+          }
           onUpdateConfig={async (p) => {
             markActed();
             if (!backend.updateConfig) {
