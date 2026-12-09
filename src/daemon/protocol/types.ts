@@ -58,7 +58,7 @@ export interface ProtocolDriverCallbacks {
   onContextUsage(usage: ContextUsage): void;
   onCompaction(info: { preTokens?: number; postTokens?: number; trigger?: string }): void;
   onCommandsDiscovered(commands: SlashCommandInfo[]): void;
-  onInteractionRequest(interaction: PendingInteraction): void;
+  onInteractionRequest(interaction: PendingInteraction, toolInput?: Record<string, unknown>): void;
   onInteractionResolved(
     interactionId: string,
     status: "approved" | "denied" | "withdrawn",

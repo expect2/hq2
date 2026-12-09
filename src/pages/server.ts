@@ -840,6 +840,18 @@ export class PageAuthorityServer {
           return;
         }
         if (msg.type === "presence") {
+          try {
+            this.store.pageRead(actor, {
+              pageId,
+              includeBlocks: false,
+              includeProposals: false,
+              includeComments: false,
+              includeAsks: false,
+            });
+          } catch {
+            this.disconnectRevokedMember(pageId, actor.actorId);
+            return;
+          }
           this.broadcastRoom(
             pageId,
             {

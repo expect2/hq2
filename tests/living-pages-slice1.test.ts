@@ -11,6 +11,7 @@ import { runPageCli } from "../src/cli/page.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import { ClaudeHarnessAdapter } from "../src/daemon/harnesses/claude.js";
 import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
+import { ProtocolSessionManager } from "../src/daemon/protocol-runner.js";
 import { buildHq2SkillMarkdown } from "../src/daemon/skill-install.js";
 import {
   applyYjsTableCellEdit,
@@ -1555,6 +1556,11 @@ describe("Living Pages Slice 1 (A57@10)", () => {
       hq2Mcp: { serverName: "hq2_abcd1234", url: "http://127.0.0.1:9999/mcp", token: "tok", autoApprove: true },
     });
     expect(builtPlan.argv.some((a) => a.startsWith("mcp__hq2_abcd1234__"))).toBe(false);
+    // A66@3 + Hydrogen _137: plan mode omits mutating Page shell rules while keeping read-only ones
+    expect(builtPlan.argv).not.toContain("Bash(hq2 page apply *)");
+    expect(builtPlan.argv).not.toContain("Bash(hq2 page run *)");
+    expect(builtPlan.argv).toContain("Bash(hq2 page read *)");
+    expect(builtPlan.argv).toContain("Bash(hq2 page list *)");
 
     // CLI operator-only subcommands rejected inside ANY managed agent session (even with --data-dir)
     const dir = makeTempDir("hq2-cli-sec-");
@@ -1872,5 +1878,310 @@ describe("Living Pages Slice 1 (A57@10)", () => {
     };
     expect(readClientConflicts(clientAda.doc)).toHaveLength(2);
     expect(readClientConflicts(clientBen.doc)).toHaveLength(2);
+  });
+
+  it("A66@3 regressions: dynamic inherited team roster (OWNER_ROSTERS + WS revocation), createSession/removeSession auto-sync, and Claude runtime file-backed artifact_publish & live toggle guards", async () => {
+    // 1. OWNER_ROSTERS + open WS revocation/downgrade enforcement on standing team changes
+    const rosterDir = makeTempDir("hq2-a66v3-roster-");
+    const rosterStore = new PageAuthorityStore({ dataDir: rosterDir });
+    const ADA: PageActor = { actorId: "Ada", kind: "human", handle: "Ada" };
+    const BEN: PageActor = { actorId: "Ben", kind: "human", handle: "Ben" };
+    const CAM: PageActor = { actorId: "Cam", kind: "human", handle: "Cam" };
+    const DEE: PageActor = { actorId: "Dee", kind: "human", handle: "Dee" };
+    const ELI: PageActor = { actorId: "Eli", kind: "human", handle: "Eli" };
+
+    rosterStore.setStandingTeamAdmission({
+      workspaceId: "ws-roster",
+      teamId: "team-roster",
+      designatedHumanOwner: ADA,
+      humanMembers: [
+        { ...ADA, role: "editor" },
+        { ...BEN, role: "editor" },
+        { ...CAM, role: "editor" },
+      ],
+      agents: [],
+      grantedBy: ADA.actorId,
+      grantedAt: new Date(0).toISOString(),
+    });
+    const created = await rosterStore.humanMutateBlocks(ADA, {
+      threadBinding: {
+        workspaceId: "ws-roster",
+        teamId: "team-roster",
+        source: "board",
+        threadId: "thr-existing",
+        threadTitle: "Existing Agenda",
+      },
+      addBlocks: [{ block: { blockId: "blk-1", type: "paragraph", text: "Initial note" } }],
+    });
+    await rosterStore.addHumanMember(ADA, created.pageId, { actorId: ELI.actorId, handle: ELI.handle, role: "viewer" });
+
+    // Open live WebSockets for Cam (about to be removed) and Ben (about to be downgraded to viewer)
+    const room = new PageAuthorityServer({ store: rosterStore });
+    const bound = await room.start();
+    cleanups.push(() => room.close());
+
+    const openSocket = (actor: PageActor) =>
+      new Promise<{ ws: WebSocket; doc: Y.Doc; initSv: Uint8Array; docGen: number; closedCode?: number; frames: Array<Record<string, unknown>> }>((resolve, reject) => {
+        const ws = new WebSocket(`${bound.wsUrl}/ws/pages/${created.pageId}`, {
+          headers: { Authorization: `Bearer ${room.issueSessionToken(actor)}` },
+        });
+        const doc = new Y.Doc();
+        const frames: Array<Record<string, unknown>> = [];
+        const handle: { ws: WebSocket; doc: Y.Doc; initSv: Uint8Array; docGen: number; closedCode?: number; frames: Array<Record<string, unknown>> } = {
+          ws,
+          doc,
+          initSv: new Uint8Array(),
+          docGen: 1,
+          frames,
+        };
+        let resolved = false;
+        ws.on("message", (raw) => {
+          const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+          frames.push(msg);
+          if (msg.type === "sync_init" && typeof msg.yjsUpdateBase64 === "string") {
+            Y.applyUpdate(doc, Buffer.from(msg.yjsUpdateBase64, "base64"));
+            handle.initSv = Y.encodeStateVector(doc);
+            handle.docGen = typeof msg.docGeneration === "number" ? msg.docGeneration : 1;
+            if (!resolved) {
+              resolved = true;
+              resolve(handle);
+            }
+          }
+        });
+        ws.on("close", (code) => {
+          handle.closedCode = code;
+        });
+        ws.on("error", reject);
+      });
+
+    const camSock = await openSocket(CAM);
+    const benSock = await openSocket(BEN);
+    cleanups.push(() => {
+      camSock.ws.terminate();
+      benSock.ws.terminate();
+    });
+
+    // Update team standing admission: remove Cam, downgrade Ben -> viewer, add Dee -> editor
+    const curAdm = rosterStore.getStandingTeamAdmission("team-roster")!;
+    rosterStore.setStandingTeamAdmission({
+      ...curAdm,
+      humanMembers: [
+        { ...ADA, role: "editor" },
+        { ...BEN, role: "viewer" },
+        { ...DEE, role: "editor" },
+      ],
+    });
+
+    await new Promise((r) => setTimeout(r, 100));
+    // Cam's open WS MUST be closed with 4403 access_revoked!
+    expect(camSock.frames.some((f) => f.type === "access_revoked")).toBe(true);
+    expect(camSock.closedCode).toBe(4403);
+
+    // Ben (downgraded to viewer) MUST be rejected on a subsequent edit over his already-open WS
+    benSock.doc.getText("title").insert(0, "Viewer should not edit ");
+    const benUpdate = Y.encodeStateAsUpdate(benSock.doc, benSock.initSv);
+    benSock.ws.send(
+      JSON.stringify({
+        type: "yjs_update",
+        baseDocGeneration: benSock.docGen,
+        updateBase64: Buffer.from(benUpdate).toString("base64"),
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 100));
+    expect(benSock.frames.some((f) => f.type === "yjs_rejected" && f.code === "forbidden")).toBe(true);
+
+    // Reopen store and verify existing page roster vs fresh thread preview
+    const reopened = new PageAuthorityStore({ dataDir: rosterDir });
+    const existingRead = reopened.pageRead(ADA, { pageId: created.pageId });
+    const freshPreview = reopened.pageRead(ADA, {
+      threadBinding: {
+        workspaceId: "ws-roster",
+        teamId: "team-roster",
+        source: "board",
+        threadId: "thr-fresh",
+        threadTitle: "Fresh Agenda",
+      },
+    });
+    const fmt = (ms: typeof existingRead.members) => (ms ?? []).map((m) => `${m.actorId} ${m.role}`).sort();
+    expect(existingRead.ownerId).toBe("Ada");
+    expect(fmt(freshPreview.members)).toEqual(["Ada editor", "Ben viewer", "Dee editor"]);
+    expect(fmt(existingRead.members)).toEqual(["Ada owner", "Ben viewer", "Dee editor", "Eli viewer"]);
+
+    // Page-level revocation of Dee survives even though Dee remains in StandingTeamAdmission
+    await reopened.removeMember(ADA, created.pageId, "Dee");
+    expect(fmt(reopened.pageRead(ADA, { pageId: created.pageId }).members)).toEqual([
+      "Ada owner",
+      "Ben viewer",
+      "Eli viewer",
+    ]);
+    expect(() => reopened.pageRead(DEE, { pageId: created.pageId })).toThrow(/access/i);
+
+    // 2. Daemon createSession({ teamId }) and removeSession auto-sync StandingTeamAdmission
+    const daemonHome = makeTempDir("hq2-a66v3-daemon-");
+    const daemonCwd = makeTempDir("hq2-a66v3-cwd-");
+    const daemon = new Hq2Daemon({
+      hq2Home: daemonHome,
+      registry: makeFakeRegistry(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    cleanups.push(() => daemon.shutdown({ stopSessions: true }));
+
+    const { team } = await daemon.createTeam({
+      name: "sync-team",
+      cwd: daemonCwd,
+      slots: [{ name: "alpha", role: "driver", harness: "claude" }],
+    });
+    const added = await daemon.createSession({
+      name: "beta",
+      teamId: team.id,
+      cwd: daemonCwd,
+      harness: "claude",
+    });
+    const afterAdd = new PageAuthorityStore({ dataDir: join(daemonHome, "pages") }).getStandingTeamAdmission(team.id);
+    expect(afterAdd?.agents.map((a) => a.actorId)).toContain(added.boardProfile);
+
+    await daemon.removeSession(added.id);
+    const afterRemove = new PageAuthorityStore({ dataDir: join(daemonHome, "pages") }).getStandingTeamAdmission(team.id);
+    expect(afterRemove?.agents.map((a) => a.actorId)).not.toContain(added.boardProfile);
+
+    // 3. Claude runtime can_use_tool: file-backed artifact_publish NEVER gets session-wide grant on allow_session,
+    //    and live hq2 auto-approval toggle is honored mid-session without caching addRules!
+    const claudeHome = makeTempDir("hq2-a66v3-proto-");
+    const sentResponses: Array<Record<string, unknown>> = [];
+    const childStdin = new PassThrough();
+    const childStdout = new PassThrough();
+    const childStderr = new PassThrough();
+    childStdin.on("data", (chunk) => {
+      for (const line of String(chunk).split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          sentResponses.push(JSON.parse(trimmed) as Record<string, unknown>);
+        } catch {
+          // ignore
+        }
+      }
+    });
+    const fakeChildObj = Object.assign(new EventEmitter(), {
+      stdin: childStdin,
+      stdout: childStdout,
+      stderr: childStderr,
+      pid: 99999,
+      killed: false,
+      kill: () => {
+        fakeChildObj.killed = true;
+        return true;
+      },
+    });
+    const fakeChild = fakeChildObj as unknown as ChildProcess;
+
+    let liveToggle = false;
+    const surfacedIds: string[] = [];
+    const runner = new ProtocolSessionManager(
+      {
+        buildCommand: async (s) => ({
+          built: {
+            transport: "persistent-claude-stream-json",
+            argv: ["claude", "-p"],
+            env: {},
+            preassignedSessionId: s.harnessSessionId,
+          },
+          env: {},
+        }),
+        onSessionIdDiscovered: () => {},
+        onSessionPersisted: () => {},
+        onStatusChange: () => {},
+        onQueueChanged: () => {},
+        onTurnCompleted: () => {},
+        onInteractionAppeared: (_sid, interaction) => {
+          surfacedIds.push(interaction.id);
+        },
+        shouldAutoApprovePermission: (_sid, interaction, toolInput) => {
+          if (!liveToggle) return false;
+          if (interaction.toolName === "mcp__hq2_deadbeef__page_apply") return true;
+          if (interaction.toolName === "mcp__hq2_deadbeef__artifact_publish") {
+            const files = toolInput?.files;
+            return files === undefined || (Array.isArray(files) && files.length === 0);
+          }
+          return false;
+        },
+      },
+      {
+        hq2Home: claudeHome,
+        spawnProcess: () => fakeChild,
+      },
+    );
+    const claudeSession = {
+      id: "sess-claude-live",
+      name: "neon",
+      harness: "claude" as const,
+      host: "local",
+      cwd: claudeHome,
+      tmuxSession: "hq2-sess-claude-live",
+      desiredState: "running" as const,
+      status: "completed" as const,
+      attachedClients: 0,
+      restartCount: 0,
+      restartCountWindow: [],
+      queuedWakeups: [],
+      settings: { permissions: "accept-edits" as const },
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      lastActivityAt: new Date().toISOString(),
+    };
+    cleanups.push(() => runner.stopSession(claudeSession.id));
+
+    await runner.sendMessage(claudeSession, "start");
+    const emitCanUseTool = (requestId: string, toolName: string, input: Record<string, unknown>) => {
+      childStdout.write(
+        `${JSON.stringify({
+          type: "control_request",
+          request_id: requestId,
+          request: { subtype: "can_use_tool", tool_name: toolName, input },
+        })}\n`,
+      );
+    };
+
+    // (a) File-backed artifact_publish with allow_session MUST NOT cache allowedTools or emit updatedPermissions addRules
+    emitCanUseTool("req-file-1", "mcp__hq2_deadbeef__artifact_publish", { title: "Spec", files: ["spec.md"] });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(surfacedIds).toContain("req-file-1");
+    expect(runner.respondInteraction(claudeSession.id, { interactionId: "req-file-1", decision: "allow_session" })).toBe(true);
+    const resp1 = sentResponses.find((r) => (r.response as { request_id?: string } | undefined)?.request_id === "req-file-1") as {
+      response?: { response?: { behavior?: string; updatedPermissions?: unknown } };
+    };
+    expect(resp1?.response?.response?.behavior).toBe("allow");
+    expect(resp1?.response?.response?.updatedPermissions).toBeUndefined();
+
+    // 2nd file-backed artifact_publish MUST STILL prompt!
+    emitCanUseTool("req-file-2", "mcp__hq2_deadbeef__artifact_publish", { title: "Secrets", files: [".env"] });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(surfacedIds).toContain("req-file-2");
+    expect(runner.respondInteraction(claudeSession.id, { interactionId: "req-file-2", decision: "deny" })).toBe(true);
+
+    // (b) Toggle live hq2 auto-approval ON mid-session -> page_apply & inline artifact_publish auto-approve ONE-SHOT,
+    //     while file-backed artifact_publish STILL prompts!
+    liveToggle = true;
+    emitCanUseTool("req-page-on", "mcp__hq2_deadbeef__page_apply", { pageId: "pg_1", ops: [] });
+    emitCanUseTool("req-inline-on", "mcp__hq2_deadbeef__artifact_publish", { title: "Inline", markdown: "# ok" });
+    emitCanUseTool("req-file-on", "mcp__hq2_deadbeef__artifact_publish", { title: "Files", files: ["a.md"] });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(surfacedIds).not.toContain("req-page-on");
+    expect(surfacedIds).not.toContain("req-inline-on");
+    expect(surfacedIds).toContain("req-file-on");
+    const respPageOn = sentResponses.find((r) => (r.response as { request_id?: string } | undefined)?.request_id === "req-page-on") as {
+      response?: { response?: { behavior?: string; updatedPermissions?: unknown } };
+    };
+    expect(respPageOn?.response?.response?.behavior).toBe("allow");
+    expect(respPageOn?.response?.response?.updatedPermissions).toBeUndefined();
+    runner.respondInteraction(claudeSession.id, { interactionId: "req-file-on", decision: "deny" });
+
+    // (c) Toggle live hq2 auto-approval back OFF mid-session -> next page_apply MUST prompt again!
+    liveToggle = false;
+    emitCanUseTool("req-page-off", "mcp__hq2_deadbeef__page_apply", { pageId: "pg_1", ops: [] });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(surfacedIds).toContain("req-page-off");
   });
 });

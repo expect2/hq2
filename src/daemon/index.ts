@@ -837,7 +837,9 @@ export class Hq2Daemon {
                 serverName: grant.serverName,
                 url: grant.url,
                 token: grant.token,
-                autoApprove: this.isAgyAutoApproveHq2ToolsEnabled(session),
+                autoApprove:
+                  !this.isSessionTeleportFenced(session) &&
+                  this.isAgyAutoApproveHq2ToolsEnabled(session),
                 onDriverRetired,
               };
             } else {
@@ -1112,6 +1114,33 @@ export class Hq2Daemon {
             sessionId,
             interactionId: interaction.id,
             host: s?.host ?? this.hostAlias,
+          });
+        },
+        shouldAutoApprovePermission: (sessionId, interaction, toolInput) => {
+          const liveSession = this.state.sessions.find((s) => s.id === sessionId);
+          if (!liveSession || liveSession.kind === "work") return false;
+          if (this.isSessionTeleportFenced(liveSession)) return false;
+          if (liveSession.settings.permissions === "plan") return false;
+          if (!this.isAgyAutoApproveHq2ToolsEnabled(liveSession)) return false;
+          const toolName = interaction.toolName?.trim();
+          if (!toolName) return false;
+          const m = /^mcp__([^_]+(?:_[^_]+)*)__([a-z0-9_]+)$/i.exec(toolName);
+          if (!m) return false;
+          const [, serverName, mcpTool] = m;
+          if (!serverName || !mcpTool) return false;
+          if (!(HQ2_MCP_COORDINATION_TOOLS as readonly string[]).includes(mcpTool)) return false;
+          if (mcpTool === "artifact_publish") {
+            if (!toolInput || typeof toolInput !== "object" || Array.isArray(toolInput)) {
+              return false;
+            }
+            if (toolInput.files !== undefined) {
+              if (!Array.isArray(toolInput.files) || toolInput.files.length > 0) {
+                return false;
+              }
+            }
+          }
+          return this.mcpServer.hasVerifiedSessionHandshake(sessionId, {
+            expectedServerName: serverName,
           });
         },
         onLog: (level, message) => this.log(level, message),
@@ -6347,9 +6376,13 @@ export class Hq2Daemon {
   }
 
   async createSession(params: CreateSessionParams): Promise<AgentSession> {
-    return this.withAgentNames([params.name], ([chosenName]) =>
+    const session = await this.withAgentNames([params.name], ([chosenName]) =>
       this.createSessionWithName(params, chosenName!),
     );
+    if (session.teamId && session.kind !== "work" && session.kind !== "assistant") {
+      await this.syncTeamPageAdmission(session.teamId).catch(() => {});
+    }
+    return session;
   }
 
   private async createSessionWithName(params: CreateSessionParams, chosenName: string): Promise<AgentSession> {
@@ -7231,6 +7264,9 @@ export class Hq2Daemon {
 
     this.state.sessions = this.state.sessions.filter((s) => s.id !== session.id);
     this.saveState();
+    if (session.teamId && session.kind !== "work" && session.kind !== "assistant") {
+      await this.syncTeamPageAdmission(session.teamId).catch(() => {});
+    }
     this.broadcast({ type: "session.removed", sessionId: session.id });
     this.broadcastSnapshot();
   }

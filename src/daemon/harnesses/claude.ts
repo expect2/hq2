@@ -292,6 +292,7 @@ function buildCommonClaudeFlags(
       args.push("--disallowedTools", rule);
     }
   } else {
+    const isPlanMode = settings.permissions === "plan";
     const safeHq2Rules = [
       "Bash(hq2 whoami*)",
       "Bash(hq2 peers*)",
@@ -303,8 +304,7 @@ function buildCommonClaudeFlags(
       "Bash(hq2 spawn*)",
       "Bash(hq2 work*)",
       "Bash(hq2 page read *)",
-      "Bash(hq2 page apply *)",
-      "Bash(hq2 page run *)",
+      ...(!isPlanMode ? ["Bash(hq2 page apply *)", "Bash(hq2 page run *)"] : []),
       "Bash(hq2 page list *)",
       "Bash(hq2 x *)",
     ];

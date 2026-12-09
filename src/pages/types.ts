@@ -34,7 +34,9 @@ export interface PageMember {
   harness?: string;
   addedAt: string;
   addedBy: string;
-  /** True when inherited from a StandingTeamAdmission rather than an explicit page grant. */
+  /** Whether this membership is an explicit page grant ("direct") or dynamically inherited from a team ("inherited"). */
+  source?: "direct" | "inherited";
+  /** Team ID when inherited from a StandingTeamAdmission rather than an explicit page grant. */
   inheritedFromTeam?: string;
   /** Required for admitted agents on private / narrower-audience pages. */
   isolatedSessionRequired?: boolean;

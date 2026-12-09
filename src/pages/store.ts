@@ -1040,6 +1040,17 @@ export class PageAuthorityStore {
 
   setStandingTeamAdmission(admission: StandingTeamAdmission): void {
     this.refreshFromDiskIfChanged();
+    const affectedPages = Array.from(this.pages.values()).filter(
+      (p) =>
+        p.visibility === "thread" &&
+        p.threadBinding?.teamId === admission.teamId &&
+        p.workspaceId === admission.workspaceId,
+    );
+    const beforeRosters = new Map<string, Map<string, PageMember>>();
+    for (const page of affectedPages) {
+      beforeRosters.set(page.pageId, this.getEffectiveMembers(page));
+    }
+
     const prev = this.standingAdmissions.get(admission.teamId);
     this.standingAdmissions.set(admission.teamId, deepClone(admission));
     try {
@@ -1049,6 +1060,27 @@ export class PageAuthorityStore {
       else this.standingAdmissions.delete(admission.teamId);
       throw err;
     }
+
+    // Enforce live membership revocations and role changes on already-materialized team thread pages
+    for (const page of affectedPages) {
+      const before = beforeRosters.get(page.pageId);
+      if (!before) continue;
+      const after = this.getEffectiveMembers(page);
+      for (const [actorId, prevMember] of before.entries()) {
+        const nextMember = after.get(actorId);
+        if (!nextMember) {
+          this.emitMemberRevoked(page.pageId, actorId);
+        } else if (prevMember.role !== nextMember.role) {
+          this.emitPageEvent(page.pageId, {
+            type: "member.role_changed",
+            seq: page.seq,
+            docGeneration: page.docGeneration,
+            payload: { actorId, role: nextMember.role },
+          });
+        }
+      }
+    }
+
     this.opLog("standing_admission.set", "ok", { actorId: admission.grantedBy });
   }
 
@@ -1088,64 +1120,96 @@ export class PageAuthorityStore {
     }
   }
 
-  private resolveEffectiveMember(actor: PageActor, page: PageDocumentState): PageMember | null {
-    this.assertNotWorkHelper(actor);
-    if (page.revokedActorIds?.includes(actor.actorId)) {
-      return null;
-    }
-    const direct = page.members[actor.actorId];
-    if (direct) return direct;
+  private isInheritedMember(member: PageMember): boolean {
+    return member.source === "inherited" || (member.source === undefined && Boolean(member.inheritedFromTeam));
+  }
 
-    // For thread pages, check live team standing admission & thread audience
+  /**
+   * Computes the live effective membership roster for a page:
+   * - For non-standalone thread pages bound to a team, inherits live human & agent roles
+   *   from `StandingTeamAdmission`, skipping page-level `revokedActorIds`.
+   * - Preserves explicit `source: "direct"` page grants (e.g., `addHumanMember`, redeemed invites,
+   *   explicit agent admission, explicit role overrides) unless revoked.
+   * - Always preserves `page.ownerId` with role `"owner"`.
+   */
+  private getEffectiveMembers(page: PageDocumentState): Map<string, PageMember> {
+    const effective = new Map<string, PageMember>();
+    const revoked = new Set(page.revokedActorIds ?? []);
+
     if (page.visibility === "thread" && page.threadBinding?.teamId) {
       const standing = this.standingAdmissions.get(page.threadBinding.teamId);
       if (standing && standing.workspaceId === page.workspaceId) {
-        if (actor.kind === "human") {
-          const hm = standing.humanMembers.find((m) => m.actorId === actor.actorId);
-          if (hm) {
-            return {
-              actorId: hm.actorId,
-              kind: "human",
-              handle: hm.handle,
-              displayName: hm.displayName,
-              role: hm.role,
-              addedAt: standing.grantedAt,
-              addedBy: standing.grantedBy,
-              inheritedFromTeam: standing.teamId,
-            };
-          }
-          if (standing.designatedHumanOwner.actorId === actor.actorId) {
-            return {
-              actorId: standing.designatedHumanOwner.actorId,
-              kind: "human",
-              handle: standing.designatedHumanOwner.handle,
-              displayName: standing.designatedHumanOwner.displayName,
-              role: "editor",
-              addedAt: standing.grantedAt,
-              addedBy: standing.grantedBy,
-              inheritedFromTeam: standing.teamId,
-            };
-          }
-        } else if (actor.kind === "agent") {
-          const ag = standing.agents.find((a) => a.actorId === actor.actorId);
-          if (ag) {
-            return {
-              actorId: ag.actorId,
-              kind: "agent",
-              handle: ag.handle,
-              displayName: ag.displayName,
-              role: "admitted_agent",
-              harness: ag.harness,
-              addedAt: standing.grantedAt,
-              addedBy: standing.grantedBy,
-              inheritedFromTeam: standing.teamId,
-            };
-          }
+        for (const hm of standing.humanMembers) {
+          if (revoked.has(hm.actorId) && hm.actorId !== page.ownerId) continue;
+          effective.set(hm.actorId, {
+            actorId: hm.actorId,
+            kind: "human",
+            handle: hm.handle,
+            displayName: hm.displayName,
+            role: hm.role,
+            addedAt: standing.grantedAt,
+            addedBy: standing.grantedBy,
+            source: "inherited",
+            inheritedFromTeam: standing.teamId,
+          });
+        }
+        const designated = standing.designatedHumanOwner;
+        if (
+          !effective.has(designated.actorId) &&
+          (!revoked.has(designated.actorId) || designated.actorId === page.ownerId)
+        ) {
+          effective.set(designated.actorId, {
+            actorId: designated.actorId,
+            kind: "human",
+            handle: designated.handle,
+            displayName: designated.displayName,
+            role: "editor",
+            addedAt: standing.grantedAt,
+            addedBy: standing.grantedBy,
+            source: "inherited",
+            inheritedFromTeam: standing.teamId,
+          });
+        }
+        for (const ag of standing.agents) {
+          if (revoked.has(ag.actorId)) continue;
+          effective.set(ag.actorId, {
+            actorId: ag.actorId,
+            kind: "agent",
+            handle: ag.handle,
+            displayName: ag.displayName,
+            role: "admitted_agent",
+            harness: ag.harness,
+            addedAt: standing.grantedAt,
+            addedBy: standing.grantedBy,
+            source: "inherited",
+            inheritedFromTeam: standing.teamId,
+          });
         }
       }
     }
 
-    return null;
+    for (const member of Object.values(page.members)) {
+      if (this.isInheritedMember(member)) continue;
+      if (revoked.has(member.actorId) && member.actorId !== page.ownerId) continue;
+      effective.set(member.actorId, member);
+    }
+
+    const ownerRecord = page.members[page.ownerId] ?? effective.get(page.ownerId);
+    if (ownerRecord) {
+      effective.set(page.ownerId, {
+        ...ownerRecord,
+        role: "owner",
+      });
+    }
+
+    return effective;
+  }
+
+  private resolveEffectiveMember(actor: PageActor, page: PageDocumentState): PageMember | null {
+    this.assertNotWorkHelper(actor);
+    const member = this.getEffectiveMembers(page).get(actor.actorId) ?? null;
+    if (!member || member.kind !== actor.kind) return null;
+    return member;
   }
 
   private assertAccess(
@@ -1232,6 +1296,7 @@ export class PageAuthorityStore {
           role: h.role,
           addedAt: standing.grantedAt,
           addedBy: standing.grantedBy,
+          source: "inherited",
           inheritedFromTeam: standing.teamId,
         });
       }
@@ -1244,6 +1309,7 @@ export class PageAuthorityStore {
           role: "editor",
           addedAt: standing.grantedAt,
           addedBy: standing.grantedBy,
+          source: "inherited",
           inheritedFromTeam: standing.teamId,
         });
       }
@@ -1257,6 +1323,7 @@ export class PageAuthorityStore {
           harness: ag.harness,
           addedAt: standing.grantedAt,
           addedBy: standing.grantedBy,
+          source: "inherited",
           inheritedFromTeam: standing.teamId,
         });
       }
@@ -1301,7 +1368,7 @@ export class PageAuthorityStore {
         title: existing.title,
         workspaceId: existing.workspaceId,
         threadBinding: deepClone(existing.threadBinding ?? binding),
-        audiencePreview: Object.values(existing.members).map((m) => ({
+        audiencePreview: Array.from(this.getEffectiveMembers(existing).values()).map((m) => ({
           actorId: m.actorId,
           handle: m.handle,
           kind: m.kind,
@@ -1376,6 +1443,7 @@ export class PageAuthorityStore {
         ...(actor.harness ? { harness: actor.harness } : {}),
         addedAt: now,
         addedBy: actor.actorId,
+        source: "direct",
       };
     }
 
@@ -1439,6 +1507,8 @@ export class PageAuthorityStore {
     }
 
     members[ownerId]!.role = "owner";
+    members[ownerId]!.source = "direct";
+    delete members[ownerId]!.inheritedFromTeam;
 
     const title = binding.threadTitle?.trim() || `Thread ${binding.threadId}`;
     const initialRevision: PageRevision = {
@@ -1555,6 +1625,7 @@ export class PageAuthorityStore {
             role: "owner",
             addedAt: now,
             addedBy: creator.actorId,
+            source: "direct",
           },
         },
         invites: {},
@@ -1708,6 +1779,7 @@ export class PageAuthorityStore {
         role: inv.role,
         addedAt: now,
         addedBy: inv.createdBy,
+        source: "direct",
       };
       this.appendChange(draft, {
         kind: "member_changed",
@@ -1765,6 +1837,7 @@ export class PageAuthorityStore {
         harness: agent.harness,
         addedAt: now,
         addedBy: actor.actorId,
+        source: "direct",
         ...(needsIsolation
           ? {
               isolatedSessionRequired: true,
@@ -1806,6 +1879,7 @@ export class PageAuthorityStore {
         role: member.role,
         addedAt: now,
         addedBy: actor.actorId,
+        source: "direct",
       };
       draft.members[member.actorId] = entry;
       if (draft.revokedActorIds) {
@@ -1830,7 +1904,7 @@ export class PageAuthorityStore {
         throw new PageAuthorityError("cannot_remove_owner", "Transfer ownership before removing the owner.", 400);
       }
       const draft = deepClone(page);
-      const existing = draft.members[targetActorId];
+      const existing = draft.members[targetActorId] ?? this.getEffectiveMembers(page).get(targetActorId);
       delete draft.members[targetActorId];
       draft.revokedActorIds = Array.from(new Set([...(draft.revokedActorIds ?? []), targetActorId]));
       const now = this.nowIso();
@@ -1872,20 +1946,26 @@ export class PageAuthorityStore {
         throw new PageAuthorityError("cannot_demote_owner", "Use transferOwnership to change the owner.", 400);
       }
       const draft = deepClone(page);
-      const member = draft.members[targetActorId];
-      if (!member || member.kind !== "human") {
+      const effectiveMember = this.getEffectiveMembers(page).get(targetActorId);
+      if (!effectiveMember || effectiveMember.kind !== "human") {
         throw new PageAuthorityError("member_not_found", "Human member not found on page.", 404);
       }
-      if (member.role === "editor" && newRole === "viewer") downgraded = true;
-      member.role = newRole;
+      if (effectiveMember.role === "editor" && newRole === "viewer") downgraded = true;
+      const updatedMember: PageMember = {
+        ...effectiveMember,
+        role: newRole,
+        source: "direct",
+      };
+      delete updatedMember.inheritedFromTeam;
+      draft.members[targetActorId] = updatedMember;
       this.appendChange(draft, {
         kind: "member_changed",
         actorId: actor.actorId,
         actorHandle: actor.handle,
-        summary: `Changed ${member.handle} role to ${newRole}`,
+        summary: `Changed ${updatedMember.handle} role to ${newRole}`,
       });
       this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
-      return deepClone(member);
+      return deepClone(updatedMember);
     });
     if (downgraded) {
       this.emitPageEvent(pageId, {
@@ -1903,18 +1983,24 @@ export class PageAuthorityStore {
       const page = this.requirePage(pageId);
       this.assertAccess(actor, page, "owner");
       const draft = deepClone(page);
-      const target = draft.members[newOwnerId];
-      if (!target || target.kind !== "human") {
+      const effectiveTarget = this.getEffectiveMembers(page).get(newOwnerId);
+      if (!effectiveTarget || effectiveTarget.kind !== "human") {
         throw new PageAuthorityError("invalid_new_owner", "New owner must be an existing human member.", 400);
       }
-      draft.members[actor.actorId]!.role = "editor";
-      target.role = "owner";
+      const prevOwner = draft.members[actor.actorId] ?? this.getEffectiveMembers(page).get(actor.actorId);
+      if (prevOwner) {
+        draft.members[actor.actorId] = { ...prevOwner, role: "editor", source: "direct" };
+        delete draft.members[actor.actorId]!.inheritedFromTeam;
+      }
+      const nextOwner: PageMember = { ...effectiveTarget, role: "owner", source: "direct" };
+      delete nextOwner.inheritedFromTeam;
+      draft.members[newOwnerId] = nextOwner;
       draft.ownerId = newOwnerId;
       this.appendChange(draft, {
         kind: "member_changed",
         actorId: actor.actorId,
         actorHandle: actor.handle,
-        summary: `Transferred ownership to ${target.handle}`,
+        summary: `Transferred ownership to ${nextOwner.handle}`,
       });
       this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(pageId, page)));
     });
@@ -2076,7 +2162,7 @@ export class PageAuthorityStore {
       docGeneration: page.docGeneration,
       ...(page.threadBinding ? { threadBinding: deepClone(page.threadBinding) } : {}),
       blocks,
-      members: Object.values(page.members).map((m) => ({
+      members: Array.from(this.getEffectiveMembers(page).values()).map((m) => ({
         actorId: m.actorId,
         handle: m.handle,
         kind: m.kind,
@@ -5154,26 +5240,7 @@ export class PageAuthorityStore {
   }
 
   private resolveMemberById(page: PageDocumentState, actorId: string): PageMember | null {
-    if (page.revokedActorIds?.includes(actorId)) return null;
-    if (page.members[actorId]) return page.members[actorId]!;
-    if (page.visibility === "thread" && page.threadBinding?.teamId) {
-      const standing = this.standingAdmissions.get(page.threadBinding.teamId);
-      const ag = standing?.agents.find((a) => a.actorId === actorId);
-      if (ag && standing) {
-        return {
-          actorId: ag.actorId,
-          kind: "agent",
-          handle: ag.handle,
-          displayName: ag.displayName,
-          role: "admitted_agent",
-          harness: ag.harness,
-          addedAt: standing.grantedAt,
-          addedBy: standing.grantedBy,
-          inheritedFromTeam: standing.teamId,
-        };
-      }
-    }
-    return null;
+    return this.getEffectiveMembers(page).get(actorId) ?? null;
   }
 
   private appendChange(

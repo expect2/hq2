@@ -254,11 +254,14 @@ export class ClaudeStreamDriver implements ProtocolDriver {
       }
       updatedInput = { ...updatedInput, answers: Object.fromEntries(answers) };
     }
+    const isArtifactPublishTool =
+      typeof pending.toolName === "string" && /^mcp__[^_]+(?:_[^_]+)*__artifact_publish$/i.test(pending.toolName.trim());
     const isAllowSession =
-      response.decision === "allow_session" ||
-      response.decision === "allow_always" ||
-      response.optionId === "allow_session" ||
-      response.optionId === "allow_always";
+      !isArtifactPublishTool &&
+      (response.decision === "allow_session" ||
+        response.decision === "allow_always" ||
+        response.optionId === "allow_session" ||
+        response.optionId === "allow_always");
 
     const payload = isDeny
       ? {
@@ -556,7 +559,7 @@ export class ClaudeStreamDriver implements ProtocolDriver {
           allowComment: true,
           requestedAt: new Date().toISOString(),
         };
-        this.opts.callbacks.onInteractionRequest(interaction);
+        this.opts.callbacks.onInteractionRequest(interaction, input);
       }
       return;
     }
