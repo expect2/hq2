@@ -272,7 +272,8 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
   /** Living Pages RPCs (strictly lazy; optional for backwards compatibility with older daemons). */
   listPages?(params?: { workspaceId?: string; includeArchived?: boolean }): Promise<PageListItemSummary[]>;
   resolveThreadPage?(params: {
-    threadBinding: ThreadBinding;
+    threadId?: string;
+    threadBinding: Omit<ThreadBinding, "workspaceId"> & { workspaceId?: string };
     materialize?: boolean;
   }): Promise<ThreadPageResolution>;
   createPrivatePage?(params: {
@@ -2805,11 +2806,10 @@ export function WorkspaceApp({
 
   // Living Pages helpers (lazy resolution, one-time redeem URL open, and private page creation)
   const buildActiveThreadBinding = useCallback(
-    (threadId: string): ThreadBinding => {
+    (threadId: string): Omit<ThreadBinding, "workspaceId"> & { workspaceId?: string } => {
       const cachedRootText = threadCache[threadId]?.root.text ?? "";
       const firstLine = cachedRootText.split("\n").find((l) => l.trim())?.trim();
       return {
-        workspaceId: "default",
         source: activeTeam?.boardChannel || activeConvId || "local",
         threadId,
         ...(activeTeam ? { teamId: activeTeam.id } : {}),
@@ -2891,7 +2891,11 @@ export function WorkspaceApp({
     const binding = buildActiveThreadBinding(threadId);
     setThreadPageState({ threadId, loading: true, error: null, resolution: null });
     try {
-      const res = await backend.resolveThreadPage({ threadBinding: binding, materialize: true });
+      const res = await backend.resolveThreadPage({
+        threadId,
+        threadBinding: binding,
+        materialize: true,
+      });
       setThreadPageState({ threadId, loading: false, error: null, resolution: res });
       await handleOpenPageInViewer(res.pageId);
     } catch (err) {
@@ -2925,7 +2929,7 @@ export function WorkspaceApp({
     setThreadPageState({ threadId, loading: true, error: null, resolution: null });
     const binding = buildActiveThreadBinding(threadId);
     void backend
-      .resolveThreadPage({ threadBinding: binding, materialize: false })
+      .resolveThreadPage({ threadId, threadBinding: binding, materialize: false })
       .then((res) => {
         if (cancelled) return;
         setThreadPageState({ threadId, loading: false, error: null, resolution: res });

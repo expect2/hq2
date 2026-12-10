@@ -1669,7 +1669,7 @@ export class Hq2Daemon {
    */
   async resolveCanonicalThreadBinding(params: {
     threadId?: string;
-    threadBinding?: ThreadBinding;
+    threadBinding?: Partial<ThreadBinding>;
     callerSessionId?: string;
   }): Promise<ThreadBinding> {
     const explicit = params.threadBinding;
@@ -1862,7 +1862,7 @@ export class Hq2Daemon {
         ? this.getMergedTeams().find((t) => t.id === explicitTeamId)
         : undefined;
       const explicitNonGenericSource = !isGenericSource(explicit.source)
-        ? explicit.source.trim()
+        ? explicit.source?.trim()
         : undefined;
 
       if (explicitTeam) {

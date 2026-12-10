@@ -824,13 +824,20 @@ describe("Living Pages Slice 2", () => {
       },
       resolveThreadPage: async ({ threadBinding, materialize }): Promise<ThreadPageResolution> => {
         resolveCalls.push({ materialize });
+        const fullBinding = {
+          workspaceId: threadBinding.workspaceId || "default",
+          source: threadBinding.source,
+          threadId: threadBinding.threadId,
+          ...(threadBinding.teamId ? { teamId: threadBinding.teamId } : {}),
+          ...(threadBinding.threadTitle ? { threadTitle: threadBinding.threadTitle } : {}),
+        };
         if (materialize) {
           return {
             materialized: true,
             pageId: "pg_thread_42",
             title: "Design review",
-            workspaceId: threadBinding.workspaceId,
-            threadBinding,
+            workspaceId: fullBinding.workspaceId,
+            threadBinding: fullBinding,
             audiencePreview: [],
             page: {
               pageId: "pg_thread_42",
@@ -853,8 +860,8 @@ describe("Living Pages Slice 2", () => {
           materialized: false,
           pageId: "pg_thread_42",
           title: "Design review",
-          workspaceId: threadBinding.workspaceId,
-          threadBinding,
+          workspaceId: fullBinding.workspaceId,
+          threadBinding: fullBinding,
           audiencePreview: [{ actorId: "human:operator", handle: "operator", kind: "human", role: "owner" }],
         };
       },
@@ -1464,5 +1471,160 @@ describe("Living Pages Slice 2", () => {
     Y.applyUpdate(reopenedEmpty, store4.getYjsState(ADA, page.pageId).update);
     expect(reopenedEmpty.getXmlFragment("default").length).toBe(0);
     expect(store4.pageRead(ADA, { pageId: page.pageId, includeBlocks: true }).blocks).toEqual([]);
+  });
+
+  it("10. A88@2 regression: rendered Thread Page tab resolves team configured workspace (default & editorial) for both preview and Enter open", async () => {
+    for (const workspaceId of ["default", "editorial"] as const) {
+      const home = makeTempDir(`hq2-a88v2-${workspaceId}-`);
+      const now = new Date().toISOString();
+      const team = {
+        id: "team-1",
+        name: "alpha",
+        repoRoot: "/repo/alpha",
+        boardChannel: "alpha",
+        createdAt: now,
+      };
+      const human: PageActor = { actorId: "human:operator", kind: "human", handle: "operator" };
+      const agent = {
+        id: "s-neo",
+        name: "neo",
+        boardProfile: "neo",
+        teamId: team.id,
+        host: "local",
+        harness: "codex",
+        cwd: team.repoRoot,
+        settings: {},
+        desiredState: "stopped",
+        status: "stopped",
+        runtimeMode: "protocol",
+        attachedClients: 0,
+        queuedWakeups: [],
+        createdAt: now,
+        lastActivityAt: now,
+      };
+      const root = {
+        id: "msg_11111111-2222-4333-a444-555555555555_1",
+        channel: "alpha",
+        text: "Design review",
+        createdAt: now,
+      };
+      const summary = {
+        id: root.id,
+        channel: root.channel,
+        title: root.text,
+        preview: root.text,
+        authorLabel: "operator",
+        isHuman: true,
+        labels: {},
+        replyCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      writeFileSync(
+        join(home, "state.json"),
+        JSON.stringify({ version: 1, teams: [team], sessions: [agent], hosts: [] }),
+      );
+      const seedStore = new PageAuthorityStore({ dataDir: join(home, "pages") });
+      seedStore.setStandingTeamAdmission({
+        teamId: team.id,
+        workspaceId,
+        designatedHumanOwner: human,
+        humanMembers: [{ ...human, role: "editor" }],
+        agents: [{ actorId: "neo", handle: "neo", supportsIsolation: true, harness: "codex" }],
+        grantedBy: human.actorId,
+        grantedAt: now,
+      });
+      const config = { url: "https://board.invalid" };
+      const router = new BoardRouter({
+        cwd: home,
+        boardConfig: config,
+        useDirectHttp: false,
+        runner: async (_cmd, args) => ({
+          stdout: JSON.stringify(
+            args[1] === "read"
+              ? { message: root, replies: [] }
+              : args[1] === "reply"
+                ? { message: { ...root, id: root.id.replace(/_1$/, "_2"), re: root.id } }
+                : [],
+          ),
+          stderr: "",
+        }),
+      });
+      const tmux = {
+        listSessions: async () => [],
+        hasSession: async () => false,
+        listClients: async () => [],
+      };
+      const daemon = new Hq2Daemon({
+        hq2Home: home,
+        tmux: tmux as never,
+        boardRouter: router,
+        enablePlugins: false,
+        enableBoardPolling: false,
+        installGlobalHooks: false,
+      });
+      let tui: Awaited<ReturnType<typeof renderTui>> | undefined;
+      try {
+        await daemon.start({ listenSocket: false });
+        router.setConfig(config, home);
+        const draft = (await daemon.handleRpcRequest("page.apply", {
+          callerSessionId: agent.id,
+          threadId: root.id,
+          opId: "draft-1",
+          ops: [{ key: "intro", op: "propose_block", block: { type: "paragraph", text: "Talk opening." } }],
+        })) as { pageId: string };
+        const snap = { ...daemon.getSnapshot(), boardConfigured: true, boardStatus: "alpha" };
+        const calls: Array<{ requestedWorkspace?: string; materialize?: boolean; pageId?: string; materialized?: boolean }> = [];
+        const opened: string[] = [];
+        const backend = makeTuiBackend(snap, {
+          listBoardThreads: async () => [summary],
+          readBoardThread: async () => ({ root, replies: [] }),
+          resolveThreadPage: async (params) => {
+            const call: { requestedWorkspace?: string; materialize?: boolean; pageId?: string; materialized?: boolean } = {
+              requestedWorkspace: params.threadBinding?.workspaceId,
+              materialize: params.materialize,
+            };
+            calls.push(call);
+            const r = (await daemon.handleRpcRequest(
+              "page.resolveThread",
+              params as unknown as Record<string, unknown>,
+            )) as ThreadPageResolution;
+            call.pageId = r.pageId;
+            call.materialized = r.materialized;
+            return r;
+          },
+          mintPageRedeemUrl: async ({ pageId }) => {
+            opened.push(pageId);
+            return { pageId, url: "https://viewer.invalid/" };
+          },
+          openUrlInBrowser: () => true,
+        });
+        tui = await renderTui(
+          React.createElement(WorkspaceApp, {
+            initialSnapshot: snap,
+            backend,
+            cwd: team.repoRoot,
+          }),
+          { columns: 140, rows: 36 },
+        );
+        for (const input of ["\x1b[A", "\r", "/page\r"]) {
+          tui.stdin.write(input);
+          await tui.settle();
+        }
+        expect(calls.length).toBeGreaterThan(0);
+        expect(calls[0]).toMatchObject({
+          requestedWorkspace: undefined,
+          materialize: false,
+          materialized: true,
+          pageId: draft.pageId,
+        });
+        tui.stdin.write("\r");
+        await tui.settle();
+        expect(opened).toEqual([draft.pageId]);
+      } finally {
+        tui?.unmount();
+        await daemon.shutdown({ stopSessions: false });
+      }
+    }
   });
 });
