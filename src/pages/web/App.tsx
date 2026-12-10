@@ -233,13 +233,17 @@ export function LivingPageApp({
 
   const handleInsertTable = async () => {
     if (!canEdit) return;
+    const uniqueSuffix =
+      typeof globalThis.crypto?.randomUUID === "function"
+        ? globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 12)
+        : `${Math.random().toString(36).slice(2, 10)}${Math.random().toString(36).slice(2, 6)}`;
     await pageApi.mutateBlocks(pageId, {
       addBlocks: [
         {
           block: {
             type: "table",
             table: {
-              tableId: `tbl_${Date.now().toString(36)}`,
+              tableId: `tbl_${uniqueSuffix}`,
               title: "New Table",
               columns: [
                 { colId: "item", name: "Item", type: "text" },

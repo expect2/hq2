@@ -1611,5 +1611,19 @@ describe("Living Pages: Direct-to-Canvas Drafting, Durable Stewardship & Table R
     expect((finalSnap.blocks.find((b) => b.blockId === "closing") as ParagraphBlock).text).toBe("Live closing.");
     expect((finalSnap.blocks.find((b) => b.blockId === "sec-closing") as ParagraphBlock).text).toBe("Live section.");
     expect((finalSnap.blocks.find((b) => b.blockId === "outline") as TableBlock).table.rows["closing-row"]!.cells.cue!.value).toBe("Live row.");
+
+    // 4. A87@5: humanMutateBlocks also enforces blockId & tableId uniqueness under withPageLock (409 conflict)
+    await expect(
+      store.humanMutateBlocks(ADA, {
+        pageId,
+        addBlocks: [{ block: { type: "paragraph", blockId: "closing", text: "Duplicate human block" } }],
+      }),
+    ).rejects.toThrow(/already exists/i);
+    await expect(
+      store.humanMutateBlocks(ADA, {
+        pageId,
+        addBlocks: [{ block: mkTable("human-dup-tbl-blk", "talk") }],
+      }),
+    ).rejects.toThrow(/already exists/i);
   });
 });

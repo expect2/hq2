@@ -3793,8 +3793,39 @@ export class PageAuthorityStore {
       }
 
       const isHumanActor = actor.kind === "human";
+      const liveBlockIds = new Set(draft.blocks.map((b) => b.blockId));
+      const liveTableIds = new Set(
+        draft.blocks
+          .filter((b): b is TableBlock => b.type === "table")
+          .map((b) => b.table.tableId),
+      );
       for (const add of params.addBlocks ?? []) {
+        const explicitBlockId = typeof add.block.blockId === "string" ? add.block.blockId.trim() : "";
+        if (explicitBlockId && liveBlockIds.has(explicitBlockId)) {
+          throw new PageAuthorityError(
+            "conflict",
+            `Block "${explicitBlockId}" already exists on this page.`,
+            409,
+          );
+        }
+        if (add.block.type === "table") {
+          const explicitTableId =
+            typeof (add.block as { table?: { tableId?: unknown } }).table?.tableId === "string"
+              ? String((add.block as { table?: { tableId?: string } }).table?.tableId).trim()
+              : "";
+          if (explicitTableId && liveTableIds.has(explicitTableId)) {
+            throw new PageAuthorityError(
+              "conflict",
+              `Table "${explicitTableId}" already exists on this page.`,
+              409,
+            );
+          }
+        }
         const blk = normalizeNewBlock(add.block, actor.actorId, now, { humanTouched: isHumanActor });
+        liveBlockIds.add(blk.blockId);
+        if (blk.type === "table") {
+          liveTableIds.add(blk.table.tableId);
+        }
         if (add.afterBlockId === null) {
           draft.blocks.unshift(blk);
         } else if (add.afterBlockId) {

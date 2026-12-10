@@ -63,6 +63,7 @@ export function SideRail({
 }: SideRailProps): React.ReactElement {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [proposalErrors, setProposalErrors] = useState<Record<string, string>>({});
 
   // Ask composer state
   const admittedAgents = (page.members ?? []).filter((m) => m.kind === "agent");
@@ -123,10 +124,26 @@ export function SideRail({
     setBusyId(proposalId);
     setErrorMsg(null);
     try {
-      await pageApi.decideProposal(page.pageId, proposalId, decision);
+      const res = await pageApi.decideProposal(page.pageId, proposalId, decision);
+      if (!res.ok) {
+        const msg =
+          res.message ||
+          `Cannot ${decision === "keep" ? "accept" : "reject"} proposal (${res.status}).`;
+        setProposalErrors((prev) => ({ ...prev, [proposalId]: msg }));
+        setErrorMsg(msg);
+      } else {
+        setProposalErrors((prev) => {
+          if (!(proposalId in prev)) return prev;
+          const next = { ...prev };
+          delete next[proposalId];
+          return next;
+        });
+      }
       await onRefreshPage();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Decision failed.");
+      const msg = err instanceof Error ? err.message : "Decision failed.";
+      setProposalErrors((prev) => ({ ...prev, [proposalId]: msg }));
+      setErrorMsg(msg);
     } finally {
       setBusyId(null);
     }
@@ -135,9 +152,36 @@ export function SideRail({
   const handleAcceptAll = async () => {
     setBusyId("__accept_all__");
     setErrorMsg(null);
+    const nextErrors: Record<string, string> = {};
+    const messages: string[] = [];
     try {
       for (const prop of pendingProposals) {
-        await pageApi.decideProposal(page.pageId, prop.proposalId, "keep");
+        try {
+          const res = await pageApi.decideProposal(page.pageId, prop.proposalId, "keep");
+          if (!res.ok) {
+            const msg = res.message || `Cannot accept proposal (${res.status}).`;
+            nextErrors[prop.proposalId] = msg;
+            messages.push(msg);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "Accept failed.";
+          nextErrors[prop.proposalId] = msg;
+          messages.push(msg);
+        }
+      }
+      setProposalErrors((prev) => {
+        const updated = { ...prev };
+        for (const prop of pendingProposals) {
+          if (nextErrors[prop.proposalId]) {
+            updated[prop.proposalId] = nextErrors[prop.proposalId]!;
+          } else {
+            delete updated[prop.proposalId];
+          }
+        }
+        return updated;
+      });
+      if (messages.length > 0) {
+        setErrorMsg(messages.join(" "));
       }
       await onRefreshPage();
     } catch (err) {
@@ -388,6 +432,11 @@ export function SideRail({
                           </div>
                         );
                       })}
+                    </div>
+                  ) : null}
+                  {proposalErrors[prop.proposalId] ? (
+                    <div className="lp-muted" role="alert" style={{ color: "var(--lp-danger)" }}>
+                      {proposalErrors[prop.proposalId]}
                     </div>
                   ) : null}
                   {prop.status === "pending" && canEdit ? (
