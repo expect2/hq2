@@ -224,9 +224,29 @@ export class PageAskBridge {
     // Claim strictly under the authority page lock (`waiting_to_deliver` + matching `attemptId`);
     // this works on any private page without operator membership and prevents delayed dispatches
     // from reopening a cancelled, answered, or failed Ask.
+    const attemptKey = `${intent.taskId}:${intent.attemptId}`;
     try {
       await this.deps.claimTask(intent.pageId, intent.taskId, intent.attemptId);
     } catch (err) {
+      // Transient authority/transport failures (e.g. HTTP 503 authority_busy or network errors)
+      // leave the task in `waiting_to_deliver`; clear `seenAttempts` so a subsequent SSE replay
+      // or retry can claim and wake the agent cleanly once the authority recovers.
+      const status =
+        (err as { status?: number; statusCode?: number } | null)?.status ??
+        (err as { statusCode?: number } | null)?.statusCode;
+      const code = (err as { code?: string } | null)?.code;
+      const isTerminalClaimReject =
+        status === 404 ||
+        status === 409 ||
+        status === 403 ||
+        code === "task_not_found" ||
+        code === "page_not_found" ||
+        code === "task_not_claimable" ||
+        code === "stale_attempt" ||
+        code === "forbidden";
+      if (!isTerminalClaimReject) {
+        this.seenAttempts.delete(attemptKey);
+      }
       this.deps.log?.(
         "warn",
         `page.ask.claim_skipped task=${intent.taskId} err=${err instanceof Error ? err.message : String(err)}`,

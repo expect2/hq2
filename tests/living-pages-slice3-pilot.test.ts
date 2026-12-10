@@ -10,6 +10,7 @@ import { BoardRouter } from "../src/daemon/board-router.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
 import {
+  PageAuthorityError,
   PageAuthorityServer,
   PageAuthorityStore,
   type PageActor,
@@ -1949,5 +1950,119 @@ describe("Living Pages Slice 3 — E2E Two-Human / Two-Harness Pilot Gates", () 
       label: "row_gone_99 · owner",
       tooltip: "row_gone_99.owner",
     });
+  });
+
+  it("A85@1 regression — transient 503 during claimTask clears seenAttempts so replayed SSE Ask wakes cleanly on recovery", async () => {
+    const waitCond = async (fn: () => boolean, ms: number, label: string): Promise<void> => {
+      const deadline = Date.now() + ms;
+      while (!fn() && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      if (!fn()) throw new Error(`Timed out waiting for ${label}`);
+    };
+    const runCase = async (failFirstClaim: boolean) => {
+      const home = mkdtempSync(join(tmpdir(), "hq2-a85-replay-"));
+      tempDirs.push(home);
+      const store = new PageAuthorityStore({ dataDir: join(home, "pages") });
+      const server = new PageAuthorityServer({ store });
+      const daemon = new Hq2Daemon({
+        hq2Home: home,
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+      });
+      const ada: PageActor = { actorId: "human:ada", kind: "human", handle: "ada" };
+      let claims = 0;
+      let wakes = 0;
+      let snapshots = 0;
+      const origClaim = store.claimTask.bind(store);
+      const origList = store.listPendingDispatchIntents.bind(store);
+      store.claimTask = (...args) => {
+        claims += 1;
+        if (failFirstClaim && claims === 1) {
+          throw new PageAuthorityError("authority_busy", "Temporary authority refusal", 503);
+        }
+        return origClaim(...args);
+      };
+      store.listPendingDispatchIntents = () => {
+        snapshots += 1;
+        return origList();
+      };
+      try {
+        const { url } = await server.start();
+        const page = await store.createPrivatePage(ada, { workspaceId: "w", title: "Replay test" });
+        await store.admitAgent(ada, page.pageId, {
+          actorId: "agent:review",
+          handle: "review",
+          harness: "claude",
+          supportsIsolation: true,
+          isolatedSessionId: "sess-review",
+        });
+        (daemon as unknown as { state: { sessions: unknown[] } }).state.sessions.push({
+          id: "sess-review",
+          name: "review",
+          boardProfile: "review",
+          host: "local",
+          kind: "agent",
+          harness: "claude",
+          settings: {},
+          cwd: home,
+          desiredState: "running",
+          status: "completed",
+          runtimeMode: "protocol",
+          attachedClients: 0,
+          queuedWakeups: [],
+        });
+        (daemon as unknown as { sendInputToSession: () => Promise<unknown> }).sendInputToSession = async () => {
+          wakes += 1;
+          return { delivered: true, steered: false, queued: false };
+        };
+
+        await daemon.connectExternalPageEventStream();
+        await waitCond(() => snapshots === 1, 4000, "initial SSE subscription");
+        const redeemUrl = server.mintBrowserRedeemUrl(ada, page.pageId);
+        expect(redeemUrl).toBeTruthy();
+        const auth = await fetch(redeemUrl!, { redirect: "manual" });
+        const cookie = auth.headers.get("set-cookie")!.split(";")[0]!;
+        const askRes = await fetch(`${url}/api/pages/${page.pageId}/asks`, {
+          method: "POST",
+          headers: { Origin: url, Cookie: cookie, "content-type": "application/json" },
+          body: JSON.stringify({ recipientIds: ["agent:review"], instruction: "Read the paragraph." }),
+        });
+        expect(askRes.status).toBe(201);
+        const receipt = (await askRes.json()) as { dispatchIntents: Array<{ taskId: string }> };
+        const taskId = receipt.dispatchIntents[0]!.taskId;
+
+        await waitCond(() => claims > 0, 4000, "first claim attempt");
+        await new Promise((r) => setTimeout(r, 80));
+
+        // Force SSE stream drop & reconnect to trigger initial pending snapshot replay
+        const clients = (server as unknown as { serviceEventClients: Set<{ end(): void }> }).serviceEventClients;
+        for (const c of clients) c.end();
+        await waitCond(() => snapshots >= 2, 4000, "reconnected SSE subscription");
+        await waitCond(() => wakes === 1, 2000, "Ask wake after recovery");
+
+        return {
+          claims,
+          wakes,
+          snapshots,
+          status: store.getTaskState(page.pageId, taskId)?.status,
+        };
+      } finally {
+        (daemon as unknown as { shuttingDown: boolean }).shuttingDown = true;
+        (daemon as unknown as { externalPageEventsAbort: AbortController | null }).externalPageEventsAbort?.abort();
+        await server.close();
+      }
+    };
+
+    const control = await runCase(false);
+    expect(control.claims).toBe(1);
+    expect(control.wakes).toBe(1);
+    expect(control.status).toBe("claimed");
+
+    const recovery = await runCase(true);
+    expect(recovery.claims).toBe(2);
+    expect(recovery.wakes).toBe(1);
+    expect(recovery.status).toBe("claimed");
   });
 });
