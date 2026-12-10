@@ -809,6 +809,19 @@ function serializeXmlFragmentSignature(frag: Y.XmlFragment): string {
   return parts.join("|");
 }
 
+function collectXmlElementSignaturesByBlockId(frag: Y.XmlFragment): Map<string, string> {
+  const map = new Map<string, string>();
+  for (let i = 0; i < frag.length; i++) {
+    const child = frag.get(i);
+    if (!(child instanceof Y.XmlElement)) continue;
+    const bid = String(child.getAttribute("blockId") ?? "").trim();
+    if (!bid) continue;
+    const sig = `${child.nodeName}:${stableJsonStringify(child.getAttributes())}:${serializeXmlElementDeep(child)}`;
+    map.set(bid, sig);
+  }
+  return map;
+}
+
 function setXmlElementPlainText(el: Y.XmlElement, text: string): void {
   if (el.length === 1 && el.get(0) instanceof Y.XmlText) {
     const t = el.get(0) as Y.XmlText;
@@ -1299,6 +1312,7 @@ function extractBlocksFromXmlFragment(
   actorId: string,
   nowIso: string,
   isHuman = true,
+  prevXmlSigsByBlockId?: Map<string, string>,
 ): { title: string; blocks: PageBlock[]; changedBlockIds: string[] } {
   const title = doc.getText("title").toString();
   const frag = doc.getXmlFragment("default");
@@ -1400,7 +1414,10 @@ function extractBlocksFromXmlFragment(
     } else {
       const prevNorm = { ...prev, version: 0, updatedAt: "", updatedBy: "", humanTouched: undefined };
       const nextNorm = { ...nextBlock, version: 0, updatedAt: "", updatedBy: "", humanTouched: undefined };
-      if (!deepEqual(prevNorm, nextNorm)) {
+      const curXmlSig = `${child.nodeName}:${stableJsonStringify(child.getAttributes())}:${serializeXmlElementDeep(child)}`;
+      const prevXmlSig = prevXmlSigsByBlockId?.get(blockId);
+      const richXmlChanged = prevXmlSig !== undefined && prevXmlSig !== curXmlSig;
+      if (!deepEqual(prevNorm, nextNorm) || richXmlChanged) {
         nextBlock.version = prev.version + 1;
         nextBlock.humanTouched = isHuman ? true : prev.humanTouched;
         changedBlockIds.push(blockId);
@@ -3277,7 +3294,9 @@ export class PageAuthorityStore {
       }
 
       const preUpdateSv = Y.encodeStateVector(baseDoc);
-      const fragBefore = serializeXmlFragmentSignature(baseDoc.getXmlFragment("default"));
+      const baseFrag = baseDoc.getXmlFragment("default");
+      const fragBefore = serializeXmlFragmentSignature(baseFrag);
+      const prevXmlSigsByBlockId = collectXmlElementSignaturesByBlockId(baseFrag);
       const candidate = cloneYDoc(baseDoc);
       try {
         Y.applyUpdate(candidate, params.update, `human:${actor.actorId}`);
@@ -3294,7 +3313,14 @@ export class PageAuthorityStore {
       const fragAfter = serializeXmlFragmentSignature(candidate.getXmlFragment("default"));
       const fragChanged = fragAfter !== fragBefore;
       const extracted = fragChanged
-        ? extractBlocksFromXmlFragment(candidate, draft.blocks, actor.actorId, now, isHumanActor)
+        ? extractBlocksFromXmlFragment(
+            candidate,
+            draft.blocks,
+            actor.actorId,
+            now,
+            isHumanActor,
+            prevXmlSigsByBlockId,
+          )
         : extractBlocksFromYDoc(candidate, draft.blocks, actor.actorId, now, isHumanActor);
       const changedBlockIds = new Set(extracted.changedBlockIds);
 
@@ -4388,6 +4414,8 @@ export class PageAuthorityStore {
       const liveMutationState = {
         mutated: false,
         changedBlockIds: new Set<string>(),
+        batchClaimedBlockIds: new Set<string>(),
+        batchClaimedRowIds: new Map<string, Set<string>>(),
       };
 
       for (const op of req.ops) {
@@ -4594,9 +4622,15 @@ export class PageAuthorityStore {
     actor: PageActor,
     op: Extract<PageApplyOp, { op: "propose_edit" }>,
     now: string,
-    liveMutationState: { mutated: boolean; changedBlockIds: Set<string> },
+    liveMutationState: {
+      mutated: boolean;
+      changedBlockIds: Set<string>;
+      batchClaimedBlockIds: Set<string>;
+      batchClaimedRowIds: Map<string, Set<string>>;
+    },
   ): PageApplyItemResult {
     const forceProposal = op.forceProposal === true;
+    const isHumanActor = actor.kind === "human";
 
     if (op.tableId && Array.isArray(op.cells)) {
       const tableBlock = page.blocks.find(
@@ -4709,14 +4743,14 @@ export class PageAuthorityStore {
         }
 
         const cellHumanTouched = isTableCellHumanTouched(page, tableBlock, c.rowId, c.colId);
-        if (!forceProposal && !cellHumanTouched) {
-          // Direct-to-canvas live edit for untouched agent-only cell
+        if (!forceProposal && (isHumanActor || !cellHumanTouched)) {
+          // Direct-to-canvas live edit for untouched agent-only cells (or authenticated human edits)
           row.cells[c.colId] = {
             value: proposedValue,
             version: liveVer + 1,
             updatedAt: now,
             updatedBy: actor.actorId,
-            humanTouched: false,
+            humanTouched: isHumanActor ? true : (liveCell?.humanTouched ?? false),
           };
           row.updatedAt = now;
           row.updatedBy = actor.actorId;
@@ -4769,6 +4803,7 @@ export class PageAuthorityStore {
         tableBlock.version += 1;
         tableBlock.updatedAt = now;
         tableBlock.updatedBy = actor.actorId;
+        if (isHumanActor) page.lastHumanEditAt = now;
         liveMutationState.mutated = true;
         liveMutationState.changedBlockIds.add(tableBlock.blockId);
 
@@ -4780,12 +4815,17 @@ export class PageAuthorityStore {
           createdBy: actor.actorId,
         });
         liveRevisionId = rev.revisionId;
+        const singleLiveCell =
+          liveAppliedCount === 1
+            ? cellOutcomes.find((c) => c.disposition === "applied_live")
+            : undefined;
         this.appendChange(page, {
-          kind: "agent_edit",
+          kind: isHumanActor ? "human_edit" : "agent_edit",
           actorId: actor.actorId,
           actorHandle: actor.handle,
           blockId: tableBlock.blockId,
           tableId: op.tableId,
+          ...(singleLiveCell ? { rowId: singleLiveCell.rowId, colId: singleLiveCell.colId } : {}),
           revisionId: rev.revisionId,
           summary: op.rationale ?? `${actor.handle} updated ${liveAppliedCount} table cell(s)`,
         });
@@ -4859,7 +4899,7 @@ export class PageAuthorityStore {
     }
 
     const blockHumanTouched = isBlockHumanTouched(page, targetBlock);
-    if (!forceProposal && !blockHumanTouched) {
+    if (!forceProposal && (isHumanActor || !blockHumanTouched)) {
       const expected = op.expectedText ?? currentText;
       const replaced =
         typeof op.expectedText === "string"
@@ -4883,7 +4923,8 @@ export class PageAuthorityStore {
       targetBlock.version += 1;
       targetBlock.updatedAt = now;
       targetBlock.updatedBy = actor.actorId;
-      targetBlock.humanTouched = false;
+      targetBlock.humanTouched = isHumanActor ? true : (targetBlock.humanTouched ?? false);
+      if (isHumanActor) page.lastHumanEditAt = now;
 
       this.recheckPendingProposalsAgainstBlocks(page, [targetBlock.blockId], now);
       liveMutationState.mutated = true;
@@ -4897,7 +4938,7 @@ export class PageAuthorityStore {
         createdBy: actor.actorId,
       });
       this.appendChange(page, {
-        kind: "agent_edit",
+        kind: isHumanActor ? "human_edit" : "agent_edit",
         actorId: actor.actorId,
         actorHandle: actor.handle,
         blockId: targetBlock.blockId,
@@ -4953,10 +4994,16 @@ export class PageAuthorityStore {
     actor: PageActor,
     op: Extract<PageApplyOp, { op: "propose_block" }>,
     now: string,
-    liveMutationState: { mutated: boolean; changedBlockIds: Set<string> },
+    liveMutationState: {
+      mutated: boolean;
+      changedBlockIds: Set<string>;
+      batchClaimedBlockIds: Set<string>;
+      batchClaimedRowIds: Map<string, Set<string>>;
+    },
   ): PageApplyItemResult {
     const forceProposal = op.forceProposal === true;
     const isHumanActor = actor.kind === "human";
+    const existingBlockIds = new Set(page.blocks.map((b) => b.blockId));
 
     if (op.tableRow) {
       const tableBlock = page.blocks.find(
@@ -4970,7 +5017,22 @@ export class PageAuthorityStore {
           reason: `Table "${op.tableRow.tableId}" not found.`,
         };
       }
-      const rowId = op.tableRow.rowId?.trim() || `row_${randomUUID().slice(0, 10)}`;
+      const explicitRowId = op.tableRow.rowId?.trim();
+      const rowId = explicitRowId || `row_${randomUUID().slice(0, 10)}`;
+      let claimedRows = liveMutationState.batchClaimedRowIds.get(op.tableRow.tableId);
+      if (
+        tableBlock.table.rows[rowId] ||
+        (claimedRows && claimedRows.has(rowId))
+      ) {
+        return {
+          key: op.key,
+          op: op.op,
+          status: "rejected",
+          appliedLive: false,
+          reason: `Row "${rowId}" already exists in table "${op.tableRow.tableId}". Use propose_edit to update an existing row.`,
+        };
+      }
+
       const cleanedCells: Record<string, unknown> = {};
       for (const [cid, val] of Object.entries(op.tableRow.cells ?? {})) {
         cleanedCells[cid] = repairWrappedTableCellValue(val).value;
@@ -4986,6 +5048,7 @@ export class PageAuthorityStore {
               key: op.key,
               op: op.op,
               status: "rejected",
+              appliedLive: false,
               reason: `Value for column "${col.name}" does not match type "${col.type}".`,
             };
           }
@@ -4997,28 +5060,33 @@ export class PageAuthorityStore {
             humanTouched: isHumanActor,
           };
         }
-        if (!tableBlock.table.rows[rowId]) {
-          tableBlock.table.rows[rowId] = {
-            rowId,
-            cells,
-            createdAt: now,
-            createdBy: actor.actorId,
-            updatedAt: now,
-            updatedBy: actor.actorId,
-          };
-          if (op.tableRow.afterRowId === null) {
-            tableBlock.table.rowOrder.unshift(rowId);
-          } else if (typeof op.tableRow.afterRowId === "string") {
-            const idx = tableBlock.table.rowOrder.indexOf(op.tableRow.afterRowId);
-            if (idx >= 0) tableBlock.table.rowOrder.splice(idx + 1, 0, rowId);
-            else tableBlock.table.rowOrder.push(rowId);
-          } else {
-            tableBlock.table.rowOrder.push(rowId);
-          }
-          tableBlock.version += 1;
-          tableBlock.updatedAt = now;
-          tableBlock.updatedBy = actor.actorId;
+        tableBlock.table.rows[rowId] = {
+          rowId,
+          cells,
+          createdAt: now,
+          createdBy: actor.actorId,
+          updatedAt: now,
+          updatedBy: actor.actorId,
+        };
+        if (op.tableRow.afterRowId === null) {
+          tableBlock.table.rowOrder.unshift(rowId);
+        } else if (typeof op.tableRow.afterRowId === "string") {
+          const idx = tableBlock.table.rowOrder.indexOf(op.tableRow.afterRowId);
+          if (idx >= 0) tableBlock.table.rowOrder.splice(idx + 1, 0, rowId);
+          else tableBlock.table.rowOrder.push(rowId);
+        } else {
+          tableBlock.table.rowOrder.push(rowId);
         }
+        tableBlock.version += 1;
+        tableBlock.updatedAt = now;
+        tableBlock.updatedBy = actor.actorId;
+        if (isHumanActor) page.lastHumanEditAt = now;
+
+        if (!claimedRows) {
+          claimedRows = new Set<string>();
+          liveMutationState.batchClaimedRowIds.set(op.tableRow.tableId, claimedRows);
+        }
+        claimedRows.add(rowId);
         liveMutationState.mutated = true;
         liveMutationState.changedBlockIds.add(tableBlock.blockId);
         const rev = this.appendRevision(page, {
@@ -5029,7 +5097,7 @@ export class PageAuthorityStore {
           createdBy: actor.actorId,
         });
         this.appendChange(page, {
-          kind: "agent_draft",
+          kind: isHumanActor ? "human_edit" : "agent_draft",
           actorId: actor.actorId,
           actorHandle: actor.handle,
           blockId: tableBlock.blockId,
@@ -5047,6 +5115,12 @@ export class PageAuthorityStore {
           revisionId: rev.revisionId,
         };
       }
+
+      if (!claimedRows) {
+        claimedRows = new Set<string>();
+        liveMutationState.batchClaimedRowIds.set(op.tableRow.tableId, claimedRows);
+      }
+      claimedRows.add(rowId);
 
       const proposalId = `prop_${randomUUID().slice(0, 12)}`;
       const proposal: PageProposal = {
@@ -5083,9 +5157,32 @@ export class PageAuthorityStore {
     }
 
     if (Array.isArray(op.draftBlocks) && op.draftBlocks.length > 0) {
+      const localBlockIds = new Set<string>();
+      for (const rawBlock of op.draftBlocks) {
+        const explicitId = typeof rawBlock.blockId === "string" ? rawBlock.blockId.trim() : "";
+        if (!explicitId) continue;
+        if (
+          existingBlockIds.has(explicitId) ||
+          liveMutationState.batchClaimedBlockIds.has(explicitId) ||
+          localBlockIds.has(explicitId)
+        ) {
+          return {
+            key: op.key,
+            op: op.op,
+            status: "rejected",
+            appliedLive: false,
+            reason: `Block "${explicitId}" already exists. Use propose_edit to modify an existing block or choose a unique blockId.`,
+          };
+        }
+        localBlockIds.add(explicitId);
+      }
+
       const normalized = op.draftBlocks.map((b) =>
         normalizeNewBlock(b, actor.actorId, now, { humanTouched: isHumanActor }),
       );
+      const blockIds = normalized.map((b) => b.blockId);
+      for (const bid of blockIds) liveMutationState.batchClaimedBlockIds.add(bid);
+
       if (!forceProposal) {
         if (op.afterBlockId === null) {
           page.blocks.unshift(...normalized);
@@ -5096,7 +5193,7 @@ export class PageAuthorityStore {
         } else {
           page.blocks.push(...normalized);
         }
-        const blockIds = normalized.map((b) => b.blockId);
+        if (isHumanActor) page.lastHumanEditAt = now;
         liveMutationState.mutated = true;
         for (const bid of blockIds) liveMutationState.changedBlockIds.add(bid);
 
@@ -5108,7 +5205,7 @@ export class PageAuthorityStore {
           createdBy: actor.actorId,
         });
         this.appendChange(page, {
-          kind: "agent_draft",
+          kind: isHumanActor ? "human_edit" : "agent_draft",
           actorId: actor.actorId,
           actorHandle: actor.handle,
           ...(blockIds[0] ? { blockId: blockIds[0] } : {}),
@@ -5173,12 +5270,27 @@ export class PageAuthorityStore {
         key: op.key,
         op: op.op,
         status: "rejected",
+        appliedLive: false,
         reason: "propose_block requires block, draftBlocks, or tableRow.",
+      };
+    }
+    const explicitBlockId = typeof op.block.blockId === "string" ? op.block.blockId.trim() : "";
+    if (
+      explicitBlockId &&
+      (existingBlockIds.has(explicitBlockId) || liveMutationState.batchClaimedBlockIds.has(explicitBlockId))
+    ) {
+      return {
+        key: op.key,
+        op: op.op,
+        status: "rejected",
+        appliedLive: false,
+        reason: `Block "${explicitBlockId}" already exists. Use propose_edit to modify an existing block or choose a unique blockId.`,
       };
     }
     const normalizedBlock = normalizeNewBlock(op.block, actor.actorId, now, {
       humanTouched: isHumanActor,
     });
+    liveMutationState.batchClaimedBlockIds.add(normalizedBlock.blockId);
     if (!forceProposal) {
       if (op.afterBlockId === null) {
         page.blocks.unshift(normalizedBlock);
@@ -5189,6 +5301,7 @@ export class PageAuthorityStore {
       } else {
         page.blocks.push(normalizedBlock);
       }
+      if (isHumanActor) page.lastHumanEditAt = now;
       liveMutationState.mutated = true;
       liveMutationState.changedBlockIds.add(normalizedBlock.blockId);
 
@@ -5200,7 +5313,7 @@ export class PageAuthorityStore {
         createdBy: actor.actorId,
       });
       this.appendChange(page, {
-        kind: "agent_draft",
+        kind: isHumanActor ? "human_edit" : "agent_draft",
         actorId: actor.actorId,
         actorHandle: actor.handle,
         blockId: normalizedBlock.blockId,

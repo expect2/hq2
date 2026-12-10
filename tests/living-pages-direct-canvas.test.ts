@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -888,62 +888,152 @@ describe("Living Pages: Direct-to-Canvas Drafting, Durable Stewardship & Table R
     expect(pendingCells.map((c) => c.colId)).toEqual(["say"]);
   });
 
-  it("5. Reopens & repairs Astra A87@2 backup fixtures if present on host", async () => {
-    const a87Dir = "/Users/meir/.hq2/artifacts/A87/v2/files";
-    const keptPath = join(a87Dir, "astra-first-agent-draft-kept.json");
-    const pendingPath = join(a87Dir, "astra-first-agent-draft-pending.json");
-    const legacyPath = join(a87Dir, "astra-page-authorship-legacy.json");
-    if (!existsSync(keptPath) || !existsSync(pendingPath) || !existsSync(legacyPath)) {
-      return;
-    }
-
-    // 5a. Kept fixture: zero [object Object] in pageRead, exportMarkdown, and Yjs!
-    const keptBackup = JSON.parse(readFileSync(keptPath, "utf8")) as PageBackupBundle;
-    const [keptPageId] = Object.keys(keptBackup.pages);
-    const keptStore = new PageAuthorityStore({ dataDir: makeTempDir("hq2-a87-kept-") });
-    keptStore.restoreBackup(keptBackup);
-    const keptRead = keptStore.pageRead(ADA, { pageId: keptPageId!, includeBlocks: true });
-    const keptTbl = keptRead.blocks.find((b) => b.type === "table") as TableBlock;
-    expect(keptTbl.table.rows.opening!.cells.when!.value).toBe("0:00–0:45");
-    expect(keptStore.exportMarkdown(ADA, keptPageId!).markdown).not.toContain("[object Object]");
+  it("5. Reopens & repairs portable synthetic legacy backups (kept wrapped, pending wrapped, and mixed-authorship legacy)", async () => {
+    // 5a. Kept wrapped backup: wrapped `{ value }` cells in live blocks & Yjs -> zero [object Object]
+    const seedDir = makeTempDir("hq2-synth-seed-");
+    const seedStore = setupTeamStore(seedDir);
+    const seedRes = await seedStore.pageApply(WRITER, {
+      threadBinding: {
+        workspaceId: "default",
+        source: "board",
+        teamId: "team-talk",
+        threadId: "thr-synth-kept",
+        threadTitle: "Sample talk",
+      },
+      opId: "seed-kept",
+      ops: [
+        {
+          key: "draft",
+          op: "propose_block",
+          forceProposal: true,
+          draftBlocks: [
+            { type: "paragraph", blockId: "opening", text: "Opening remarks." },
+            {
+              type: "table",
+              blockId: "talk-block",
+              table: {
+                tableId: "talk-table",
+                columns: [
+                  { colId: "when", name: "Time", type: "text" },
+                  { colId: "show", name: "What to show", type: "text" },
+                  { colId: "say", name: "What to say", type: "text" },
+                ],
+                rowOrder: ["opening"],
+                rows: {
+                  opening: {
+                    cells: {
+                      when: { value: "0:00–0:45" },
+                      show: { value: "Show the opening screen and the shared document side by side." },
+                      say: { value: "Read this sentence aloud." },
+                    },
+                  },
+                },
+              },
+            } as unknown as PageBlockInput,
+          ],
+        },
+      ],
+    });
+    const pageId = seedRes.pageId;
+    const pendingBackup = seedStore.createBackup();
+    const pendingPropId = seedRes.results[0]!.proposalId!;
+    const pendingPropTbl = pendingBackup.pages[pageId]!.state.proposals[pendingPropId]!.draftBlocks!.find(
+      (b) => b.type === "table",
+    ) as TableBlock;
+    pendingPropTbl.table.rows.opening!.cells.when!.value = { value: "0:00–0:45" };
+    pendingPropTbl.table.rows.opening!.cells.show!.value = {
+      value: "Show the opening screen and the shared document side by side.",
+    };
+    pendingPropTbl.table.rows.opening!.cells.say!.value = { value: "Read this sentence aloud." };
 
     // 5b. Pending fixture: repaired in pending proposal AND after Keep!
-    const pendingBackup = JSON.parse(readFileSync(pendingPath, "utf8")) as PageBackupBundle;
-    const [pendingPageId] = Object.keys(pendingBackup.pages);
-    const pendingStore = new PageAuthorityStore({ dataDir: makeTempDir("hq2-a87-pending-") });
+    const pendingStore = new PageAuthorityStore({ dataDir: makeTempDir("hq2-synth-pending-") });
     pendingStore.restoreBackup(pendingBackup);
-    const pendingRead = pendingStore.pageRead(ADA, { pageId: pendingPageId!, includeProposals: true });
+    const pendingRead = pendingStore.pageRead(ADA, { pageId, includeProposals: true });
     const pendingProp = pendingRead.proposals!.find((p) => p.status === "pending")!;
     const propTbl = pendingProp.draftBlocks!.find((b) => b.type === "table") as TableBlock;
     expect(propTbl.table.rows.opening!.cells.when!.value).toBe("0:00–0:45");
-    await pendingStore.decideProposal(ADA, pendingPageId!, {
+    await pendingStore.decideProposal(ADA, pageId, {
       proposalId: pendingProp.proposalId,
       decision: "keep",
       decisionOpId: "keep-repaired-pending",
     });
-    expect(pendingStore.exportMarkdown(ADA, pendingPageId!).markdown).not.toContain("[object Object]");
+    expect(pendingStore.exportMarkdown(ADA, pageId).markdown).not.toContain("[object Object]");
 
-    // 5c. Legacy mixed-authorship fixture
-    const legacyBackup = JSON.parse(readFileSync(legacyPath, "utf8")) as PageBackupBundle;
-    const [legacyPageId] = Object.keys(legacyBackup.pages);
-    const legacyDir = makeTempDir("hq2-a87-legacy-");
+    // Now corrupt a kept backup to simulate pre-upgrade wrapped live blocks + Yjs
+    const keptBackup: PageBackupBundle = pendingStore.createBackup();
+    const keptLiveTbl = keptBackup.pages[pageId]!.state.blocks.find((b) => b.type === "table") as TableBlock;
+    keptLiveTbl.table.rows.opening!.cells.when!.value = { value: "0:00–0:45" };
+    keptLiveTbl.table.rows.opening!.cells.say!.value = { value: "Read this sentence aloud." };
+    const keptStore = new PageAuthorityStore({ dataDir: makeTempDir("hq2-synth-kept-") });
+    keptStore.restoreBackup(keptBackup);
+    const keptRead = keptStore.pageRead(ADA, { pageId, includeBlocks: true });
+    const keptTbl = keptRead.blocks.find((b) => b.type === "table") as TableBlock;
+    expect(keptTbl.table.rows.opening!.cells.when!.value).toBe("0:00–0:45");
+    expect(keptStore.exportMarkdown(ADA, pageId).markdown).not.toContain("[object Object]");
+
+    // 5c. Legacy mixed-authorship synthetic backup (humanTouched omitted; Ada edited What to say; agent refined & Ada kept)
+    await keptStore.humanEditTableCell(ADA, pageId, {
+      tableId: "talk-table",
+      rowId: "opening",
+      colId: "say",
+      value: "Ada rewrote the cue.",
+    });
+    const refineProp = await keptStore.pageApply(WRITER, {
+      pageId,
+      opId: "refine-legacy-synth",
+      ops: [
+        {
+          op: "propose_edit",
+          key: "cue",
+          tableId: "talk-table",
+          cells: [
+            {
+              rowId: "opening",
+              colId: "say",
+              expectedValue: "Ada rewrote the cue.",
+              expectedType: "text",
+              expectedVersion: 2,
+              proposedValue: "Ada's revised cue, condensed.",
+            },
+          ],
+        },
+      ],
+    });
+    await keptStore.decideProposal(ADA, pageId, {
+      proposalId: refineProp.results[0]!.proposalId!,
+      decision: "keep",
+      decisionOpId: "keep-refine-legacy-synth",
+    });
+    const legacyBackup = keptStore.createBackup();
+    const legacyState = legacyBackup.pages[pageId]!.state;
+    // Strip post-upgrade fields (`humanTouched`, structured `colId`/`rowId`/`tableId` on changes)
+    for (const blk of legacyState.blocks) {
+      delete blk.humanTouched;
+      if (blk.type === "table") {
+        for (const row of Object.values(blk.table.rows)) {
+          for (const cell of Object.values(row.cells)) {
+            delete cell.humanTouched;
+          }
+        }
+      }
+    }
+    for (const ev of legacyState.changes) {
+      delete ev.tableId;
+      delete ev.rowId;
+      delete ev.colId;
+    }
+
+    const legacyDir = makeTempDir("hq2-synth-legacy-");
     const legacyStore = new PageAuthorityStore({ dataDir: legacyDir });
     legacyStore.restoreBackup(legacyBackup);
-    const legacyActor: PageActor = {
-      kind: "agent",
-      actorId: "agent:writer",
-      handle: "writer",
-      harness: "codex",
-      teamId: "example",
-      audienceScope: "team",
-    };
     const beforeCells = (
-      legacyStore.pageRead(legacyActor, { pageId: legacyPageId!, includeBlocks: true }).blocks.find(
+      legacyStore.pageRead(WRITER, { pageId, includeBlocks: true }).blocks.find(
         (b) => b.type === "table",
       ) as TableBlock
     ).table.rows.opening!.cells;
     const mixReq = {
-      pageId: legacyPageId!,
+      pageId,
       opId: "verify-historical-authorship",
       ops: [
         {
@@ -971,11 +1061,11 @@ describe("Living Pages: Direct-to-Canvas Drafting, Durable Stewardship & Table R
         },
       ],
     };
-    await legacyStore.pageApply(legacyActor, mixReq);
-    await legacyStore.pageApply(legacyActor, mixReq);
+    await legacyStore.pageApply(WRITER, mixReq);
+    await legacyStore.pageApply(WRITER, mixReq);
     const reopenedLegacy = new PageAuthorityStore({ dataDir: legacyDir });
-    const afterLegacy = reopenedLegacy.pageRead(legacyActor, {
-      pageId: legacyPageId!,
+    const afterLegacy = reopenedLegacy.pageRead(WRITER, {
+      pageId,
       includeBlocks: true,
       includeProposals: true,
     });
@@ -988,5 +1078,366 @@ describe("Living Pages: Direct-to-Canvas Drafting, Durable Stewardship & Table R
       .filter((c) => c.status === "pending")
       .map((c) => c.colId);
     expect(pendingColIds).toEqual(["say"]);
+  });
+
+  it("6. A87@3 regressions: rich-formatting Yjs edits (bold), human page_apply stewardship (text & cells), and duplicate blockId/rowId collision refusal (including within-batch & Ask safety)", async () => {
+    // 6a. Rich-formatting-only Yjs edit (`bold`) marks ONLY that block humanTouched=true,
+    //     preserves bold marks in Y.Doc across disk reopen, and leaves neighboring agent blocks live-editable!
+    {
+      const dir = makeTempDir("hq2-a87v3-bold-");
+      let store = setupTeamStore(dir);
+      const seeded = await store.pageApply(WRITER, {
+        threadBinding: {
+          workspaceId: "default",
+          source: "board",
+          teamId: "team-talk",
+          threadId: "thr-a87v3-bold",
+          threadTitle: "Bold Protection",
+        },
+        opId: "seed",
+        ops: [
+          {
+            key: "seed",
+            op: "propose_block",
+            draftBlocks: [
+              { type: "paragraph", blockId: "opening", text: "Opening remarks." },
+              { type: "paragraph", blockId: "neighbor", text: "Neighboring agent paragraph." },
+            ],
+          },
+        ],
+      });
+      const pageId = seeded.pageId;
+      const yjs0 = store.getYjsState(ADA, pageId);
+      const d = new Y.Doc();
+      Y.applyUpdate(d, yjs0.update);
+      const sv = Y.encodeStateVector(d);
+      const openingEl = d.getXmlFragment("default").get(0) as Y.XmlElement;
+      const openingTxt = openingEl.get(0) as Y.XmlText;
+      openingTxt.format(0, 7, { bold: {} });
+
+      await store.applyHumanYjsUpdate(ADA, {
+        pageId,
+        baseDocGeneration: yjs0.docGeneration,
+        update: Y.encodeStateAsUpdate(d, sv),
+        opId: "ada-bold-opening",
+      });
+
+      // Reopen from disk to prove persistence of both `humanTouched` AND bold attributes
+      store = new PageAuthorityStore({ dataDir: dir });
+      const reopenedDoc = new Y.Doc();
+      Y.applyUpdate(reopenedDoc, store.getYjsState(ADA, pageId).update);
+      const persistedTxt = (reopenedDoc.getXmlFragment("default").get(0) as Y.XmlElement).get(0) as Y.XmlText;
+      expect(
+        (persistedTxt.toDelta() as Array<{ attributes?: Record<string, unknown> }>).some(
+          (run) => run.attributes?.bold !== undefined,
+        ),
+      ).toBe(true);
+
+      const snapBefore = store.pageRead(ADA, { pageId, includeBlocks: true });
+      const openingBefore = snapBefore.blocks.find((b) => b.blockId === "opening") as ParagraphBlock;
+      const neighborBefore = snapBefore.blocks.find((b) => b.blockId === "neighbor") as ParagraphBlock;
+      expect(openingBefore.humanTouched).toBe(true);
+      expect(neighborBefore.humanTouched).toBe(false);
+
+      // Agent edit to bolded `opening` MUST stage for review; agent edit to untouched `neighbor` lands live!
+      const agentRes = await store.pageApply(REVIEWER, {
+        pageId,
+        opId: "agent-after-bold",
+        ops: [
+          {
+            key: "edit-bold",
+            op: "propose_edit",
+            blockId: "opening",
+            expectedVersion: openingBefore.version,
+            expectedText: openingBefore.text,
+            proposedText: "Revised opening.",
+          },
+          {
+            key: "edit-neighbor",
+            op: "propose_edit",
+            blockId: "neighbor",
+            expectedVersion: neighborBefore.version,
+            expectedText: neighborBefore.text,
+            proposedText: "Neighbor refined live.",
+          },
+        ],
+      });
+      expect(agentRes.ok).toBe(true);
+      expect(agentRes.results[0]!.proposalId).toBeTruthy();
+      expect(agentRes.results[0]!.appliedLive).toBeUndefined();
+      expect(agentRes.results[1]!.appliedLive).toBe(true);
+      expect(agentRes.results[1]!.proposalId).toBeUndefined();
+
+      const snapAfter = store.pageRead(ADA, { pageId, includeBlocks: true, includeProposals: true });
+      expect((snapAfter.blocks.find((b) => b.blockId === "opening") as ParagraphBlock).text).toBe("Opening remarks.");
+      expect((snapAfter.blocks.find((b) => b.blockId === "neighbor") as ParagraphBlock).text).toBe(
+        "Neighbor refined live.",
+      );
+      expect(snapAfter.proposals!.filter((p) => p.status === "pending")).toHaveLength(1);
+    }
+
+    // 6b. Authenticated human `page_apply` (`propose_edit` on text block AND table cell) sets `humanTouched=true`
+    //     so subsequent agent edits on those exact targets MUST wait for review, while sibling agent targets stay live!
+    {
+      const dir = makeTempDir("hq2-a87v3-human-apply-");
+      let store = setupTeamStore(dir);
+      const seeded = await store.pageApply(WRITER, {
+        threadBinding: {
+          workspaceId: "default",
+          source: "board",
+          teamId: "team-talk",
+          threadId: "thr-a87v3-human-apply",
+          threadTitle: "Human Apply Protection",
+        },
+        opId: "seed",
+        ops: [
+          {
+            key: "seed",
+            op: "propose_block",
+            draftBlocks: [
+              { type: "paragraph", blockId: "opening", text: "Opening remarks." },
+              {
+                type: "table",
+                blockId: "talk-block",
+                table: {
+                  tableId: "talk-table",
+                  columns: [
+                    { colId: "when", name: "Time", type: "text" },
+                    { colId: "cue", name: "Cue", type: "text" },
+                  ],
+                  rowOrder: ["intro"],
+                  rows: {
+                    intro: {
+                      cells: {
+                        when: { value: "0:00" },
+                        cue: { value: "First cue." },
+                      },
+                    },
+                  },
+                },
+              } as unknown as PageBlockInput,
+            ],
+          },
+        ],
+      });
+      const pageId = seeded.pageId;
+
+      const humanApply = await store.pageApply(ADA, {
+        pageId,
+        opId: "ada-page-apply-edits",
+        ops: [
+          {
+            key: "wording",
+            op: "propose_edit",
+            blockId: "opening",
+            expectedVersion: 1,
+            expectedText: "Opening remarks.",
+            proposedText: "Ada's own wording.",
+          },
+          {
+            key: "cell",
+            op: "propose_edit",
+            tableId: "talk-table",
+            cells: [
+              {
+                rowId: "intro",
+                colId: "cue",
+                expectedValue: "First cue.",
+                expectedType: "text",
+                expectedVersion: 1,
+                proposedValue: "Ada's own cue.",
+              },
+            ],
+          },
+        ],
+      });
+      expect(humanApply.ok).toBe(true);
+      expect(humanApply.results[0]!.appliedLive).toBe(true);
+      expect(humanApply.results[1]!.appliedLive).toBe(true);
+
+      // Reopen from disk
+      store = new PageAuthorityStore({ dataDir: dir });
+      const afterHuman = store.pageRead(ADA, { pageId, includeBlocks: true });
+      const openingBlk = afterHuman.blocks.find((b) => b.blockId === "opening") as ParagraphBlock;
+      const tblBlk = afterHuman.blocks.find((b) => b.type === "table") as TableBlock;
+      expect(openingBlk.humanTouched).toBe(true);
+      expect(tblBlk.table.rows.intro!.cells.cue!.humanTouched).toBe(true);
+      expect(tblBlk.table.rows.intro!.cells.when!.humanTouched).toBe(false);
+
+      // Agent tries to edit Ada's block + mixed table cells `[when, cue]`
+      const agentFollowUp = await store.pageApply(REVIEWER, {
+        pageId,
+        opId: "agent-after-human-apply",
+        ops: [
+          {
+            key: "p",
+            op: "propose_edit",
+            blockId: "opening",
+            expectedVersion: openingBlk.version,
+            expectedText: openingBlk.text,
+            proposedText: "Revised opening.",
+          },
+          {
+            key: "t",
+            op: "propose_edit",
+            tableId: "talk-table",
+            cells: [
+              {
+                rowId: "intro",
+                colId: "when",
+                expectedValue: "0:00",
+                expectedType: "text",
+                expectedVersion: tblBlk.table.rows.intro!.cells.when!.version,
+                proposedValue: "0:30",
+              },
+              {
+                rowId: "intro",
+                colId: "cue",
+                expectedValue: "Ada's own cue.",
+                expectedType: "text",
+                expectedVersion: tblBlk.table.rows.intro!.cells.cue!.version,
+                proposedValue: "Agent overwrite attempt.",
+              },
+            ],
+          },
+        ],
+      });
+      expect(agentFollowUp.ok).toBe(true);
+      expect(agentFollowUp.results[0]!.proposalId).toBeTruthy();
+      expect(agentFollowUp.results[0]!.appliedLive).toBeUndefined();
+      expect(agentFollowUp.results[1]!.proposalId).toBeTruthy();
+      expect(agentFollowUp.results[1]!.appliedLive).toBe(true);
+
+      const finalSnap = store.pageRead(ADA, { pageId, includeBlocks: true, includeProposals: true });
+      expect((finalSnap.blocks.find((b) => b.blockId === "opening") as ParagraphBlock).text).toBe("Ada's own wording.");
+      const finalCells = (finalSnap.blocks.find((b) => b.type === "table") as TableBlock).table.rows.intro!.cells;
+      expect(finalCells.when!.value).toBe("0:30");
+      expect(finalCells.cue!.value).toBe("Ada's own cue.");
+      const pending = finalSnap.proposals!.filter((p) => p.status === "pending");
+      expect(pending).toHaveLength(2);
+      expect(pending.find((p) => p.kind === "table_cells")!.tableCellItems!.map((c) => c.colId)).toEqual(["cue"]);
+    }
+
+    // 6c. Duplicate explicit `blockId` & `rowId` collisions (existing AND within-batch) are refused cleanly,
+    //     preserving existing content, creating no bogus revision, and never falsely answering an Ask!
+    {
+      const dir = makeTempDir("hq2-a87v3-collisions-");
+      const store = setupTeamStore(dir);
+      const seeded = await store.pageApply(WRITER, {
+        threadBinding: {
+          workspaceId: "default",
+          source: "board",
+          teamId: "team-talk",
+          threadId: "thr-a87v3-collisions",
+          threadTitle: "Collision Safety",
+        },
+        opId: "seed",
+        ops: [
+          {
+            key: "seed",
+            op: "propose_block",
+            draftBlocks: [
+              { type: "paragraph", blockId: "opening", text: "Opening remarks." },
+              {
+                type: "table",
+                blockId: "talk-block",
+                table: {
+                  tableId: "talk-table",
+                  columns: [{ colId: "cue", name: "Cue", type: "text" }],
+                  rowOrder: ["intro"],
+                  rows: { intro: { cells: { cue: { value: "First cue." } } } },
+                },
+              } as unknown as PageBlockInput,
+            ],
+          },
+        ],
+      });
+      const pageId = seeded.pageId;
+
+      // Create an Ask so we verify a rejected collision does NOT mark the Ask task answered!
+      const askReceipt = await store.pageApply(ADA, {
+        pageId,
+        opId: "ask-editor",
+        ops: [{ key: "a1", op: "ask_peer", recipientIds: [REVIEWER.actorId], instruction: "Add a new section" }],
+      });
+      const askId = askReceipt.results[0]!.askId!;
+      const taskId = askReceipt.results[0]!.taskIds![0]!;
+      const taskBefore = store.getTaskState(pageId, taskId)!;
+      const revCountBefore = store.listRevisions(ADA, pageId).length;
+
+      // Existing `blockId` collision (`same-id`) + existing `rowId` collision (`same-row`)
+      const dupExisting = await store.pageApply(REVIEWER, {
+        pageId,
+        opId: "dup-existing",
+        ops: [
+          {
+            key: "same-id",
+            op: "propose_block",
+            answerFor: { askId, taskId, attemptId: taskBefore.attemptId },
+            block: { type: "paragraph", blockId: "opening", text: "A different section." },
+          },
+          {
+            key: "same-row",
+            op: "propose_block",
+            tableRow: { tableId: "talk-table", rowId: "intro", cells: { cue: "A different cue." } },
+          },
+        ],
+      });
+      expect(dupExisting.ok).toBe(false);
+      expect(dupExisting.results[0]!.status).toBe("rejected");
+      expect(dupExisting.results[0]!.appliedLive).toBe(false);
+      expect(dupExisting.results[1]!.status).toBe("rejected");
+      expect(dupExisting.results[1]!.appliedLive).toBe(false);
+
+      // Existing content preserved, no bogus revision, Ask task still NOT answered!
+      const afterExisting = store.pageRead(ADA, { pageId, includeBlocks: true });
+      const idsAfterExisting = afterExisting.blocks.map((b) => b.blockId);
+      expect(new Set(idsAfterExisting).size).toBe(idsAfterExisting.length);
+      expect((afterExisting.blocks.find((b) => b.blockId === "opening") as ParagraphBlock).text).toBe(
+        "Opening remarks.",
+      );
+      expect(
+        (afterExisting.blocks.find((b) => b.type === "table") as TableBlock).table.rows.intro!.cells.cue!.value,
+      ).toBe("First cue.");
+      expect(store.listRevisions(ADA, pageId).length).toBe(revCountBefore);
+      expect(store.getTaskState(pageId, taskId)!.status).not.toBe("answered");
+
+      // Within-batch duplicate `blockId` (across ops AND inside `draftBlocks`) and within-batch duplicate `rowId`
+      const dupBatch = await store.pageApply(REVIEWER, {
+        pageId,
+        opId: "dup-within-batch",
+        ops: [
+          { key: "b1", op: "propose_block", block: { type: "paragraph", blockId: "fresh-b", text: "First fresh." } },
+          { key: "b2", op: "propose_block", block: { type: "paragraph", blockId: "fresh-b", text: "Dup fresh." } },
+          {
+            key: "d1",
+            op: "propose_block",
+            draftBlocks: [
+              { type: "paragraph", blockId: "intra-dup", text: "One" },
+              { type: "paragraph", blockId: "intra-dup", text: "Two" },
+            ],
+          },
+          { key: "r1", op: "propose_block", tableRow: { tableId: "talk-table", rowId: "row-2", cells: { cue: "Second cue." } } },
+          { key: "r2", op: "propose_block", tableRow: { tableId: "talk-table", rowId: "row-2", cells: { cue: "Dup second cue." } } },
+        ],
+      });
+      expect(dupBatch.ok).toBe(false);
+      expect(dupBatch.results.map((r) => ({ key: r.key, status: r.status, appliedLive: r.appliedLive }))).toEqual([
+        { key: "b1", status: "delivered", appliedLive: true },
+        { key: "b2", status: "rejected", appliedLive: false },
+        { key: "d1", status: "rejected", appliedLive: false },
+        { key: "r1", status: "delivered", appliedLive: true },
+        { key: "r2", status: "rejected", appliedLive: false },
+      ]);
+
+      const afterBatch = store.pageRead(ADA, { pageId, includeBlocks: true });
+      const finalBlockIds = afterBatch.blocks.map((b) => b.blockId);
+      expect(new Set(finalBlockIds).size).toBe(finalBlockIds.length);
+      expect(finalBlockIds).toContain("fresh-b");
+      expect(finalBlockIds).not.toContain("intra-dup");
+      expect((afterBatch.blocks.find((b) => b.blockId === "fresh-b") as ParagraphBlock).text).toBe("First fresh.");
+      const finalRows = (afterBatch.blocks.find((b) => b.type === "table") as TableBlock).table.rows;
+      expect(finalRows["row-2"]!.cells.cue!.value).toBe("Second cue.");
+    }
   });
 });
