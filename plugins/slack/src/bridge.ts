@@ -596,6 +596,44 @@ function summarizeThreadSnippet(text: string, maxLen = 100): string {
   return `${firstLine.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
 }
 
+function doesBoardChannelMatchTeamLink(
+  channel: string | undefined,
+  link: SlackTeamLink,
+): boolean {
+  const cleanChannel = channel?.trim();
+  if (!cleanChannel) return false;
+  const normChannel = cleanChannel.replace(/^#+/, "").toLowerCase();
+  const normLink = link.boardChannel.trim().replace(/^#+/, "").toLowerCase();
+  const normLocalTeam = `team:${link.teamId.trim().toLowerCase()}`;
+  return normChannel === normLink || normChannel === normLocalTeam;
+}
+
+function compareIsoTimestamps(a?: string, b?: string): number {
+  const cleanA = a?.trim() ?? "";
+  const cleanB = b?.trim() ?? "";
+  const msA = Date.parse(cleanA);
+  const msB = Date.parse(cleanB);
+  if (Number.isFinite(msA) && Number.isFinite(msB)) {
+    return msA - msB;
+  }
+  return cleanA.localeCompare(cleanB);
+}
+
+function isReplyBeforeReplayFloor(
+  reply: SlackBoardMessage,
+  index: number,
+  floorIdx: number,
+  binding: SlackThreadBinding,
+): boolean {
+  if (floorIdx !== -1) {
+    return binding.replayFloorExclusive === true ? index <= floorIdx : index < floorIdx;
+  }
+  const floorIso = binding.replayFloorCreatedAt?.trim();
+  if (!floorIso) return false;
+  const cmp = compareIsoTimestamps(reply.createdAt, floorIso);
+  return binding.replayFloorExclusive === true ? cmp <= 0 : cmp < 0;
+}
+
 interface MarkdownTextSegment {
   kind: "text" | "code";
   value: string;
@@ -2337,6 +2375,11 @@ export class SlackChannelBridge {
     link: SlackTeamLink;
     rootMessage?: SlackBoardMessage;
     retryRateLimit?: boolean;
+    replayFloor?: {
+      createdAt?: string;
+      messageId?: string;
+      exclusive?: boolean;
+    };
   }): Promise<SlackThreadBinding | null> {
     const existing = this.findBindingByHq2ThreadId(params.hq2ThreadId);
     if (existing) {
@@ -2376,6 +2419,14 @@ export class SlackChannelBridge {
         return null;
       }
 
+      // Fail-closed cross-channel isolation: never materialize a root belonging to a different channel/team!
+      if (!doesBoardChannelMatchTeamLink(root.channel, params.link)) {
+        this.ctx.log(
+          `Refused to materialize Board thread "${root.id}" from mismatched channel "${root.channel ?? "(unknown)"}" into team "${params.link.teamName}" (${params.link.boardChannel}).`,
+        );
+        return null;
+      }
+
       if (isMessageNonExportable(root)) {
         if (!outboundDeliveries[root.id]) {
           outboundDeliveries[root.id] = {
@@ -2391,6 +2442,16 @@ export class SlackChannelBridge {
         return null;
       }
 
+      const replayFloorPatch: Partial<SlackThreadBinding> = {
+        ...(params.replayFloor?.createdAt
+          ? { replayFloorCreatedAt: params.replayFloor.createdAt }
+          : {}),
+        ...(params.replayFloor?.messageId
+          ? { replayFloorMessageId: params.replayFloor.messageId }
+          : {}),
+        ...(params.replayFloor?.exclusive === true ? { replayFloorExclusive: true } : {}),
+      };
+
       const prevDelivery = outboundDeliveries[root.id];
       if (prevDelivery) {
         if (prevDelivery.status === "delivered" && prevDelivery.slackTs) {
@@ -2402,6 +2463,7 @@ export class SlackChannelBridge {
             teamId: params.link.teamId,
             boardChannel: root.channel || params.link.boardChannel,
             lastSeenReplyTs: prevDelivery.slackTs,
+            ...replayFloorPatch,
             updatedAt: new Date(this.now()).toISOString(),
           };
           threadBindings[bindingKey] = restored;
@@ -2456,6 +2518,7 @@ export class SlackChannelBridge {
           teamId: params.link.teamId,
           boardChannel: root.channel || params.link.boardChannel,
           lastSeenReplyTs: posted.ts,
+          ...replayFloorPatch,
           updatedAt: doneIso,
         };
         threadBindings[bindingKey] = binding;
@@ -2562,6 +2625,11 @@ export class SlackChannelBridge {
         const materialized = await this.materializeBoardThreadRoot({
           hq2ThreadId: threadId,
           link: candidateLink,
+          replayFloor: {
+            createdAt: message.createdAt,
+            messageId: message.id,
+            exclusive: false,
+          },
         });
         if (!materialized) {
           return false;
@@ -2847,6 +2915,23 @@ export class SlackChannelBridge {
               thread.root.by?.name?.trim() ||
               thread.root.by?.profile?.trim() ||
               author;
+            if (!doesBoardChannelMatchTeamLink(thread.root.channel, link)) {
+              errors.push({
+                threadId: thread.root.id,
+                error: `Board thread "${thread.root.id}" belongs to channel "${thread.root.channel ?? "(unknown)"}", which does not match linked channel "${link.boardChannel}".`,
+              });
+              previews.push({
+                threadId: thread.root.id,
+                snippet,
+                author,
+                replyCount: (thread.replies ?? []).length,
+                alreadyBound: false,
+                updatedAt: summary.updatedAt || thread.root.createdAt || undefined,
+                createdAt: thread.root.createdAt || undefined,
+                skippedReason: "channel_mismatch",
+              });
+              continue;
+            }
             const exportableReplyCount = (thread.replies ?? []).filter(
               (r) => !isMessageNonExportable(r),
             ).length;
@@ -2854,7 +2939,35 @@ export class SlackChannelBridge {
             if (isMessageNonExportable(thread.root)) {
               nonExportable = true;
             }
+          } else if (uniqueRequestedIds.length > 0 && !byId.has(summary.id)) {
+            previews.push({
+              threadId: summary.id,
+              snippet,
+              author,
+              replyCount,
+              alreadyBound: false,
+              updatedAt: summary.updatedAt || undefined,
+              createdAt: summary.createdAt || undefined,
+              skippedReason: "not_found",
+            });
+            continue;
           }
+        } else if (!doesBoardChannelMatchTeamLink(summary.channel, link)) {
+          errors.push({
+            threadId: summary.id,
+            error: `Board thread "${summary.id}" belongs to channel "${summary.channel ?? "(unknown)"}", which does not match linked channel "${link.boardChannel}".`,
+          });
+          previews.push({
+            threadId: summary.id,
+            snippet,
+            author,
+            replyCount,
+            alreadyBound: false,
+            updatedAt: summary.updatedAt || undefined,
+            createdAt: summary.createdAt || undefined,
+            skippedReason: "channel_mismatch",
+          });
+          continue;
         }
 
         if (nonExportable) {
@@ -2912,6 +3025,25 @@ export class SlackChannelBridge {
       const rootAuthor =
         root.by?.name?.trim() || root.by?.profile?.trim() || baseAuthor;
 
+      // Strict fail-closed cross-channel check: refuse threads belonging to another Board channel/team!
+      if (!doesBoardChannelMatchTeamLink(root.channel, link)) {
+        errors.push({
+          threadId: root.id,
+          error: `Board thread "${root.id}" belongs to channel "${root.channel ?? "(unknown)"}", which does not match linked channel "${link.boardChannel}".`,
+        });
+        previews.push({
+          threadId: root.id,
+          snippet: rootSnippet,
+          author: rootAuthor,
+          replyCount: (thread.replies ?? []).length,
+          alreadyBound: false,
+          updatedAt: summary.updatedAt || root.createdAt || undefined,
+          createdAt: root.createdAt || undefined,
+          skippedReason: "channel_mismatch",
+        });
+        continue;
+      }
+
       if (isMessageNonExportable(root)) {
         skippedNonExportable++;
         if (!outboundDeliveries[root.id]) {
@@ -2938,7 +3070,50 @@ export class SlackChannelBridge {
         continue;
       }
 
-      // Materialize canonical root under inFlightThreadMaterializations lock with 429 retry
+      // Separate non-exportable replies & compute durable truncation replay floor BEFORE materializing root
+      const sortedReplies = [...(thread.replies ?? [])].sort((a, b) =>
+        compareIsoTimestamps(a.createdAt, b.createdAt),
+      );
+      const nonExportableReplies: SlackBoardMessage[] = [];
+      const exportableReplies: SlackBoardMessage[] = [];
+      for (const reply of sortedReplies) {
+        if (!reply?.id || !reply.text?.trim()) continue;
+        if (isMessageNonExportable(reply)) {
+          nonExportableReplies.push(reply);
+          continue;
+        }
+        if (outboundDeliveries[reply.id]) continue;
+        exportableReplies.push(reply);
+      }
+
+      let repliesToPost = exportableReplies;
+      let omittedCount = 0;
+      let replayFloor:
+        | { createdAt?: string; messageId?: string; exclusive?: boolean }
+        | undefined;
+      if (exportableReplies.length > maxRepliesPerThread) {
+        omittedCount = exportableReplies.length - maxRepliesPerThread;
+        const omittedReplies = exportableReplies.slice(0, omittedCount);
+        repliesToPost =
+          maxRepliesPerThread > 0 ? exportableReplies.slice(-maxRepliesPerThread) : [];
+        if (repliesToPost.length > 0) {
+          const earliestKept = repliesToPost[0]!;
+          replayFloor = {
+            createdAt: earliestKept.createdAt,
+            messageId: earliestKept.id,
+            exclusive: false,
+          };
+        } else if (omittedReplies.length > 0) {
+          const lastOmitted = omittedReplies.at(-1)!;
+          replayFloor = {
+            createdAt: lastOmitted.createdAt,
+            messageId: lastOmitted.id,
+            exclusive: true,
+          };
+        }
+      }
+
+      // Materialize canonical root under inFlightThreadMaterializations lock with atomic replay floor & 429 retry
       const hadBindingBefore = Boolean(this.findBindingByHq2ThreadId(root.id));
       if (!hadBindingBefore) {
         await throttleIfNeeded();
@@ -2948,6 +3123,7 @@ export class SlackChannelBridge {
         link,
         rootMessage: root,
         retryRateLimit: true,
+        replayFloor,
       });
       if (!binding) {
         errors.push({ threadId: root.id, error: "Failed to materialize Board thread root in Slack." });
@@ -2957,59 +3133,38 @@ export class SlackChannelBridge {
         postedMessages++;
       }
 
-      // Separate non-exportable replies & preserve chronological order for exportable replies
-      const sortedReplies = [...(thread.replies ?? [])].sort((a, b) =>
-        (a.createdAt || "").localeCompare(b.createdAt || ""),
-      );
-      const exportableReplies: SlackBoardMessage[] = [];
+      // Ensure durable replay floor is saved even if binding pre-existed without one
+      if (replayFloor && !binding.replayFloorCreatedAt && !binding.replayFloorMessageId) {
+        binding.replayFloorCreatedAt = replayFloor.createdAt;
+        binding.replayFloorMessageId = replayFloor.messageId;
+        if (replayFloor.exclusive) {
+          binding.replayFloorExclusive = true;
+        }
+        binding.updatedAt = new Date(this.now()).toISOString();
+        await this.saveConfig();
+      }
+
+      // Record non-exportable replies as skipped_no_sync (omitted historical replies stay out of outboundDeliveries!)
       let nonExportableDirty = false;
       const nowIso = new Date(this.now()).toISOString();
-      for (const reply of sortedReplies) {
-        if (!reply?.id || !reply.text?.trim()) continue;
-        if (isMessageNonExportable(reply)) {
-          if (!outboundDeliveries[reply.id]) {
-            outboundDeliveries[reply.id] = {
-              hq2MessageId: reply.id,
-              slackChannelId: link.slackChannelId,
-              rootThreadTs: binding.rootThreadTs,
-              status: "skipped_no_sync",
-              updatedAt: nowIso,
-            };
-            nonExportableDirty = true;
-          }
-          continue;
+      for (const reply of nonExportableReplies) {
+        if (!outboundDeliveries[reply.id]) {
+          outboundDeliveries[reply.id] = {
+            hq2MessageId: reply.id,
+            slackChannelId: link.slackChannelId,
+            rootThreadTs: binding.rootThreadTs,
+            status: "skipped_no_sync",
+            updatedAt: nowIso,
+          };
+          nonExportableDirty = true;
         }
-        if (outboundDeliveries[reply.id]) continue;
-        exportableReplies.push(reply);
       }
       if (nonExportableDirty) {
         cfg.outboundDeliveries = trimBoundedRecord(outboundDeliveries, MAX_OUTBOUND_DELIVERIES);
         await this.saveConfig();
       }
 
-      let repliesToPost = exportableReplies;
-      if (exportableReplies.length > maxRepliesPerThread) {
-        const omittedCount = exportableReplies.length - maxRepliesPerThread;
-        const omittedReplies = exportableReplies.slice(0, omittedCount);
-        repliesToPost =
-          maxRepliesPerThread > 0 ? exportableReplies.slice(-maxRepliesPerThread) : [];
-
-        // Mark omitted earlier replies so replayOutboundBoundThreads never back-posts them out of order
-        const omitIso = new Date(this.now()).toISOString();
-        for (const omitted of omittedReplies) {
-          if (!outboundDeliveries[omitted.id]) {
-            outboundDeliveries[omitted.id] = {
-              hq2MessageId: omitted.id,
-              slackChannelId: link.slackChannelId,
-              rootThreadTs: binding.rootThreadTs,
-              status: "skipped_no_sync",
-              updatedAt: omitIso,
-            };
-          }
-        }
-        cfg.outboundDeliveries = trimBoundedRecord(outboundDeliveries, MAX_OUTBOUND_DELIVERIES);
-        await this.saveConfig();
-
+      if (omittedCount > 0) {
         try {
           await throttleIfNeeded();
           const noteText = `_...${omittedCount} earlier ${omittedCount === 1 ? "reply" : "replies"} on Board — showing latest ${repliesToPost.length}_`;
@@ -3165,9 +3320,29 @@ export class SlackChannelBridge {
       try {
         const thread = await this.ctx.boardReadThread(binding.hq2ThreadId);
         if (!thread) continue;
-        const allMsgs: SlackBoardMessage[] = [thread.root, ...(thread.replies ?? [])];
-        for (const msg of allMsgs) {
-          await this.handleOutboundBoardMessage(binding.hq2ThreadId, msg);
+        const hasReplayFloor = Boolean(
+          binding.replayFloorCreatedAt || binding.replayFloorMessageId,
+        );
+        if (hasReplayFloor) {
+          // Root was already materialized/backfilled; replay ONLY replies at or after the durable floor!
+          const sortedReplies = [...(thread.replies ?? [])].sort((a, b) =>
+            compareIsoTimestamps(a.createdAt, b.createdAt),
+          );
+          const floorIdx = binding.replayFloorMessageId
+            ? sortedReplies.findIndex((r) => r.id === binding.replayFloorMessageId)
+            : -1;
+          for (let idx = 0; idx < sortedReplies.length; idx++) {
+            const reply = sortedReplies[idx]!;
+            if (isReplyBeforeReplayFloor(reply, idx, floorIdx, binding)) {
+              continue;
+            }
+            await this.handleOutboundBoardMessage(binding.hq2ThreadId, reply);
+          }
+        } else {
+          const allMsgs: SlackBoardMessage[] = [thread.root, ...(thread.replies ?? [])];
+          for (const msg of allMsgs) {
+            await this.handleOutboundBoardMessage(binding.hq2ThreadId, msg);
+          }
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

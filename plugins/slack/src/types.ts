@@ -221,6 +221,12 @@ export interface SlackThreadBinding {
   teamId: string;
   boardChannel: string;
   lastSeenReplyTs?: string;
+  /** Durable outbound replay floor (ISO timestamp) preventing reconnect replay from dumping pre-materialization or truncated historical replies. */
+  replayFloorCreatedAt?: string;
+  /** Tie-breaker Board message ID at `replayFloorCreatedAt`. */
+  replayFloorMessageId?: string;
+  /** When true (e.g. `maxRepliesPerThread: 0`), `replayFloorMessageId` itself is also excluded from replay. */
+  replayFloorExclusive?: boolean;
   updatedAt: string;
 }
 
@@ -401,7 +407,7 @@ export interface SlackBackfillThreadPreview {
   alreadyBound: boolean;
   updatedAt?: string;
   createdAt?: string;
-  skippedReason?: "already_bound" | "non_exportable" | "not_found";
+  skippedReason?: "already_bound" | "non_exportable" | "not_found" | "channel_mismatch";
 }
 
 export interface SlackBackfillResult {

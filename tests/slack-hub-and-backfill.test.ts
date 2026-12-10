@@ -1618,4 +1618,482 @@ describe("Part 2: On-Demand Pre-Link Thread Materialization & Bounded Backfill",
     expect(postedTexts).toHaveLength(1);
     expect(postedTexts[0]).toContain("Local thread two");
   });
+
+  it("on-demand materialization persists durable replayFloor so reconnect replay never dumps 5 prior historical replies while newer replies still replay", async () => {
+    const linkedAt = "2026-12-10T12:00:00.000Z";
+    const nowMs = Date.parse("2026-12-10T12:20:00.000Z");
+    const secretStore = new MemorySecretStore({
+      botToken: "xoxb-hub-floor1",
+      appToken: "xapp-1-hub-floor1",
+    });
+
+    const triggerReply: SlackBoardMessage = {
+      id: "hist_trigger_6",
+      channel: "hq/core",
+      threadId: "pre_root_5",
+      text: "New live reply #6 after linking",
+      createdAt: "2026-12-10T12:05:00.000Z",
+      by: { name: "neon", profile: "core-neon" },
+    };
+
+    const threads = new Map<string, SlackBoardThread>([
+      [
+        "pre_root_5",
+        {
+          root: {
+            id: "pre_root_5",
+            channel: "hq/core",
+            text: "Old pre-link thread root",
+            createdAt: "2026-12-08T09:00:00.000Z",
+            by: { name: "operator" },
+          },
+          replies: [
+            {
+              id: "hist_1",
+              channel: "hq/core",
+              threadId: "pre_root_5",
+              text: "Historical reply 1",
+              createdAt: "2026-12-08T09:01:00.000Z",
+              by: { name: "neon", profile: "core-neon" },
+            },
+            {
+              id: "hist_2",
+              channel: "hq/core",
+              threadId: "pre_root_5",
+              text: "Historical reply 2",
+              createdAt: "2026-12-08T09:02:00.000Z",
+              by: { name: "astra", profile: "core-astra" },
+            },
+            {
+              id: "hist_3",
+              channel: "hq/core",
+              threadId: "pre_root_5",
+              text: "Historical reply 3",
+              createdAt: "2026-12-09T10:00:00.000Z",
+              by: { name: "fable", profile: "core-fable" },
+            },
+            {
+              id: "hist_4",
+              channel: "hq/core",
+              threadId: "pre_root_5",
+              text: "Historical reply 4",
+              createdAt: "2026-12-09T11:00:00.000Z",
+              by: { name: "neon", profile: "core-neon" },
+            },
+            {
+              id: "hist_5",
+              channel: "hq/core",
+              threadId: "pre_root_5",
+              text: "Historical reply 5 (same timestamp tie before trigger)",
+              createdAt: "2026-12-10T12:05:00.000Z",
+              by: { name: "astra", profile: "core-astra" },
+            },
+            triggerReply,
+          ],
+        },
+      ],
+    ]);
+
+    const posted: Array<{ text: string; thread_ts?: string; ts: string }> = [];
+    let tsSeq = 1;
+    const api = new SlackApiClient({
+      fetchImpl: (async (input: string | URL, init?: RequestInit) => {
+        const method = String(input).split("/").pop() ?? "";
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        if (method === "chat.postMessage") {
+          const ts = `1765372000.${String(tsSeq++).padStart(6, "0")}`;
+          posted.push({
+            text: String(body.text),
+            thread_ts: typeof body.thread_ts === "string" ? body.thread_ts : undefined,
+            ts,
+          });
+          return new Response(JSON.stringify({ ok: true, channel: body.channel, ts }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/f1", messages: [] }), {
+          status: 200,
+        });
+      }) as unknown as typeof fetch,
+    });
+
+    const host = createFakeHost({
+      initialStorage: {
+        "slack:config:v1": {
+          slackUserId: "U_OP_F1",
+          workspaceTeamId: "T_F1",
+          channelMappings: [],
+          digestEnabled: false,
+          activeCards: {},
+          teamLinks: {
+            "t-f1": {
+              teamId: "t-f1",
+              teamName: "core",
+              boardChannel: "hq/core",
+              slackChannelId: "C_F1",
+              identityMode: "hub_only",
+              linkedAt,
+              transport: "local_socket",
+            },
+          },
+        },
+      },
+      threads,
+    });
+
+    const runtime = createSlackPluginRuntime(host.ctx, {
+      secretStore,
+      api,
+      now: () => nowMs,
+      webSocketFactory: (url) => new FakeWebSocket(url),
+    });
+    await runtime.activate();
+    cleanups.push(() => runtime.dispose());
+
+    // 1. Live reply #6 triggers on-demand materialization
+    await runtime.handleEvent({
+      type: "board.message_posted",
+      channel: "hq/core",
+      threadId: "pre_root_5",
+      message: triggerReply,
+    });
+    expect(posted).toHaveLength(2);
+    expect(posted[0]!.thread_ts).toBeUndefined();
+    expect(posted[0]!.text).toContain("Old pre-link thread root");
+    expect(posted[1]!.thread_ts).toBe(posted[0]!.ts);
+    expect(posted[1]!.text).toBe("New live reply #6 after linking");
+
+    // Durable replay floor persisted on threadBinding
+    const binding = runtime.getConfig().threadBindings?.[`C_F1:${posted[0]!.ts}`];
+    expect(binding?.replayFloorCreatedAt).toBe("2026-12-10T12:05:00.000Z");
+    expect(binding?.replayFloorMessageId).toBe("hist_trigger_6");
+
+    // 2. Immediate reconnect replay AND cold-restart replay dump ZERO historical replies (hist_1..hist_5)!
+    await runtime.replayOutboundBoundThreads();
+    expect(posted).toHaveLength(2);
+
+    await runtime.dispose();
+    const restarted = createSlackPluginRuntime(host.ctx, {
+      secretStore,
+      api,
+      now: () => nowMs + 5_000,
+      webSocketFactory: (url) => new FakeWebSocket(url),
+    });
+    await restarted.activate();
+    cleanups.push(() => restarted.dispose());
+    expect(posted).toHaveLength(2);
+
+    // 3. A subsequent brand-new reply #7 added afterward replays cleanly!
+    threads.get("pre_root_5")!.replies.push({
+      id: "live_7",
+      channel: "hq/core",
+      threadId: "pre_root_5",
+      text: "Subsequent newer reply #7",
+      createdAt: "2026-12-10T12:06:00.000Z",
+      by: { name: "fable", profile: "core-fable" },
+    });
+    await restarted.replayOutboundBoundThreads();
+    expect(posted).toHaveLength(3);
+    expect(posted[2]!.thread_ts).toBe(posted[0]!.ts);
+    expect(posted[2]!.text).toBe("Subsequent newer reply #7");
+  });
+
+  it("truncated backfillTeam (maxRepliesPerThread=2 and maxRepliesPerThread=0) uses durable replayFloor without bloating outboundDeliveries and never back-posts omitted replies after eviction", async () => {
+    const linkedAt = "2026-12-10T12:00:00.000Z";
+    const nowMs = Date.parse("2026-12-10T12:30:00.000Z");
+    const secretStore = new MemorySecretStore({
+      botToken: "xoxb-hub-trunc",
+      appToken: "xapp-1-hub-trunc",
+    });
+
+    const makeReplies = (threadId: string, count: number): SlackBoardMessage[] =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: `${threadId}_r${idx + 1}`,
+        channel: "hq/core",
+        threadId,
+        text: `${threadId} reply #${idx + 1}`,
+        createdAt: `2026-12-09T10:${String(idx + 1).padStart(2, "0")}:00.000Z`,
+        by: { name: "neon", profile: "core-neon" },
+      }));
+
+    const threads = new Map<string, SlackBoardThread>([
+      [
+        "t_ten_k2",
+        {
+          root: {
+            id: "t_ten_k2",
+            channel: "hq/core",
+            text: "10-reply thread (keep latest 2)",
+            createdAt: "2026-12-09T10:00:00.000Z",
+            by: { name: "operator" },
+          },
+          replies: makeReplies("t_ten_k2", 10),
+        },
+      ],
+      [
+        "t_ten_k0",
+        {
+          root: {
+            id: "t_ten_k0",
+            channel: "hq/core",
+            text: "10-reply thread (keep latest 0)",
+            createdAt: "2026-12-09T11:00:00.000Z",
+            by: { name: "operator" },
+          },
+          replies: makeReplies("t_ten_k0", 10),
+        },
+      ],
+    ]);
+
+    const posted: Array<{ text: string; thread_ts?: string; ts: string }> = [];
+    let tsSeq = 1;
+    const api = new SlackApiClient({
+      fetchImpl: (async (input: string | URL, init?: RequestInit) => {
+        const method = String(input).split("/").pop() ?? "";
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        if (method === "chat.postMessage") {
+          const ts = `1765373000.${String(tsSeq++).padStart(6, "0")}`;
+          posted.push({
+            text: String(body.text),
+            thread_ts: typeof body.thread_ts === "string" ? body.thread_ts : undefined,
+            ts,
+          });
+          return new Response(JSON.stringify({ ok: true, channel: body.channel, ts }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/trunc", messages: [] }), {
+          status: 200,
+        });
+      }) as unknown as typeof fetch,
+    });
+
+    const host = createFakeHost({
+      initialStorage: {
+        "slack:config:v1": {
+          slackUserId: "U_OP_TR",
+          workspaceTeamId: "T_TR",
+          channelMappings: [],
+          digestEnabled: false,
+          activeCards: {},
+          teamLinks: {
+            "t-tr": {
+              teamId: "t-tr",
+              teamName: "core",
+              boardChannel: "hq/core",
+              slackChannelId: "C_TR",
+              identityMode: "hub_only",
+              linkedAt,
+              transport: "local_socket",
+            },
+          },
+        },
+      },
+      threads,
+    });
+
+    const runtime = createSlackPluginRuntime(host.ctx, {
+      secretStore,
+      api,
+      now: () => nowMs,
+      sleep: async () => {},
+      webSocketFactory: (url) => new FakeWebSocket(url),
+    });
+    await runtime.activate();
+    cleanups.push(() => runtime.dispose());
+
+    // 1. Backfill t_ten_k2 with maxRepliesPerThread: 2 -> root + truncation note + r9 + r10 (4 posts)
+    const bf2 = await runtime.bridge.backfillTeam({
+      teamId: "t-tr",
+      threadIds: ["t_ten_k2"],
+      maxRepliesPerThread: 2,
+      delayMs: 0,
+    });
+    expect(bf2.backfilledThreads).toBe(1);
+    expect(posted).toHaveLength(4);
+    expect(posted[1]!.text).toBe("_...8 earlier replies on Board — showing latest 2_");
+    expect(posted[2]!.text).toBe("t_ten_k2 reply #9");
+    expect(posted[3]!.text).toBe("t_ten_k2 reply #10");
+
+    // Omitted replies r1..r8 MUST NOT bloat outboundDeliveries!
+    for (let i = 1; i <= 8; i++) {
+      expect(runtime.getConfig().outboundDeliveries?.[`t_ten_k2_r${i}`]).toBeUndefined();
+    }
+
+    // 2. Backfill t_ten_k0 with maxRepliesPerThread: 0 -> root + truncation note (2 posts)
+    const bf0 = await runtime.bridge.backfillTeam({
+      teamId: "t-tr",
+      threadIds: ["t_ten_k0"],
+      maxRepliesPerThread: 0,
+      delayMs: 0,
+    });
+    expect(bf0.backfilledThreads).toBe(1);
+    expect(posted).toHaveLength(6);
+    expect(posted[5]!.text).toBe("_...10 earlier replies on Board — showing latest 0_");
+    for (let i = 1; i <= 10; i++) {
+      expect(runtime.getConfig().outboundDeliveries?.[`t_ten_k0_r${i}`]).toBeUndefined();
+    }
+
+    const b2 = Object.values(runtime.getConfig().threadBindings ?? {}).find(
+      (b) => b.hq2ThreadId === "t_ten_k2",
+    )!;
+    const b0 = Object.values(runtime.getConfig().threadBindings ?? {}).find(
+      (b) => b.hq2ThreadId === "t_ten_k0",
+    )!;
+    expect(b2.replayFloorMessageId).toBe("t_ten_k2_r9");
+    expect(b2.replayFloorExclusive).toBeUndefined();
+    expect(b0.replayFloorMessageId).toBe("t_ten_k0_r10");
+    expect(b0.replayFloorExclusive).toBe(true);
+
+    // 3. Simulate outboundDeliveries eviction of roots & omitted entries + cold restart + replayOutboundBoundThreads!
+    delete runtime.getConfig().outboundDeliveries?.["t_ten_k2"];
+    delete runtime.getConfig().outboundDeliveries?.["t_ten_k0"];
+    await host.ctx.storage.set("slack:config:v1", runtime.getConfig());
+    await runtime.dispose();
+
+    const restarted = createSlackPluginRuntime(host.ctx, {
+      secretStore,
+      api,
+      now: () => nowMs + 10_000,
+      sleep: async () => {},
+      webSocketFactory: (url) => new FakeWebSocket(url),
+    });
+    await restarted.activate();
+    cleanups.push(() => restarted.dispose());
+
+    // ZERO omitted replies and ZERO duplicate roots were posted on restart/replay!
+    expect(posted).toHaveLength(6);
+
+    // 4. Add a brand-new reply to EACH thread and replay -> BOTH new replies post cleanly!
+    threads.get("t_ten_k2")!.replies.push({
+      id: "t_ten_k2_r11",
+      channel: "hq/core",
+      threadId: "t_ten_k2",
+      text: "t_ten_k2 brand-new reply #11",
+      createdAt: "2026-12-10T12:35:00.000Z",
+      by: { name: "astra", profile: "core-astra" },
+    });
+    threads.get("t_ten_k0")!.replies.push({
+      id: "t_ten_k0_r11",
+      channel: "hq/core",
+      threadId: "t_ten_k0",
+      text: "t_ten_k0 brand-new reply #11",
+      createdAt: "2026-12-10T12:36:00.000Z",
+      by: { name: "fable", profile: "core-fable" },
+    });
+
+    await restarted.replayOutboundBoundThreads();
+    expect(posted).toHaveLength(8);
+    expect(posted[6]!.text).toBe("t_ten_k2 brand-new reply #11");
+    expect(posted[6]!.thread_ts).toBe(b2.rootThreadTs);
+    expect(posted[7]!.text).toBe("t_ten_k0 brand-new reply #11");
+    expect(posted[7]!.thread_ts).toBe(b0.rootThreadTs);
+  });
+
+  it("backfillTeam({ threadIds }) rejects cross-channel Board threads fail-closed in both dryRun and live mode", async () => {
+    const linkedAt = "2026-12-10T12:00:00.000Z";
+    const secretStore = new MemorySecretStore({
+      botToken: "xoxb-hub-xch",
+      appToken: "xapp-1-hub-xch",
+    });
+
+    const threads = new Map<string, SlackBoardThread>([
+      [
+        "msg_other_channel_1",
+        {
+          root: {
+            id: "msg_other_channel_1",
+            channel: "hq/secret-team",
+            text: "Confidential thread from another team channel",
+            createdAt: "2026-12-09T12:00:00.000Z",
+            by: { name: "operator" },
+          },
+          replies: [
+            {
+              id: "msg_other_reply_1",
+              channel: "hq/secret-team",
+              threadId: "msg_other_channel_1",
+              text: "Confidential reply",
+              createdAt: "2026-12-09T12:01:00.000Z",
+              by: { name: "neon", profile: "secret-neon" },
+            },
+          ],
+        },
+      ],
+    ]);
+
+    const posted: string[] = [];
+    const api = new SlackApiClient({
+      fetchImpl: (async (input: string | URL, init?: RequestInit) => {
+        const method = String(input).split("/").pop() ?? "";
+        if (method === "chat.postMessage") {
+          posted.push(String(init?.body ?? ""));
+          return new Response(JSON.stringify({ ok: true, channel: "C_CORE", ts: "1765374000.000001" }), {
+            status: 200,
+          });
+        }
+        return new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/xch", messages: [] }), {
+          status: 200,
+        });
+      }) as unknown as typeof fetch,
+    });
+
+    const host = createFakeHost({
+      initialStorage: {
+        "slack:config:v1": {
+          slackUserId: "U_OP_XCH",
+          workspaceTeamId: "T_XCH",
+          channelMappings: [],
+          digestEnabled: false,
+          activeCards: {},
+          teamLinks: {
+            "t-core": {
+              teamId: "t-core",
+              teamName: "core",
+              boardChannel: "hq/core",
+              slackChannelId: "C_CORE",
+              identityMode: "hub_only",
+              linkedAt,
+              transport: "local_socket",
+            },
+          },
+        },
+      },
+      threads,
+    });
+
+    const runtime = createSlackPluginRuntime(host.ctx, {
+      secretStore,
+      api,
+      sleep: async () => {},
+      webSocketFactory: (url) => new FakeWebSocket(url),
+    });
+    await runtime.activate();
+    cleanups.push(() => runtime.dispose());
+
+    // 1. dryRun refuses cross-channel thread fail-closed
+    const dryRes = await runtime.bridge.backfillTeam({
+      teamId: "t-core",
+      threadIds: ["msg_other_channel_1"],
+      dryRun: true,
+    });
+    expect(dryRes.backfilledThreads).toBe(0);
+    expect(dryRes.postedMessages).toBe(0);
+    expect(dryRes.threads).toHaveLength(1);
+    expect(dryRes.threads[0]?.skippedReason).toBe("channel_mismatch");
+    expect(dryRes.errors).toHaveLength(1);
+    expect(dryRes.errors[0]?.error).toContain("hq/secret-team");
+    expect(posted).toHaveLength(0);
+
+    // 2. Live backfill refuses cross-channel thread fail-closed with ZERO Slack posts & ZERO bindings!
+    const liveRes = await runtime.bridge.backfillTeam({
+      teamId: "t-core",
+      threadIds: ["msg_other_channel_1"],
+      delayMs: 0,
+    });
+    expect(liveRes.backfilledThreads).toBe(0);
+    expect(liveRes.postedMessages).toBe(0);
+    expect(liveRes.threads[0]?.skippedReason).toBe("channel_mismatch");
+    expect(liveRes.errors).toHaveLength(1);
+    expect(liveRes.errors[0]?.error).toContain("hq/secret-team");
+    expect(posted).toHaveLength(0);
+    expect(Object.keys(runtime.getConfig().threadBindings ?? {})).toHaveLength(0);
+    expect(Object.keys(runtime.getConfig().outboundDeliveries ?? {})).toHaveLength(0);
+  });
 });

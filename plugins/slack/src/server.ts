@@ -312,6 +312,13 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
           teamId: item.teamId,
           boardChannel: item.boardChannel,
           lastSeenReplyTs: typeof item.lastSeenReplyTs === "string" ? item.lastSeenReplyTs : undefined,
+          ...(typeof item.replayFloorCreatedAt === "string"
+            ? { replayFloorCreatedAt: item.replayFloorCreatedAt }
+            : {}),
+          ...(typeof item.replayFloorMessageId === "string"
+            ? { replayFloorMessageId: item.replayFloorMessageId }
+            : {}),
+          ...(item.replayFloorExclusive === true ? { replayFloorExclusive: true } : {}),
           updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : new Date().toISOString(),
         };
       }
@@ -2571,7 +2578,11 @@ export function createSlackPluginRuntime(
             ? " [already bound — skip]"
             : t.skippedReason === "non_exportable"
               ? " [non-exportable — skip]"
-              : "";
+              : t.skippedReason === "channel_mismatch"
+                ? " [channel mismatch — refused]"
+                : t.skippedReason === "not_found"
+                  ? " [not found — skip]"
+                  : "";
           lines.push(
             `  - ${t.threadId}  @${t.author} (${t.replyCount} ${t.replyCount === 1 ? "reply" : "replies"}): ${t.snippet}${statusTag}`,
           );
