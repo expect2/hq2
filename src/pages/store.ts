@@ -5472,18 +5472,39 @@ export class PageAuthorityStore {
   // Ask Task Lifecycles & Attempt Fencing
   // -------------------------------------------------------------------------
 
-  async claimTask(pageId: string, taskId: string, attemptId: string): Promise<PageAskTask> {
+  async claimTask(
+    pageId: string,
+    taskId: string,
+    attemptId: string,
+    claimOwnerId?: string,
+  ): Promise<PageAskTask> {
     return this.withPageLock(pageId, () => {
       const page = this.requirePage(pageId);
       const draft = deepClone(page);
       const task = draft.tasks[taskId];
       if (!task) throw new PageAuthorityError("task_not_found", "Task not found.", 404);
+      // Idempotent recovery: if THIS exact worker instance already owns this live claimed attempt
+      // (e.g. its HTTP claim response was lost in transit), return the live claim cleanly.
+      // Any other worker, cancelled/answered task, or stale attemptId is still fenced with 409.
+      if (
+        task.status === "claimed" &&
+        task.attemptId === attemptId &&
+        claimOwnerId &&
+        task.claimedBy === claimOwnerId
+      ) {
+        return deepClone(task);
+      }
       if (task.status !== "waiting_to_deliver" || task.attemptId !== attemptId) {
         throw new PageAuthorityError("attempt_fenced", "Task is not waiting to deliver under this attempt.", 409);
       }
       const now = this.nowIso();
       task.status = "claimed";
       task.claimedAt = now;
+      if (claimOwnerId) {
+        task.claimedBy = claimOwnerId;
+      } else {
+        delete task.claimedBy;
+      }
       task.heartbeatAt = now;
       task.disconnected = false;
       task.endedWithoutAnswer = false;
@@ -5631,6 +5652,7 @@ export class PageAuthorityStore {
       task.attemptId = freshAttemptId;
       task.attemptNumber += 1;
       task.status = "waiting_to_deliver";
+      task.claimedBy = undefined;
       task.disconnected = false;
       task.endedWithoutAnswer = false;
       task.failureReason = undefined;

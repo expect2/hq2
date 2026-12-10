@@ -665,12 +665,12 @@ export class Hq2Daemon {
           { pageId, taskId },
           () => this.pageStore.getTaskState(pageId, taskId),
         ),
-      claimTask: (pageId, taskId, attemptId) =>
+      claimTask: (pageId, taskId, attemptId, claimOwnerId) =>
         this.dispatchPageAuthority<PageAskTask>(
           "page.claimTask",
           null,
-          { pageId, taskId, attemptId },
-          () => this.pageStore.claimTask(pageId, taskId, attemptId),
+          { pageId, taskId, attemptId, ...(claimOwnerId ? { claimOwnerId } : {}) },
+          () => this.pageStore.claimTask(pageId, taskId, attemptId, claimOwnerId),
         ),
       recordTaskDisconnected: (pageId, taskId) =>
         this.dispatchPageAuthority<PageAskTask>(
@@ -2254,6 +2254,7 @@ export class Hq2Daemon {
     await runStep("mcpServer.close", () => this.mcpServer.close());
     this.unsubPageDispatchIntents?.();
     this.unsubPageDispatchIntents = null;
+    this.pageAskBridge.dispose();
     this.clearExternalPageEventsRetryTimer();
     this.externalPageEventsAbort?.abort();
     this.externalPageEventsAbort = null;

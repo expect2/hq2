@@ -1,5 +1,8 @@
+import { randomUUID } from "node:crypto";
 import type { AskDispatchContext } from "./store.js";
 import type { PageAskTask, PostCommitDispatchIntent } from "./types.js";
+
+const CLAIM_RETRY_BACKOFFS_MS = [150, 300, 600, 1200, 2000] as const;
 
 export interface AskBridgeSessionInfo {
   id: string;
@@ -22,7 +25,12 @@ export interface PageAskBridgeDeps {
   getSessionById: (sessionId: string) => AskBridgeSessionInfo | null;
   getAskDispatchContext: (pageId: string, askId: string) => Promise<AskDispatchContext | null>;
   getTaskState?: (pageId: string, taskId: string) => Promise<PageAskTask | null>;
-  claimTask: (pageId: string, taskId: string, attemptId: string) => Promise<PageAskTask>;
+  claimTask: (
+    pageId: string,
+    taskId: string,
+    attemptId: string,
+    claimOwnerId?: string,
+  ) => Promise<PageAskTask>;
   recordTaskDisconnected: (pageId: string, taskId: string) => Promise<PageAskTask>;
   markTaskEndedWithoutAnswer: (
     pageId: string,
@@ -101,12 +109,31 @@ export function buildPageAskWakePrompt(
  * with zero Board leakage.
  */
 export class PageAskBridge {
+  private readonly claimOwnerId = `bridge_${randomUUID().slice(0, 12)}`;
   private readonly seenAttempts = new Set<string>();
+  private readonly claimRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly queuedBySession = new Map<string, PostCommitDispatchIntent[]>();
   private readonly activeBySession = new Map<string, ActiveClaimedAsk[]>();
   private readonly sessionChains = new Map<string, Promise<void>>();
+  private disposed = false;
 
   constructor(private readonly deps: PageAskBridgeDeps) {}
+
+  dispose(): void {
+    this.disposed = true;
+    for (const timer of this.claimRetryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.claimRetryTimers.clear();
+  }
+
+  private clearClaimRetryTimer(attemptKey: string): void {
+    const existing = this.claimRetryTimers.get(attemptKey);
+    if (existing) {
+      clearTimeout(existing);
+      this.claimRetryTimers.delete(attemptKey);
+    }
+  }
 
   /** Serializes all state transitions for a given sessionId on a single FIFO promise chain. */
   private enqueueSessionOp(sessionId: string, fn: () => Promise<void>): Promise<void> {
@@ -127,9 +154,14 @@ export class PageAskBridge {
     }
   }
 
-  private async dispatchSingleIntent(intent: PostCommitDispatchIntent): Promise<void> {
+  private async dispatchSingleIntent(
+    intent: PostCommitDispatchIntent,
+    retryCount = 0,
+  ): Promise<void> {
+    if (this.disposed) return;
     const attemptKey = `${intent.taskId}:${intent.attemptId}`;
     if (this.seenAttempts.has(attemptKey)) return;
+    this.clearClaimRetryTimer(attemptKey);
     this.seenAttempts.add(attemptKey);
 
     const initialSession = this.deps.findSessionForRecipient(
@@ -188,7 +220,7 @@ export class PageAskBridge {
         return;
       }
 
-      await this.deliverNowUnlocked(session, intent);
+      await this.deliverNowUnlocked(session, intent, retryCount);
     });
   }
 
@@ -220,17 +252,16 @@ export class PageAskBridge {
   private async deliverNowUnlocked(
     session: AskBridgeSessionInfo,
     intent: PostCommitDispatchIntent,
+    retryCount = 0,
   ): Promise<void> {
-    // Claim strictly under the authority page lock (`waiting_to_deliver` + matching `attemptId`);
-    // this works on any private page without operator membership and prevents delayed dispatches
-    // from reopening a cancelled, answered, or failed Ask.
+    // Claim strictly under the authority page lock (`waiting_to_deliver` + matching `attemptId`,
+    // or idempotent re-verification when THIS exact bridge instance owns the live claimed lease
+    // after a lost HTTP claim response). Other workers, cancelled tasks, or stale attempts are fenced.
     const attemptKey = `${intent.taskId}:${intent.attemptId}`;
     try {
-      await this.deps.claimTask(intent.pageId, intent.taskId, intent.attemptId);
+      await this.deps.claimTask(intent.pageId, intent.taskId, intent.attemptId, this.claimOwnerId);
+      this.clearClaimRetryTimer(attemptKey);
     } catch (err) {
-      // Transient authority/transport failures (e.g. HTTP 503 authority_busy or network errors)
-      // leave the task in `waiting_to_deliver`; clear `seenAttempts` so a subsequent SSE replay
-      // or retry can claim and wake the agent cleanly once the authority recovers.
       const status =
         (err as { status?: number; statusCode?: number } | null)?.status ??
         (err as { statusCode?: number } | null)?.statusCode;
@@ -239,6 +270,7 @@ export class PageAskBridge {
         status === 404 ||
         status === 409 ||
         status === 403 ||
+        code === "attempt_fenced" ||
         code === "task_not_found" ||
         code === "page_not_found" ||
         code === "task_not_claimable" ||
@@ -246,6 +278,37 @@ export class PageAskBridge {
         code === "forbidden";
       if (!isTerminalClaimReject) {
         this.seenAttempts.delete(attemptKey);
+        if (!this.disposed && retryCount < CLAIM_RETRY_BACKOFFS_MS.length) {
+          if (!this.claimRetryTimers.has(attemptKey)) {
+            const delayMs = CLAIM_RETRY_BACKOFFS_MS[retryCount]!;
+            const timer = setTimeout(() => {
+              this.claimRetryTimers.delete(attemptKey);
+              if (this.disposed) return;
+              void this.dispatchSingleIntent(intent, retryCount + 1).catch(() => {});
+            }, delayMs);
+            timer.unref?.();
+            this.claimRetryTimers.set(attemptKey, timer);
+          }
+        } else if (!this.disposed) {
+          // Retries exhausted: if the authority actually committed our claim before the reply dropped,
+          // surface an explicit retryable failure instead of leaving the task silently stuck in `claimed`.
+          const latest = this.deps.getTaskState
+            ? await this.deps.getTaskState(intent.pageId, intent.taskId).catch(() => null)
+            : null;
+          if (
+            latest &&
+            latest.status === "claimed" &&
+            latest.attemptId === intent.attemptId &&
+            latest.claimedBy === this.claimOwnerId
+          ) {
+            await this.safeMarkFailed(
+              intent.pageId,
+              intent.taskId,
+              intent.attemptId,
+              "Lost claim confirmation before agent wake; retry Ask.",
+            );
+          }
+        }
       }
       this.deps.log?.(
         "warn",

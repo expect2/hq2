@@ -407,6 +407,8 @@ export interface PageAskTask {
   createdAt: string;
   updatedAt: string;
   claimedAt?: string;
+  /** Unique lease owner token for the active `PageAskBridge` instance that claimed this attempt. */
+  claimedBy?: string;
   heartbeatAt?: string;
   disconnected?: boolean;
   endedWithoutAnswer?: boolean;

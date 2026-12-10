@@ -2065,4 +2065,150 @@ describe("Living Pages Slice 3 — E2E Two-Human / Two-Harness Pilot Gates", () 
     expect(recovery.wakes).toBe(1);
     expect(recovery.status).toBe("claimed");
   });
+
+  it("A85@2 regression — bounded claim retry recovers on healthy SSE stream & lost claim reply while fencing foreign workers and cancelled attempts", async () => {
+    const home = mkdtempSync(join(tmpdir(), "hq2-a85-v2-"));
+    tempDirs.push(home);
+    const store = new PageAuthorityStore({ dataDir: join(home, "pages") });
+    const ada: PageActor = { actorId: "human:ada", kind: "human", handle: "ada" };
+    const page = await store.createPrivatePage(ada, { workspaceId: "w", title: "Lease fencing" });
+    await store.admitAgent(ada, page.pageId, {
+      actorId: "agent:review",
+      handle: "review",
+      harness: "claude",
+      supportsIsolation: true,
+      isolatedSessionId: "sess-review",
+    });
+
+    // 1. Direct store lease-owner fencing check: same owner re-verifies; foreign owner & cancelled attempt throw 409
+    const ask1 = await store.pageApply(ada, {
+      pageId: page.pageId,
+      opId: "a85-v2-lease-ask-1",
+      ops: [
+        {
+          key: "k1",
+          op: "ask_peer",
+          recipientIds: ["agent:review"],
+          instruction: "Check lease ownership.",
+        },
+      ],
+    });
+    const t1 = ask1.dispatchIntents[0]!;
+    const claimed1 = await store.claimTask(page.pageId, t1.taskId, t1.attemptId, "bridge_owner_a");
+    expect(claimed1.status).toBe("claimed");
+    expect(claimed1.claimedBy).toBe("bridge_owner_a");
+    // Same owner re-claiming after lost reply succeeds idempotently
+    const sameOwnerReclaim = await store.claimTask(page.pageId, t1.taskId, t1.attemptId, "bridge_owner_a");
+    expect(sameOwnerReclaim.status).toBe("claimed");
+    // Different worker is fenced with 409
+    await expect(
+      store.claimTask(page.pageId, t1.taskId, t1.attemptId, "bridge_owner_b"),
+    ).rejects.toThrow(/waiting to deliver/i);
+    // Cancelled attempt is fenced with 409 even for same owner
+    await store.cancelTask(ada, page.pageId, t1.taskId);
+    await expect(
+      store.claimTask(page.pageId, t1.taskId, t1.attemptId, "bridge_owner_a"),
+    ).rejects.toThrow(/waiting to deliver/i);
+
+    // 2. Healthy-SSE 503 self-recovery + lost claim-reply self-recovery (zero SSE drop required)
+    const runMode = async (mode: "refuse-before-claim" | "lose-claim-reply") => {
+      const mHome = mkdtempSync(join(tmpdir(), `hq2-a85-v2-${mode}-`));
+      tempDirs.push(mHome);
+      const mStore = new PageAuthorityStore({ dataDir: join(mHome, "pages") });
+      const mServer = new PageAuthorityServer({ store: mStore });
+      const mDaemon = new Hq2Daemon({
+        hq2Home: mHome,
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 250,
+      });
+      const fetchReal = globalThis.fetch;
+      let claims = 0;
+      let wakes = 0;
+      let lostOnce = false;
+      const origClaim = mStore.claimTask.bind(mStore);
+      mStore.claimTask = (...args) => {
+        claims += 1;
+        if (mode === "refuse-before-claim" && claims === 1) {
+          throw new PageAuthorityError("authority_busy", "Temporary authority refusal", 503);
+        }
+        return origClaim(...args);
+      };
+      if (mode === "lose-claim-reply") {
+        globalThis.fetch = (async (request: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          const resp = await fetchReal(request, init);
+          if (
+            !lostOnce &&
+            resp.ok &&
+            String(request).endsWith("/api/service/rpc") &&
+            typeof init?.body === "string" &&
+            (JSON.parse(init.body) as { method?: string }).method === "page.claimTask"
+          ) {
+            await resp.arrayBuffer();
+            lostOnce = true;
+            throw new TypeError("Simulated lost claim response");
+          }
+          return resp;
+        }) as typeof fetch;
+      }
+      try {
+        const { url } = await mServer.start();
+        const mPage = await mStore.createPrivatePage(ada, { workspaceId: "w", title: mode });
+        await mStore.admitAgent(ada, mPage.pageId, {
+          actorId: "agent:review",
+          handle: "review",
+          harness: "claude",
+          supportsIsolation: true,
+          isolatedSessionId: "sess-review",
+        });
+        (mDaemon as unknown as { state: { sessions: unknown[] } }).state.sessions.push({
+          id: "sess-review",
+          name: "review",
+          boardProfile: "review",
+          host: "local",
+          kind: "agent",
+          harness: "claude",
+          settings: {},
+          cwd: mHome,
+          desiredState: "running",
+          status: "completed",
+          runtimeMode: "protocol",
+          attachedClients: 0,
+          queuedWakeups: [],
+        });
+        (mDaemon as unknown as { sendInputToSession: () => Promise<unknown> }).sendInputToSession = async () => {
+          wakes += 1;
+          return { delivered: true, steered: false, queued: false };
+        };
+        await mDaemon.start({ listenSocket: false });
+        const redeemUrl = mServer.mintBrowserRedeemUrl(ada, mPage.pageId)!;
+        const auth = await fetch(redeemUrl, { redirect: "manual" });
+        const cookie = auth.headers.get("set-cookie")!.split(";")[0]!;
+        const askRes = await fetch(`${url}/api/pages/${mPage.pageId}/asks`, {
+          method: "POST",
+          headers: { Origin: url, Cookie: cookie, "content-type": "application/json" },
+          body: JSON.stringify({ recipientIds: ["agent:review"], instruction: "Verify recovery." }),
+        });
+        expect(askRes.status).toBe(201);
+        const receipt = (await askRes.json()) as { dispatchIntents: Array<{ taskId: string }> };
+        const taskId = receipt.dispatchIntents[0]!.taskId;
+
+        const deadline = Date.now() + 5000;
+        while (wakes < 1 && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        expect(claims).toBe(2);
+        expect(wakes).toBe(1);
+        expect(mStore.getTaskState(mPage.pageId, taskId)?.status).toBe("claimed");
+      } finally {
+        globalThis.fetch = fetchReal;
+        await mDaemon.shutdown({ stopSessions: false });
+        await mServer.close();
+      }
+    };
+
+    await runMode("refuse-before-claim");
+    await runMode("lose-claim-reply");
+  });
 });

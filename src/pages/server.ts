@@ -1302,6 +1302,7 @@ export class PageAuthorityServer {
           String(p.pageId ?? ""),
           String(p.taskId ?? ""),
           String(p.attemptId ?? ""),
+          typeof p.claimOwnerId === "string" && p.claimOwnerId.trim() ? p.claimOwnerId.trim() : undefined,
         );
       case "page.heartbeatTask":
         return this.store.heartbeatTask(
