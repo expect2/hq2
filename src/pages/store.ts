@@ -4606,6 +4606,7 @@ export class PageAuthorityStore {
         mutated: false,
         changedBlockIds: new Set<string>(),
         batchClaimedBlockIds: new Set<string>(),
+        batchClaimedTableIds: new Set<string>(),
         batchClaimedRowIds: new Map<string, Set<string>>(),
       };
 
@@ -5090,6 +5091,15 @@ export class PageAuthorityStore {
     if (!op.blockId) {
       return { key: op.key, op: op.op, status: "rejected", reason: "propose_edit requires blockId or tableId+cells." };
     }
+    if (typeof op.proposedText !== "string") {
+      return {
+        key: op.key,
+        op: op.op,
+        status: "rejected",
+        appliedLive: false,
+        reason: "propose_edit on a block requires a string proposedText (pass an empty string explicitly to clear text).",
+      };
+    }
     const targetBlock = page.blocks.find((b) => b.blockId === op.blockId);
     if (!targetBlock) {
       return {
@@ -5212,12 +5222,18 @@ export class PageAuthorityStore {
       mutated: boolean;
       changedBlockIds: Set<string>;
       batchClaimedBlockIds: Set<string>;
+      batchClaimedTableIds: Set<string>;
       batchClaimedRowIds: Map<string, Set<string>>;
     },
   ): PageApplyItemResult {
     const forceProposal = op.forceProposal === true;
     const isHumanActor = actor.kind === "human";
     const existingBlockIds = new Set(page.blocks.map((b) => b.blockId));
+    const existingTableIds = new Set(
+      page.blocks
+        .filter((b): b is TableBlock => b.type === "table")
+        .map((b) => b.table.tableId),
+    );
 
     if (op.tableRow) {
       const tableBlock = page.blocks.find(
@@ -5372,23 +5388,47 @@ export class PageAuthorityStore {
 
     if (Array.isArray(op.draftBlocks) && op.draftBlocks.length > 0) {
       const localBlockIds = new Set<string>();
+      const localTableIds = new Set<string>();
       for (const rawBlock of op.draftBlocks) {
         const explicitId = typeof rawBlock.blockId === "string" ? rawBlock.blockId.trim() : "";
-        if (!explicitId) continue;
-        if (
-          existingBlockIds.has(explicitId) ||
-          liveMutationState.batchClaimedBlockIds.has(explicitId) ||
-          localBlockIds.has(explicitId)
-        ) {
-          return {
-            key: op.key,
-            op: op.op,
-            status: "rejected",
-            appliedLive: false,
-            reason: `Block "${explicitId}" already exists. Use propose_edit to modify an existing block or choose a unique blockId.`,
-          };
+        if (explicitId) {
+          if (
+            existingBlockIds.has(explicitId) ||
+            liveMutationState.batchClaimedBlockIds.has(explicitId) ||
+            localBlockIds.has(explicitId)
+          ) {
+            return {
+              key: op.key,
+              op: op.op,
+              status: "rejected",
+              appliedLive: false,
+              reason: `Block "${explicitId}" already exists. Use propose_edit to modify an existing block or choose a unique blockId.`,
+            };
+          }
+          localBlockIds.add(explicitId);
         }
-        localBlockIds.add(explicitId);
+        if (rawBlock.type === "table") {
+          const explicitTableId =
+            typeof (rawBlock as { table?: { tableId?: unknown } }).table?.tableId === "string"
+              ? String((rawBlock as { table?: { tableId?: string } }).table?.tableId).trim()
+              : "";
+          if (explicitTableId) {
+            if (
+              existingTableIds.has(explicitTableId) ||
+              liveMutationState.batchClaimedTableIds.has(explicitTableId) ||
+              localTableIds.has(explicitTableId)
+            ) {
+              return {
+                key: op.key,
+                op: op.op,
+                status: "rejected",
+                appliedLive: false,
+                reason: `Table "${explicitTableId}" already exists on this page. Choose a unique tableId.`,
+              };
+            }
+            localTableIds.add(explicitTableId);
+          }
+        }
       }
 
       const normalized = op.draftBlocks.map((b) =>
@@ -5396,6 +5436,11 @@ export class PageAuthorityStore {
       );
       const blockIds = normalized.map((b) => b.blockId);
       for (const bid of blockIds) liveMutationState.batchClaimedBlockIds.add(bid);
+      for (const nb of normalized) {
+        if (nb.type === "table") {
+          liveMutationState.batchClaimedTableIds.add(nb.table.tableId);
+        }
+      }
 
       if (!forceProposal) {
         if (op.afterBlockId === null) {
@@ -5501,10 +5546,31 @@ export class PageAuthorityStore {
         reason: `Block "${explicitBlockId}" already exists. Use propose_edit to modify an existing block or choose a unique blockId.`,
       };
     }
+    if (op.block.type === "table") {
+      const explicitTableId =
+        typeof (op.block as { table?: { tableId?: unknown } }).table?.tableId === "string"
+          ? String((op.block as { table?: { tableId?: string } }).table?.tableId).trim()
+          : "";
+      if (
+        explicitTableId &&
+        (existingTableIds.has(explicitTableId) || liveMutationState.batchClaimedTableIds.has(explicitTableId))
+      ) {
+        return {
+          key: op.key,
+          op: op.op,
+          status: "rejected",
+          appliedLive: false,
+          reason: `Table "${explicitTableId}" already exists on this page. Choose a unique tableId.`,
+        };
+      }
+    }
     const normalizedBlock = normalizeNewBlock(op.block, actor.actorId, now, {
       humanTouched: isHumanActor,
     });
     liveMutationState.batchClaimedBlockIds.add(normalizedBlock.blockId);
+    if (normalizedBlock.type === "table") {
+      liveMutationState.batchClaimedTableIds.add(normalizedBlock.table.tableId);
+    }
     if (!forceProposal) {
       if (op.afterBlockId === null) {
         page.blocks.unshift(normalizedBlock);
@@ -6192,6 +6258,34 @@ export class PageAuthorityStore {
           params.insertAfterBlockId !== undefined ? params.insertAfterBlockId : proposal.afterBlockId;
         const blk = deepClone(proposal.proposedBlock);
         repairBlockTableCells(blk);
+        const liveBlockIds = new Set(draft.blocks.map((b) => b.blockId));
+        const liveTableIds = new Set(
+          draft.blocks
+            .filter((b): b is TableBlock => b.type === "table")
+            .map((b) => b.table.tableId),
+        );
+        if (liveBlockIds.has(blk.blockId)) {
+          return {
+            ok: false,
+            status: "conflict",
+            proposalId: proposal.proposalId,
+            decisionOpId: params.decisionOpId,
+            deduplicated: false,
+            message: `Cannot keep proposal: block "${blk.blockId}" already exists on the live page.`,
+            seq: draft.seq,
+          };
+        }
+        if (blk.type === "table" && liveTableIds.has(blk.table.tableId)) {
+          return {
+            ok: false,
+            status: "conflict",
+            proposalId: proposal.proposalId,
+            decisionOpId: params.decisionOpId,
+            deduplicated: false,
+            message: `Cannot keep proposal: table "${blk.table.tableId}" already exists on the live page.`,
+            seq: draft.seq,
+          };
+        }
         blk.updatedAt = now;
         if (blk.humanTouched === undefined) {
           blk.humanTouched = proposal.authorKind === "human";
@@ -6233,6 +6327,42 @@ export class PageAuthorityStore {
         const insertAfter =
           params.insertAfterBlockId !== undefined ? params.insertAfterBlockId : proposal.afterBlockId;
         const clones = deepClone(proposal.draftBlocks);
+        const liveBlockIds = new Set(draft.blocks.map((b) => b.blockId));
+        const liveTableIds = new Set(
+          draft.blocks
+            .filter((b): b is TableBlock => b.type === "table")
+            .map((b) => b.table.tableId),
+        );
+        const seenDraftBlockIds = new Set<string>();
+        const seenDraftTableIds = new Set<string>();
+        for (const blk of clones) {
+          if (liveBlockIds.has(blk.blockId) || seenDraftBlockIds.has(blk.blockId)) {
+            return {
+              ok: false,
+              status: "conflict",
+              proposalId: proposal.proposalId,
+              decisionOpId: params.decisionOpId,
+              deduplicated: false,
+              message: `Cannot keep draft section: block "${blk.blockId}" already exists on the live page.`,
+              seq: draft.seq,
+            };
+          }
+          seenDraftBlockIds.add(blk.blockId);
+          if (blk.type === "table") {
+            if (liveTableIds.has(blk.table.tableId) || seenDraftTableIds.has(blk.table.tableId)) {
+              return {
+                ok: false,
+                status: "conflict",
+                proposalId: proposal.proposalId,
+                decisionOpId: params.decisionOpId,
+                deduplicated: false,
+                message: `Cannot keep draft section: table "${blk.table.tableId}" already exists on the live page.`,
+                seq: draft.seq,
+              };
+            }
+            seenDraftTableIds.add(blk.table.tableId);
+          }
+        }
         for (const blk of clones) {
           repairBlockTableCells(blk);
           if (blk.humanTouched === undefined) {
@@ -6274,38 +6404,47 @@ export class PageAuthorityStore {
           };
         }
         const rid = proposal.proposedRow.rowId;
-        if (!tableBlock.table.rows[rid]) {
-          const cells: Record<string, TableCell> = {};
-          for (const [cid, val] of Object.entries(proposal.proposedRow.cells)) {
-            cells[cid] = {
-              value: repairWrappedTableCellValue(val).value,
-              version: 1,
-              updatedAt: now,
-              updatedBy: proposal.authorId,
-              humanTouched: proposal.authorKind === "human",
-            };
-          }
-          tableBlock.table.rows[rid] = {
-            rowId: rid,
-            cells,
-            createdAt: now,
-            createdBy: proposal.authorId,
+        if (tableBlock.table.rows[rid]) {
+          return {
+            ok: false,
+            status: "conflict",
+            proposalId: proposal.proposalId,
+            decisionOpId: params.decisionOpId,
+            deduplicated: false,
+            message: `Cannot keep row proposal: row "${rid}" already exists in table "${proposal.tableId}".`,
+            seq: draft.seq,
+          };
+        }
+        const cells: Record<string, TableCell> = {};
+        for (const [cid, val] of Object.entries(proposal.proposedRow.cells)) {
+          cells[cid] = {
+            value: repairWrappedTableCellValue(val).value,
+            version: 1,
             updatedAt: now,
             updatedBy: proposal.authorId,
+            humanTouched: proposal.authorKind === "human",
           };
-          if (proposal.proposedRow.afterRowId === null) {
-            tableBlock.table.rowOrder.unshift(rid);
-          } else if (typeof proposal.proposedRow.afterRowId === "string") {
-            const idx = tableBlock.table.rowOrder.indexOf(proposal.proposedRow.afterRowId);
-            if (idx >= 0) tableBlock.table.rowOrder.splice(idx + 1, 0, rid);
-            else tableBlock.table.rowOrder.push(rid);
-          } else {
-            tableBlock.table.rowOrder.push(rid);
-          }
-          tableBlock.version += 1;
-          tableBlock.updatedAt = now;
-          tableBlock.updatedBy = proposal.authorId;
         }
+        tableBlock.table.rows[rid] = {
+          rowId: rid,
+          cells,
+          createdAt: now,
+          createdBy: proposal.authorId,
+          updatedAt: now,
+          updatedBy: proposal.authorId,
+        };
+        if (proposal.proposedRow.afterRowId === null) {
+          tableBlock.table.rowOrder.unshift(rid);
+        } else if (typeof proposal.proposedRow.afterRowId === "string") {
+          const idx = tableBlock.table.rowOrder.indexOf(proposal.proposedRow.afterRowId);
+          if (idx >= 0) tableBlock.table.rowOrder.splice(idx + 1, 0, rid);
+          else tableBlock.table.rowOrder.push(rid);
+        } else {
+          tableBlock.table.rowOrder.push(rid);
+        }
+        tableBlock.version += 1;
+        tableBlock.updatedAt = now;
+        tableBlock.updatedBy = proposal.authorId;
         appliedAny = true;
       } else if (proposal.kind === "table_cells" && proposal.tableId && proposal.tableCellItems) {
         const tableBlock = draft.blocks.find(

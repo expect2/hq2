@@ -1440,4 +1440,176 @@ describe("Living Pages: Direct-to-Canvas Drafting, Durable Stewardship & Table R
       expect(finalRows["row-2"]!.cells.cue!.value).toBe("Second cue.");
     }
   });
+
+  it("7. A87@4 regressions: strict proposedText validation (preserving explicit empty-string clear), page-wide tableId uniqueness, and Keep-time ID collision refusal", async () => {
+    const dir = makeTempDir("hq2-a87v4-");
+    const store = new PageAuthorityStore({ dataDir: dir });
+    const EDITOR: PageActor = { ...WRITER, actorId: "agent:editor", handle: "editor" };
+    store.setStandingTeamAdmission({
+      teamId: "writers",
+      workspaceId: "default",
+      designatedHumanOwner: ADA,
+      humanMembers: [{ ...ADA, role: "editor" }],
+      agents: [
+        { ...WRITER, harness: "codex", supportsIsolation: true },
+        { ...EDITOR, harness: "codex", supportsIsolation: true },
+      ],
+      grantedBy: ADA.actorId,
+      grantedAt: new Date().toISOString(),
+    });
+
+    const mkTable = (blockId: string, tableId: string) =>
+      ({
+        type: "table" as const,
+        blockId,
+        table: {
+          tableId,
+          columns: [{ colId: "cue", name: "Cue", type: "text" as const }],
+          rowOrder: ["opening"],
+          rows: { opening: { cells: { cue: "Set the scene." } } },
+        },
+      }) as unknown as Parameters<typeof store.pageApply>[1]["ops"][number] extends { block?: infer B } ? NonNullable<B> : never;
+
+    const seed = await store.pageApply(WRITER, {
+      threadBinding: {
+        workspaceId: "default",
+        source: "hq/writers",
+        teamId: "writers",
+        threadId: "a87v4-thread",
+        threadTitle: "A87v4 check",
+      },
+      opId: "seed",
+      ops: [
+        {
+          key: "seed",
+          op: "propose_block",
+          draftBlocks: [
+            { type: "paragraph", blockId: "intro", text: "Opening sentence." },
+            mkTable("outline", "talk"),
+          ],
+        },
+      ],
+    });
+    const pageId = seed.pageId;
+
+    // 1. Missing or non-string proposedText is rejected without erasing text; explicit "" clears intentionally
+    const missingRes = await store.pageApply(EDITOR, {
+      pageId,
+      opId: "missing-text",
+      ops: [{ key: "e1", op: "propose_edit", blockId: "intro", expectedVersion: 1 } as never],
+    });
+    expect(missingRes.results[0]!.status).toBe("rejected");
+    expect((store.pageRead(ADA, { pageId }).blocks.find((b) => b.blockId === "intro") as ParagraphBlock).text).toBe(
+      "Opening sentence.",
+    );
+
+    const clearRes = await store.pageApply(EDITOR, {
+      pageId,
+      opId: "explicit-clear",
+      ops: [{ key: "e2", op: "propose_edit", blockId: "intro", expectedVersion: 1, proposedText: "" }],
+    });
+    expect(clearRes.results[0]!.status).toBe("delivered");
+    expect(clearRes.results[0]!.appliedLive).toBe(true);
+    expect((store.pageRead(ADA, { pageId }).blocks.find((b) => b.blockId === "intro") as ParagraphBlock).text).toBe("");
+
+    // 2. Page-wide tableId uniqueness (against live table AND within a single batch)
+    const dupLiveTable = await store.pageApply(EDITOR, {
+      pageId,
+      opId: "dup-live-table",
+      ops: [{ key: "t1", op: "propose_block", block: mkTable("closing-table", "talk") }],
+    });
+    expect(dupLiveTable.results[0]!.status).toBe("rejected");
+    expect(dupLiveTable.results[0]!.appliedLive).toBe(false);
+
+    const dupBatchTables = await store.pageApply(EDITOR, {
+      pageId,
+      opId: "dup-batch-tables",
+      ops: [
+        { key: "t1", op: "propose_block", block: mkTable("tbl-b1", "batch-tbl") },
+        { key: "t2", op: "propose_block", block: mkTable("tbl-b2", "batch-tbl") },
+      ],
+    });
+    expect(dupBatchTables.results[0]!.status).toBe("delivered");
+    expect(dupBatchTables.results[1]!.status).toBe("rejected");
+
+    // 3. Keep-time collision refusal for block_proposal, draft_section, table_row, and tableId
+    const stagedBlock = await store.pageApply(WRITER, {
+      pageId,
+      opId: "staged-block",
+      ops: [{ key: "s1", op: "propose_block", forceProposal: true, block: { type: "paragraph", blockId: "closing", text: "Staged closing." } }],
+    });
+    const stagedSection = await store.pageApply(WRITER, {
+      pageId,
+      opId: "staged-section",
+      ops: [
+        {
+          key: "s2",
+          op: "propose_block",
+          forceProposal: true,
+          draftBlocks: [
+            { type: "paragraph", blockId: "sec-closing", text: "Staged section." },
+            { type: "paragraph", blockId: "sec-note", text: "End note." },
+          ],
+        },
+      ],
+    });
+    const stagedRow = await store.pageApply(WRITER, {
+      pageId,
+      opId: "staged-row",
+      ops: [{ key: "s3", op: "propose_block", forceProposal: true, tableRow: { tableId: "talk", rowId: "closing-row", cells: { cue: "Staged row." } } }],
+    });
+    const stagedTable = await store.pageApply(WRITER, {
+      pageId,
+      opId: "staged-table",
+      ops: [{ key: "s4", op: "propose_block", forceProposal: true, block: mkTable("staged-tbl-blk", "later-tbl") }],
+    });
+
+    // Second agent lands live items claiming the exact same IDs before Ada clicks Keep
+    await store.pageApply(EDITOR, {
+      pageId,
+      opId: "live-claims",
+      ops: [
+        { key: "l1", op: "propose_block", block: { type: "paragraph", blockId: "closing", text: "Live closing." } },
+        { key: "l2", op: "propose_block", draftBlocks: [{ type: "paragraph", blockId: "sec-closing", text: "Live section." }] },
+        { key: "l3", op: "propose_block", tableRow: { tableId: "talk", rowId: "closing-row", cells: { cue: "Live row." } } },
+        { key: "l4", op: "propose_block", block: mkTable("live-tbl-blk", "later-tbl") },
+      ],
+    });
+
+    const keepBlock = await store.decideProposal(ADA, pageId, {
+      proposalId: stagedBlock.results[0]!.proposalId!,
+      decision: "keep",
+      decisionOpId: "keep-block",
+    });
+    const keepSection = await store.decideProposal(ADA, pageId, {
+      proposalId: stagedSection.results[0]!.proposalId!,
+      decision: "keep",
+      decisionOpId: "keep-section",
+      expectedDraftVersion: 1,
+    });
+    const keepRow = await store.decideProposal(ADA, pageId, {
+      proposalId: stagedRow.results[0]!.proposalId!,
+      decision: "keep",
+      decisionOpId: "keep-row",
+    });
+    const keepTable = await store.decideProposal(ADA, pageId, {
+      proposalId: stagedTable.results[0]!.proposalId!,
+      decision: "keep",
+      decisionOpId: "keep-table",
+    });
+
+    for (const k of [keepBlock, keepSection, keepRow, keepTable]) {
+      expect(k.ok).toBe(false);
+      expect(k.status).toBe("conflict");
+    }
+
+    const finalSnap = new PageAuthorityStore({ dataDir: dir }).pageRead(ADA, { pageId, includeBlocks: true });
+    const allBlockIds = finalSnap.blocks.map((b) => b.blockId);
+    const allTableIds = finalSnap.blocks.filter((b): b is TableBlock => b.type === "table").map((b) => b.table.tableId);
+    expect(new Set(allBlockIds).size).toBe(allBlockIds.length);
+    expect(new Set(allTableIds).size).toBe(allTableIds.length);
+    expect((finalSnap.blocks.find((b) => b.blockId === "closing") as ParagraphBlock).text).toBe("Live closing.");
+    expect((finalSnap.blocks.find((b) => b.blockId === "sec-closing") as ParagraphBlock).text).toBe("Live section.");
+    expect((finalSnap.blocks.find((b) => b.blockId === "outline") as TableBlock).table.rows["closing-row"]!.cells.cue!.value).toBe("Live row.");
+  });
 });

@@ -886,6 +886,7 @@ export interface PageDecisionResult {
     | "already_decided"
     | "stale_target"
     | "missing_target"
+    | "conflict"
     | "partial";
   proposalId: string;
   decisionOpId: string;
