@@ -1032,9 +1032,14 @@ export async function runCli(argv: string[]): Promise<void> {
           break;
         }
         if (sub === "personas" && subArgs[0]?.trim().toLowerCase() === "sync" && process.stdin.isTTY) {
+          const agentRef =
+            subArgs[1]?.trim() && !subArgs[1].trim().startsWith("-")
+              ? subArgs[1].trim()
+              : undefined;
           await runSlackPersonasSyncWizard({
             client,
             openUrl: openUrlInDefaultBrowser,
+            ...(agentRef ? { agentRef } : {}),
           });
           break;
         }

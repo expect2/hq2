@@ -2,6 +2,7 @@ import type {
   AgentSession,
   BoardMessage,
   BoardThread,
+  BoardThreadSummary,
   CreateTeamParams,
   DaemonEvent,
   ExternalSessionCandidate,
@@ -91,6 +92,11 @@ export interface ServerPluginContext {
   sendKeys(sessionId: string, keys: string, options?: { literal?: boolean; enter?: boolean }): Promise<void>;
   spawnTeam(params: CreateTeamParams): Promise<Team>;
   postBoard(channel: string, text: string, labels?: Record<string, string>): Promise<void>;
+  /** Lists threads in a Board or local channel (requires approved `"board"` permission). */
+  boardListThreads(
+    channel?: string,
+    options?: { fresh?: boolean; limit?: number },
+  ): Promise<BoardThreadSummary[]>;
   /** Reads a Board or local thread by ID (requires approved `"board"` permission). */
   boardReadThread(
     threadId: string,

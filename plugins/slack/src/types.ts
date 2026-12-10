@@ -83,6 +83,8 @@ export interface SlackTokens {
 
 export type SlackBridgeTransport = "local_socket" | "cloud_sync";
 
+export type SlackTeamIdentityMode = "hub_only" | "per_agent";
+
 export interface SlackChannelMapping {
   slackChannel: string;
   boardChannel: string;
@@ -100,6 +102,8 @@ export interface SlackTeamLink {
   /** Durable migration cutover boundary (messages with ts <= cutoverAfterTs are ignored). Distinct from lastHistoryTs! */
   cutoverAfterTs?: string;
   transport?: SlackBridgeTransport;
+  /** Identity provisioning mode: default `"hub_only"` (1 OAuth total) or opt-in `"per_agent"` Identity Apps. */
+  identityMode?: SlackTeamIdentityMode;
   /** True when migrating an existing deployed cloud-sync mapping until the operator confirms cloud sync is disabled. */
   pausedAwaitingCloudDisable?: boolean;
   readiness?: "ready" | "partial";
@@ -371,6 +375,50 @@ export interface SlackBoardThread {
   truncated?: boolean;
 }
 
+export interface SlackBoardThreadSummary {
+  id: string;
+  channel: string;
+  title: string;
+  rootText?: string;
+  preview: string;
+  authorLabel: string;
+  authorBy?: SlackBoardActor;
+  latestAuthorLabel?: string;
+  latestAuthorBy?: SlackBoardActor;
+  isHuman: boolean;
+  labels: Record<string, string>;
+  replyCount: number;
+  updatedAt: string;
+  createdAt: string;
+  unread?: boolean;
+}
+
+export interface SlackBackfillThreadPreview {
+  threadId: string;
+  snippet: string;
+  author: string;
+  replyCount: number;
+  alreadyBound: boolean;
+  updatedAt?: string;
+  createdAt?: string;
+  skippedReason?: "already_bound" | "non_exportable" | "not_found";
+}
+
+export interface SlackBackfillResult {
+  teamId: string;
+  teamName: string;
+  boardChannel: string;
+  slackChannelId: string;
+  slackChannelName?: string;
+  dryRun: boolean;
+  threads: SlackBackfillThreadPreview[];
+  backfilledThreads: number;
+  skippedAlreadyBound: number;
+  skippedNonExportable: number;
+  postedMessages: number;
+  errors: Array<{ threadId: string; error: string }>;
+}
+
 export interface SlackAgentSessionInfo {
   id: string;
   name: string;
@@ -492,6 +540,10 @@ export interface SlackPluginHostContext {
     },
   ): Promise<void>;
   publishLocalAssignments?(assignments: SlackLocalAssignmentSummary[]): Promise<void>;
+  boardListThreads?(
+    channel?: string,
+    options?: { fresh?: boolean; limit?: number },
+  ): Promise<SlackBoardThreadSummary[]>;
   boardReadThread?(
     threadId: string,
     options?: { tail?: number; after?: string },

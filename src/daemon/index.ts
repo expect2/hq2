@@ -1089,6 +1089,7 @@ export class Hq2Daemon {
         postBoard: async (channel, text, labels) => {
           await this.boardRouter.postMessage({ channel, text, asProfile: "hq2", labels });
         },
+        boardListThreads: (channel, opts) => this.listBoardThreadsForPlugin(channel, opts),
         boardReadThread: (threadId, opts) => this.readBoardThread(threadId, opts),
         boardPost: (params) =>
           this.postBoardMessage(params.channel, params.text, params.labels, {
@@ -17672,7 +17673,7 @@ export class Hq2Daemon {
 
   listBoardThreads(
     channel?: string,
-    options?: { fresh?: boolean; throwOnError?: boolean },
+    options?: { fresh?: boolean; limit?: number; throwOnError?: boolean },
   ): Promise<BoardThreadSummary[]> {
     if (!this.boardRouter.getResolvedTarget().configured) {
       const trimmed = channel?.trim();
@@ -17714,8 +17715,88 @@ export class Hq2Daemon {
     return this.boardRouter.listThreads({
       channel,
       fresh: options?.fresh,
+      limit: options?.limit,
       throwOnError: options?.throwOnError,
     });
+  }
+
+  private async listBoardThreadsForPlugin(
+    channel?: string,
+    options?: { fresh?: boolean; limit?: number },
+  ): Promise<BoardThreadSummary[]> {
+    const cleanChannel = channel?.trim();
+    const limit =
+      typeof options?.limit === "number" && Number.isFinite(options.limit) && options.limit > 0
+        ? Math.floor(options.limit)
+        : undefined;
+
+    const results: BoardThreadSummary[] = [];
+    const seenIds = new Set<string>();
+    const addSummaries = (items: BoardThreadSummary[]) => {
+      for (const item of items) {
+        if (!item?.id || seenIds.has(item.id)) continue;
+        seenIds.add(item.id);
+        results.push(item);
+      }
+    };
+
+    const isLocalOnlyChannel = Boolean(
+      cleanChannel &&
+        (cleanChannel.startsWith("team:") ||
+          cleanChannel.startsWith("group:") ||
+          cleanChannel.startsWith("standalone:")),
+    );
+
+    if (!isLocalOnlyChannel) {
+      try {
+        const hosted = await this.listBoardThreads(cleanChannel, {
+          fresh: options?.fresh,
+          limit,
+        });
+        addSummaries(hosted);
+      } catch {
+        // Hosted Board may be unconfigured; fall through to local team conversations
+      }
+    }
+
+    const normChannel = cleanChannel?.replace(/^#+/, "").toLowerCase();
+    const matchingTeamIds = normChannel
+      ? new Set(
+          this.getMergedTeams()
+            .filter(
+              (t) =>
+                t.boardChannel.trim().replace(/^#+/, "").toLowerCase() === normChannel ||
+                `team:${t.id}`.toLowerCase() === normChannel,
+            )
+            .map((t) => `team:${t.id}`.toLowerCase()),
+        )
+      : undefined;
+
+    const localMessages: BoardMessage[] = [];
+    for (const [convId, store] of Object.entries(this.workspaceStore.getAllLocalConversations())) {
+      if (this.workspaceStore.isGroupRemoved(convId)) continue;
+      const normConv = convId.trim().replace(/^#+/, "").toLowerCase();
+      for (const msg of store.messages) {
+        if (!cleanChannel) {
+          localMessages.push(msg);
+          continue;
+        }
+        const normMsgCh = msg.channel.trim().replace(/^#+/, "").toLowerCase();
+        if (
+          normConv === normChannel ||
+          normMsgCh === normChannel ||
+          (matchingTeamIds && (matchingTeamIds.has(normConv) || matchingTeamIds.has(normMsgCh)))
+        ) {
+          localMessages.push(msg);
+        }
+      }
+    }
+    if (localMessages.length > 0) {
+      addSummaries(buildThreadSummaries(localMessages));
+    }
+
+    results.sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt));
+    return limit !== undefined ? results.slice(0, limit) : results;
   }
 
   private isBoardMessageExportable(msg: BoardMessage, explicitNoSync?: boolean): boolean {

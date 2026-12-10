@@ -107,12 +107,20 @@ export interface SlackApiClientOptions {
 export class SlackApiError extends Error {
   readonly method: string;
   readonly slackError: string;
+  readonly statusCode?: number;
+  readonly retryAfterSeconds?: number;
 
-  constructor(method: string, slackError: string) {
+  constructor(
+    method: string,
+    slackError: string,
+    options?: { statusCode?: number; retryAfterSeconds?: number },
+  ) {
     super(`Slack API "${method}" error: ${redactSecretsInText(slackError)}`);
     this.name = "SlackApiError";
     this.method = method;
     this.slackError = slackError;
+    this.statusCode = options?.statusCode;
+    this.retryAfterSeconds = options?.retryAfterSeconds;
   }
 }
 
@@ -153,6 +161,17 @@ export class SlackApiClient {
       throw new Error(`Slack API "${method}" request failed: ${redactSecretsInText(msg)}`);
     }
 
+    if (res.status === 429) {
+      const retryHeader = res.headers?.get?.("retry-after") ?? res.headers?.get?.("Retry-After");
+      const parsedRetry = retryHeader ? Number.parseFloat(retryHeader) : NaN;
+      const retryAfterSeconds =
+        Number.isFinite(parsedRetry) && parsedRetry >= 0 ? parsedRetry : 1;
+      throw new SlackApiError(method, "ratelimited", {
+        statusCode: 429,
+        retryAfterSeconds,
+      });
+    }
+
     if (!res.ok) {
       throw new Error(`Slack API "${method}" failed with HTTP ${res.status}`);
     }
@@ -166,7 +185,14 @@ export class SlackApiClient {
 
     if (data.ok !== true) {
       const slackErr = typeof data.error === "string" ? data.error : "unknown_error";
-      throw new SlackApiError(method, slackErr);
+      const retryHeader = res.headers?.get?.("retry-after") ?? res.headers?.get?.("Retry-After");
+      const parsedRetry = retryHeader ? Number.parseFloat(retryHeader) : NaN;
+      throw new SlackApiError(method, slackErr, {
+        statusCode: res.status,
+        ...(Number.isFinite(parsedRetry) && parsedRetry >= 0
+          ? { retryAfterSeconds: parsedRetry }
+          : {}),
+      });
     }
 
     return data as T;
@@ -201,6 +227,17 @@ export class SlackApiClient {
       throw new Error(`Slack API "${method}" request failed: ${redactSecretsInText(msg)}`);
     }
 
+    if (res.status === 429) {
+      const retryHeader = res.headers?.get?.("retry-after") ?? res.headers?.get?.("Retry-After");
+      const parsedRetry = retryHeader ? Number.parseFloat(retryHeader) : NaN;
+      const retryAfterSeconds =
+        Number.isFinite(parsedRetry) && parsedRetry >= 0 ? parsedRetry : 1;
+      throw new SlackApiError(method, "ratelimited", {
+        statusCode: 429,
+        retryAfterSeconds,
+      });
+    }
+
     if (!res.ok) {
       throw new Error(`Slack API "${method}" failed with HTTP ${res.status}`);
     }
@@ -214,7 +251,14 @@ export class SlackApiClient {
 
     if (data.ok !== true) {
       const slackErr = typeof data.error === "string" ? data.error : "unknown_error";
-      throw new SlackApiError(method, slackErr);
+      const retryHeader = res.headers?.get?.("retry-after") ?? res.headers?.get?.("Retry-After");
+      const parsedRetry = retryHeader ? Number.parseFloat(retryHeader) : NaN;
+      throw new SlackApiError(method, slackErr, {
+        statusCode: res.status,
+        ...(Number.isFinite(parsedRetry) && parsedRetry >= 0
+          ? { retryAfterSeconds: parsedRetry }
+          : {}),
+      });
     }
 
     return data as T;

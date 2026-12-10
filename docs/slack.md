@@ -2,10 +2,10 @@
 
 Connect `hq2` to Slack with a single command — **no public webhook server, no ngrok, and no Vercel deployment required**:
 
-- **Linked Team Channels (local Socket Mode):** Talk to any `hq2` team directly from a Slack channel with full thread sync and reconnect catch-up.
+- **Single-App Hub-Only Default (1 OAuth Total):** Out of the box, `hq2 slack setup` and `hq2 slack link` require only **one** Slack App (`@hq2`). Teammates post in linked channels and private assignments with distinct display names and deterministic emoji icons (`chat:write.customize`), and plain `@agent` / `@all` mentions route cleanly to your active team sessions (while ignoring code spans, fenced code blocks, and email addresses, and leaving untagged messages for your point person with quota failover).
+- **Linked Team Channels & Pre-Link Board Threads (local Socket Mode):** Talk to any `hq2` team directly from a Slack channel with full thread sync, reconnect catch-up, **automatic on-demand materialization** when a pre-link Board thread gets a new reply, and **opt-in bounded backfill** (`hq2 slack backfill`) for existing Board history.
 - **Unlinked Private Channel Assignments (Strict Privacy Stay-Put):** Invite `@hq2` (and optionally a named agent identity) into any unlinked private Slack channel and mention `@agent` to start an isolated thread assignment — thread-only `conversations.replies` scope, zero Board or cross-conversation leakage, and clickable operator-local Activity links.
-- **Optional Per-Agent 1:1 DM Inbox:** Enable direct 1:1 Slack DMs for any teammate (`hq2 slack dm enable <agent>`) by upgrading its existing Identity App in place (`apps.manifest.update` — zero duplicate apps!) while keeping phone approvals strictly on the Hub `@hq2` operator DM.
-- **Native `@agent` Autocomplete & Real Teammate Identities:** Each teammate gets a lightweight Slack Identity App (`socket_mode_enabled: false` by default — zero extra `xapp-` tokens until you opt into a 1:1 DM inbox) so `@neon`, `@astra`, and `@fable` appear as real Slack users with native `@`-autocomplete, while untagged messages in linked channels route to your active point person with automatic quota failover.
+- **Optional Per-Agent Identity Apps & 1:1 DM Inboxes:** Want native Slack `@`-autocomplete or direct 1:1 DMs for specific teammates? Opt in during `hq2 slack setup` or anytime later with `hq2 slack personas sync [<agent>]` and `hq2 slack dm enable <agent>` (reuses the agent's existing Identity App via `apps.manifest.update` — zero duplicate apps!) while keeping phone approvals strictly on the Hub `@hq2` operator DM.
 - **Single-Action Phone Approvals:** Approve or deny eligible single-action permission prompts right from the Hub `@hq2` Slack DM.
 - **Daily Needs-You Digest:** Receive a daily summary DM of pending requests and wait times.
 
@@ -24,16 +24,18 @@ The interactive wizard handles everything end to end:
 1. **Auto-installs & enables** the bundled `plugins/slack` plugin after your confirmation (permissions: `network`, `approval-control`, `exec`, `board`, `session-control`).
 2. **Provisions `@hq2` Hub App** using your Slack App Configuration Refresh Token (`xoxe-...` from `https://api.slack.com/apps`) and a temporary `127.0.0.1` OAuth callback server — or falls back cleanly to manual token paste if your workspace requires Admin Approval.
 3. **Verifies Operator Pairing** via OAuth (`authed_user.id` + local confirmation) or a single-use 5-minute DM challenge code. Unauthenticated random DMs are always rejected and never auto-paired.
-4. **Links a Team Channel & Provisions Teammate Identities:** Pick an existing Slack channel or create a private `#<team>` channel, authorize each teammate's Identity App in 1 click (no `xapp-` tokens needed), auto-invite them into the channel, enable phone approvals, and send a live test DM.
+4. **Links a Team Channel (1 App by Default) & Optional Backfill:** Pick an existing Slack channel or create a private `#<team>` channel, preview and optionally backfill recent Board threads into `#<channel>`, optionally opt into dedicated per-agent Slack Identity Apps (default: **No** — single-app Hub mode marks the team immediately `READY` with zero extra OAuth steps), enable phone approvals, and send a live test DM.
 
 ### Common Commands
 
 ```bash
 hq2 slack status [--json]              # Pairing, linked teams, teammates, Socket Mode & approval status
-hq2 slack link <team> <channelId>      # Link an hq2 team to a Slack channel
+hq2 slack link <team> <channelId>      # Link an hq2 team to a Slack channel (default: hub_only; pass --per-agent to opt in)
 hq2 slack unlink <team> [--delete-apps] # Unlink a team (optionally deleting teammate Identity Apps)
-hq2 slack personas list                # List per-agent Slack Identity Apps
-hq2 slack personas sync                # Authorize any newly added teammates with 1 click
+hq2 slack backfill <team> [--limit 10] [--replies 10] [--dry-run] [--threads id1,id2]
+                                       # Preview or backfill recent existing Board threads into Slack
+hq2 slack personas list                # List optional per-agent Slack Identity Apps
+hq2 slack personas sync [<agent>]      # Opt in & authorize a specific teammate (or all team agents) with 1 click
 hq2 slack dm enable <agent>            # Upgrade an existing Identity App for 1:1 Slack DMs (zero duplicate apps)
 hq2 slack dm disable <agent>           # Disable 1:1 Slack DMs while keeping the channel identity intact
 hq2 slack dm status [<agent>]          # Check per-agent 1:1 DM inbox status
@@ -42,6 +44,21 @@ hq2 slack digest [--dry-run]           # Preview or send the Needs-You digest DM
 hq2 slack test                         # Verify tokens via auth.test and send a test DM
 hq2 slack clear-tokens                 # Wipe stored tokens from Keychain / 0600 file and disconnect
 ```
+
+---
+
+## Existing Board Threads in Slack (Materialization & Backfill)
+
+- **Automatic on-demand materialization:** If a Board thread created *before* linking receives a new shareable reply, `hq2` automatically fetches the canonical Board root, posts it once to the linked Slack channel (annotated with `_[Original thread · YYYY-MM-DD HH:MM UTC]_` when it predates the link), binds the thread, and delivers the reply underneath. Concurrent replies are serialized per thread so duplicate Slack roots are never created, and `noSync` / `[quota]` messages never trigger materialization.
+- **Bounded opt-in backfill (`hq2 slack backfill`):** Preview existing Board threads with `--dry-run` before posting, or opt in right inside `hq2 slack setup`:
+
+  ```bash
+  hq2 slack backfill my-team --dry-run
+  hq2 slack backfill my-team --limit 10 --replies 10
+  hq2 slack backfill my-team --threads msg_1,msg_2
+  ```
+
+  Backfill skips already-bound threads (safe to re-run with zero duplicates), skips `noSync` / `[quota]` roots and replies, truncates long threads to the latest `--replies` with a compact `_...N earlier replies on Board — showing latest K_` context note, throttles posts with automatic Slack `429 Retry-After` handling, and binds every backfilled thread so replies in Slack route right back to the original Board thread.
 
 > All existing `hq2 x slack ...` commands remain 100% backwards compatible. Mutating `hq2 slack` / `hq2 x slack` commands and Slack plugin RPCs are strictly operator-only and refused inside managed agent, assistant, and helper sessions.
 

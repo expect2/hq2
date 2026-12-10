@@ -26,6 +26,7 @@ import {
 } from "../../plugins/slack/src/socket-mode.js";
 import type {
   SlackAgentIdentity,
+  SlackBackfillResult,
   SlackChannelMapping,
   SlackTeamLink,
 } from "../../plugins/slack/src/types.js";
@@ -342,7 +343,7 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
     ).length;
     out("");
     out(
-      `Plan: 1 Hub app (@hq2) + up to ${totalPersistentAgents} teammate Identity App(s) (${1 + totalPersistentAgents} total). Note: Slack Free workspaces allow up to 10 installed apps.`,
+      `Plan: 1 Hub app (@hq2, single OAuth total — teammates post with distinct names & icons). Optional: up to ${totalPersistentAgents} dedicated per-agent Identity App(s) for native @-autocomplete & 1:1 DMs (Slack Free allows up to 10 installed apps).`,
     );
 
     const alreadyHasHub = Boolean(priorState.hasBotToken && priorState.hasAppToken);
@@ -626,7 +627,7 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
           (s) => s.teamId === selectedTeam.id && s.kind !== "assistant" && s.kind !== "work",
         );
         out(
-          `Team "${selectedTeam.name}" needs 1 Hub + ${teamSessions.length} teammate identity app(s) (${1 + teamSessions.length} total; Slack Free allows 10 apps).`,
+          `Team "${selectedTeam.name}" (${teamSessions.length} teammate(s)) will run under 1 Hub app (@hq2) by default (optional: per-agent Identity Apps; Slack Free allows 10 apps).`,
         );
 
         const freshState = await deps.client
@@ -750,15 +751,58 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
           }
         }
 
-        // Re-fetch identities after linkTeam queued any missing members
-        const stateForAgents = await deps.client
+        // Opt-in preview & backfill of recent existing Board threads right after linking
+        if (!linkedTeam.pausedAwaitingCloudDisable) {
+          const backfillPreview = await deps.client
+            .call<SlackBackfillResult>("plugin.rpc", {
+              pluginId: "slack",
+              method: "slack.backfillTeam",
+              params: { teamId: selectedTeam.id, limit: 10, dryRun: true },
+            })
+            .catch(() => null);
+          const eligibleThreads = (backfillPreview?.threads ?? []).filter(
+            (t) => !t.alreadyBound && !t.skippedReason,
+          );
+          if (eligibleThreads.length > 0) {
+            out("");
+            out(
+              `Found ${eligibleThreads.length} recent Board thread(s) in ${selectedTeam.boardChannel} not yet in #${chosenChannel.name}:`,
+            );
+            eligibleThreads.forEach((t, idx) => {
+              out(
+                `  ${idx + 1}. [@${t.author}] ${t.snippet} (${t.replyCount} ${t.replyCount === 1 ? "reply" : "replies"})`,
+              );
+            });
+            const wantBackfill = await promptConfirm(
+              `Backfill recent Board threads into #${chosenChannel.name}?`,
+              true,
+            );
+            if (wantBackfill) {
+              const bfResult = await deps.client.call<SlackBackfillResult>("plugin.rpc", {
+                pluginId: "slack",
+                method: "slack.backfillTeam",
+                params: {
+                  teamId: selectedTeam.id,
+                  limit: 10,
+                  maxRepliesPerThread: 10,
+                },
+              });
+              out(
+                `Backfilled ${bfResult.backfilledThreads} thread(s) (${bfResult.postedMessages} message(s)) into #${chosenChannel.name}.`,
+              );
+            }
+          }
+        }
+
+        // Re-fetch identities to auto-resume any already-installed Identity Apps and check opt-in per-agent setup
+        let stateForAgents = await deps.client
           .call<SlackPluginRpcState>("plugin.rpc", {
             pluginId: "slack",
             method: "slack.getState",
             params: {},
           })
           .catch(() => freshState);
-        const existingIdentitiesByKey = new Map<string, SlackAgentIdentity>(
+        let existingIdentitiesByKey = new Map<string, SlackAgentIdentity>(
           (stateForAgents.agentIdentities ?? []).map((a) => [a.agentKey, a]),
         );
 
@@ -766,6 +810,42 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
         const canCreateWithConfigToken = Boolean(
           (configAccessToken || stateForAgents.hasConfigToken) && oauthServer,
         );
+
+        // Determine whether any teammate lacks an already-installed Identity App
+        const hasUninstalledTeammates = teamSessions.some((member) => {
+          const key = makeAgentIdentityKey(selectedTeam.id, member.name);
+          const ex = existingIdentitiesByKey.get(key);
+          return !(ex && ex.botUserId && (ex.status === "installed_needs_invite" || ex.status === "active"));
+        });
+
+        let provisionPerAgentApps = false;
+        if (hasUninstalledTeammates && canCreateWithConfigToken && oauthServer) {
+          provisionPerAgentApps = await promptConfirm(
+            "Create dedicated per-agent Slack Identity Apps for native @-autocomplete & 1:1 DMs?",
+            false,
+          );
+          if (provisionPerAgentApps) {
+            await deps.client.call("plugin.rpc", {
+              pluginId: "slack",
+              method: "slack.setTeamIdentityMode",
+              params: { teamId: selectedTeam.id, identityMode: "per_agent" },
+            });
+            stateForAgents = await deps.client
+              .call<SlackPluginRpcState>("plugin.rpc", {
+                pluginId: "slack",
+                method: "slack.getState",
+                params: {},
+              })
+              .catch(() => stateForAgents);
+            existingIdentitiesByKey = new Map<string, SlackAgentIdentity>(
+              (stateForAgents.agentIdentities ?? []).map((a) => [a.agentKey, a]),
+            );
+          } else {
+            out(
+              "Skipping per-agent Identity Apps — running in single-app Hub mode (@hq2 posts teammates with distinct names & icons; @agent and @all work natively). Opt in anytime with `hq2 slack personas sync <agent>`.",
+            );
+          }
+        }
 
         for (const member of teamSessions) {
           const agentKey = makeAgentIdentityKey(selectedTeam.id, member.name);
@@ -782,7 +862,7 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
             continue;
           }
 
-          // 2. Installed but needs invite (resume path!) -> ZERO duplicate app creation or OAuth prompt!
+          // 2. Installed but needs invite (resume path!) -> ALWAYS auto-resume even when declining new Identity Apps!
           if (
             existing &&
             existing.botUserId &&
@@ -808,6 +888,11 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
                 `Could not invite @${member.name} yet (${redactSecretsInText(msg)}). Retained status installed_needs_invite; re-run to retry invite only.`,
               );
             }
+            continue;
+          }
+
+          // In single-app Hub-only mode, skip creating new per-agent Identity Apps cleanly!
+          if (!provisionPerAgentApps) {
             continue;
           }
 
@@ -1102,7 +1187,13 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
         teamReadiness = readiness.readiness;
         pendingAgents = readiness.pendingAgents;
         if (teamReadiness === "ready") {
-          out(`Team "${selectedTeam.name}" readiness: READY (${readiness.readyAgents.length}/${teamSessions.length} active & joined).`);
+          if (teamSessions.length > 0 && readiness.readyAgents.length === 0) {
+            out(
+              `Team "${selectedTeam.name}" readiness: READY (Hub-only mode; ${teamSessions.length} teammate(s) via @hq2).`,
+            );
+          } else {
+            out(`Team "${selectedTeam.name}" readiness: READY (${readiness.readyAgents.length}/${teamSessions.length} active & joined).`);
+          }
         } else {
           out(
             `Team "${selectedTeam.name}" readiness: PARTIAL (remaining: ${readiness.pendingAgents.join(", ") || "none"}). Re-run \`hq2 slack personas sync\` to resume.`,
@@ -1155,13 +1246,27 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
  * - For `installed_needs_invite`: retries ONLY `conversations.invite` (zero duplicate app creation / OAuth!).
  * - For remaining unfinished identities: runs 1-click localhost OAuth with strict workspace verification.
  */
-export async function runSlackPersonasSyncWizard(deps: SlackWizardDeps): Promise<string[]> {
+export async function runSlackPersonasSyncWizard(
+  deps: SlackWizardDeps & { agentRef?: string },
+): Promise<string[]> {
   const api = deps.api ?? new SlackApiClient();
   const out = deps.out ?? ((line: string) => console.log(line));
   const openUrl = deps.openUrl ?? (() => false);
   const oauthTimeoutMs = deps.oauthTimeoutMs ?? 180_000;
+  const cleanAgentRef = deps.agentRef?.trim().replace(/^@/, "").toLowerCase();
 
-  const state = await deps.client.call<SlackPluginRpcState>("plugin.rpc", {
+  // If targeting a specific agent (opt-in from hub_only mode!), queue it before reading state
+  if (cleanAgentRef) {
+    await deps.client
+      .call("plugin.rpc", {
+        pluginId: "slack",
+        method: "slack.queuePersonasSync",
+        params: { agentRef: deps.agentRef?.trim() },
+      })
+      .catch(() => {});
+  }
+
+  let state = await deps.client.call<SlackPluginRpcState>("plugin.rpc", {
     pluginId: "slack",
     method: "slack.getState",
     params: {},
@@ -1170,17 +1275,50 @@ export async function runSlackPersonasSyncWizard(deps: SlackWizardDeps): Promise
   const linksByTeam = new Map<string, SlackTeamLink>(
     (state.teamLinks ?? []).map((l) => [l.teamId, l]),
   );
-  const unfinished = (state.agentIdentities ?? []).filter((a) => {
-    if (a.status === "deleting") return false;
-    const link = linksByTeam.get(a.teamId);
-    if (a.status === "active" && (!link || (a.joinedChannelIds ?? []).includes(link.slackChannelId))) {
-      return false;
-    }
-    return true;
-  });
+  const filterUnfinished = (identities: SlackAgentIdentity[]) =>
+    identities.filter((a) => {
+      if (a.status === "deleting") return false;
+      if (cleanAgentRef) {
+        const matches =
+          a.agentKey.toLowerCase() === cleanAgentRef ||
+          a.agentName.trim().toLowerCase() === cleanAgentRef ||
+          a.sessionId?.toLowerCase() === cleanAgentRef ||
+          a.boardProfile?.trim().toLowerCase() === cleanAgentRef;
+        if (!matches) return false;
+      }
+      const link = linksByTeam.get(a.teamId);
+      if (a.status === "active" && (!link || (a.joinedChannelIds ?? []).includes(link.slackChannelId))) {
+        return false;
+      }
+      return true;
+    });
+
+  let unfinished = filterUnfinished(state.agentIdentities ?? []);
+
+  // When invoked explicitly with no filter on a hub_only team that has 0 unfinished rows,
+  // queue unprovisioned linked-team sessions so `hq2 slack personas sync` opts them in cleanly!
+  if (!cleanAgentRef && unfinished.length === 0 && (state.teamLinks?.length ?? 0) > 0) {
+    await deps.client
+      .call("plugin.rpc", {
+        pluginId: "slack",
+        method: "slack.queuePersonasSync",
+        params: {},
+      })
+      .catch(() => {});
+    state = await deps.client.call<SlackPluginRpcState>("plugin.rpc", {
+      pluginId: "slack",
+      method: "slack.getState",
+      params: {},
+    });
+    unfinished = filterUnfinished(state.agentIdentities ?? []);
+  }
 
   if (unfinished.length === 0) {
-    out("All linked teammates already have active, joined Slack identities.");
+    if (cleanAgentRef) {
+      out(`No pending Slack identity found for "${deps.agentRef}".`);
+    } else {
+      out("All linked teammates already have active, joined Slack identities.");
+    }
     return [];
   }
 
@@ -1520,7 +1658,7 @@ export async function runSlackAgentDmEnableWizard(
   );
   if (!identity) {
     throw new Error(
-      `No installed Slack Identity App found for "${deps.agentRef}". Link the team and authorize the agent identity first with \`hq2 slack setup\` or \`hq2 slack personas sync\`.`,
+      `No installed Slack Identity App found for "${deps.agentRef}". Authorize a per-agent Identity App first with \`hq2 slack personas sync ${deps.agentRef}\` (or opt in during \`hq2 slack setup\`).`,
     );
   }
   if (!identity.appId) {

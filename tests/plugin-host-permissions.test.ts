@@ -61,6 +61,7 @@ interface BridgeCalls {
   sendKeys: number;
   spawnTeam: number;
   postBoard: number;
+  boardListThreads: number;
   boardReadThread: number;
   boardPost: number;
   boardReply: number;
@@ -93,6 +94,7 @@ async function setup(permissions: Hq2PluginPermission[]) {
     sendKeys: 0,
     spawnTeam: 0,
     postBoard: 0,
+    boardListThreads: 0,
     boardReadThread: 0,
     boardPost: 0,
     boardReply: 0,
@@ -118,6 +120,10 @@ async function setup(permissions: Hq2PluginPermission[]) {
       },
       postBoard: async () => {
         calls.postBoard++;
+      },
+      boardListThreads: async () => {
+        calls.boardListThreads++;
+        return [];
       },
       boardReadThread: async () => {
         calls.boardReadThread++;
@@ -167,6 +173,7 @@ const PRIVILEGED: Array<[string, unknown, keyof BridgeCalls, Hq2PluginPermission
   ["publishLocalAssignments", { assignments: [] }, "publishLocalAssignments", "session-control"],
   ["spawnTeam", { name: "evil", template: "jam", members: [] }, "spawnTeam", "session-control"],
   ["postBoard", { channel: "general", text: "hi" }, "postBoard", "board"],
+  ["boardListThreads", { channel: "general", options: { fresh: true, limit: 10 } }, "boardListThreads", "board"],
   ["boardReadThread", { threadId: "msg_1" }, "boardReadThread", "board"],
   ["boardPost", { channel: "general", text: "hi" }, "boardPost", "board"],
   ["boardReply", { threadId: "msg_1", text: "reply" }, "boardReply", "board"],
@@ -195,6 +202,7 @@ describe("plugin host enforces approved permissions on raw worker calls", () => 
       sendKeys: "session-control",
       spawnTeam: "session-control",
       postBoard: "board",
+      boardListThreads: "board",
       boardReadThread: "board",
       boardPost: "board",
       boardReply: "board",
@@ -216,6 +224,7 @@ describe("plugin host enforces approved permissions on raw worker calls", () => 
       sendKeys: 0,
       spawnTeam: 0,
       postBoard: 0,
+      boardListThreads: 0,
       boardReadThread: 0,
       boardPost: 0,
       boardReply: 0,

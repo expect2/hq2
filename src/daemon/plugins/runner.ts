@@ -138,6 +138,11 @@ const ctx: ServerPluginContext = {
     return callHost("postBoard", { channel, text, labels });
   },
 
+  boardListThreads(channel, options) {
+    assertPermission("board", "boardListThreads");
+    return callHost("boardListThreads", { channel, options });
+  },
+
   boardReadThread(threadId, options) {
     assertPermission("board", "boardReadThread");
     return callHost("boardReadThread", { threadId, options });
