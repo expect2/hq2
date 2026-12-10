@@ -7795,7 +7795,11 @@ export function WorkspaceApp({
         }
       } else if (sidePanel.kind === "thread") {
         if (threadTab === "page") {
-          if (key.name === "return" || key.name === "kpenter") {
+          if (
+            key.name === "return" ||
+            key.name === "kpenter" ||
+            (!key.ctrl && !key.meta && key.sequence === "p")
+          ) {
             key.preventDefault();
             const res = threadPageState?.resolution;
             if (res?.materialized) {
@@ -7810,7 +7814,11 @@ export function WorkspaceApp({
             setThreadTab("chat");
             return;
           }
-        } else if (!key.ctrl && !key.meta && key.sequence === "P") {
+        } else if (
+          !key.ctrl &&
+          !key.meta &&
+          (key.sequence === "P" || (key.sequence === "p" && activeThreadGuests.length <= 1))
+        ) {
           key.preventDefault();
           setThreadTab("page");
           return;

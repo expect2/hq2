@@ -1356,6 +1356,20 @@ export class PageAuthorityServer {
       case "page.setStandingAdmission":
         this.store.setStandingTeamAdmission(p.admission as StandingTeamAdmission);
         return { ok: true };
+      case "page.getStandingAdmission":
+        return this.store.getStandingTeamAdmission(String(p.teamId ?? "")) ?? null;
+      case "page.findThreadPageBinding":
+        return this.store.findThreadPageBinding(
+          String(p.workspaceId ?? "default"),
+          String(p.threadId ?? ""),
+        );
+      case "page.listPendingFirstDraftNotices":
+        return this.store.listPendingFirstDraftNotices();
+      case "page.markFirstDraftNoticePosted":
+        return this.store.markFirstDraftNoticePosted(
+          String(p.pageId ?? ""),
+          typeof p.messageId === "string" ? p.messageId : undefined,
+        );
       case "page.backup":
         return this.store.createBackup();
       case "page.restoreBackup":

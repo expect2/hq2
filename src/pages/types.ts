@@ -95,6 +95,20 @@ export interface ThreadBinding {
   threadTitle?: string;
 }
 
+export interface FirstDraftNotice {
+  status: "pending" | "posted";
+  pageId: string;
+  threadId: string;
+  channel: string;
+  teamId?: string;
+  title: string;
+  authorId: string;
+  authorHandle: string;
+  triggeredAt: string;
+  postedAt?: string;
+  messageId?: string;
+}
+
 // ---------------------------------------------------------------------------
 // Document Block & First-Class Table Model
 // ---------------------------------------------------------------------------
@@ -570,6 +584,8 @@ export interface PageDocumentState {
   assets: Record<string, PageAssetMeta>;
   receipts: Record<string, OperationReceipt>;
   runReceipts?: Record<string, PageRunReceipt>;
+  /** Durable pointer state for posting a single credential-free notice on the first accepted draft contribution. */
+  firstDraftNotice?: FirstDraftNotice;
   /** Canonical base64-encoded Yjs document state committed atomically with this page record. */
   yjsStateBase64?: string;
 }
@@ -597,6 +613,7 @@ export interface ThreadPageResolution {
 
 export interface PageReadRequest {
   pageId?: string;
+  threadId?: string;
   threadBinding?: ThreadBinding;
   includeBlocks?: boolean;
   blockIds?: string[];
@@ -749,6 +766,7 @@ export type PageApplyOp =
 
 export interface PageApplyRequest {
   pageId?: string;
+  threadId?: string;
   threadBinding?: ThreadBinding;
   opId: string;
   ops: PageApplyOp[];
@@ -803,12 +821,15 @@ export interface PageApplyReceipt {
   seq: number;
   docGeneration: number;
   deduplicated: boolean;
+  materialized?: boolean;
+  firstDraftNoticePending?: boolean;
   results: PageApplyItemResult[];
   dispatchIntents: PostCommitDispatchIntent[];
 }
 
 export interface PageRunRequest {
   pageId?: string;
+  threadId?: string;
   threadBinding?: ThreadBinding;
   opId: string;
   code: string;

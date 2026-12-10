@@ -80,9 +80,9 @@ function printPageHelp(out: (line: string) => void): void {
       "  hq2 page serve [--host 127.0.0.1] [--port 0] [--data-dir <dir>] [--tls-cert <p>] [--tls-key <p>] [--public-url <u>]",
       "  hq2 page auth [--data-dir <dir>] [--url <url>] [--handle <handle>] [--actor-id <id>]",
       "  hq2 page team-admit <teamId> [--workspace <id>] [--operator-id <id>] [--operator-handle <handle>]",
-      "  hq2 page read [<pageId>] [--json-stdin] [--table <id>] [--since-seq <N>]",
-      "  hq2 page apply --json-stdin",
-      "  hq2 page run --json-stdin",
+      "  hq2 page read [<pageId>] [--thread <threadId>] [--json-stdin] [--table <id>] [--since-seq <N>]",
+      "  hq2 page apply [--thread <threadId>] --json-stdin",
+      "  hq2 page run [--thread <threadId>] --json-stdin",
       "  hq2 page list [--workspace <id>]",
       "  hq2 page share <pageId> --agent <actorId> --handle <h> --harness <harness> [--isolated-session <id>]",
       "  hq2 page share <pageId> --remove <actorId>",
@@ -274,8 +274,12 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
         payload = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
       } else {
         if (positionals[0]) payload.pageId = positionals[0];
+        if (flags.has("thread")) payload.threadId = flags.get("thread");
         if (flags.has("table")) payload.tableId = flags.get("table");
         if (flags.has("since-seq")) payload.sinceSeq = Number(flags.get("since-seq"));
+      }
+      if (!payload.threadId && flags.has("thread")) {
+        payload.threadId = flags.get("thread");
       }
       if (remoteUrl && remoteToken) {
         const pageId = typeof payload.pageId === "string" ? payload.pageId : "";
@@ -294,6 +298,9 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
       const raw = (await readStdin()).trim();
       if (!raw) throw new Error("hq2 page apply requires JSON input on stdin (--json-stdin).");
       const payload = JSON.parse(raw) as Record<string, unknown>;
+      if (!payload.threadId && flags.has("thread")) {
+        payload.threadId = flags.get("thread");
+      }
       if (remoteUrl && remoteToken) {
         const res = await callRemotePageServer(remoteUrl, remoteToken, "POST", "/api/pages/apply", payload);
         out(JSON.stringify(res, null, 2));
@@ -308,6 +315,9 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
       const raw = (await readStdin()).trim();
       if (!raw) throw new Error("hq2 page run requires JSON input on stdin (--json-stdin).");
       const payload = JSON.parse(raw) as Record<string, unknown>;
+      if (!payload.threadId && flags.has("thread")) {
+        payload.threadId = flags.get("thread");
+      }
       if (remoteUrl && remoteToken) {
         const res = await callRemotePageServer(remoteUrl, remoteToken, "POST", "/api/pages/run", payload);
         out(JSON.stringify(res, null, 2));
