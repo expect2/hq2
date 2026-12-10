@@ -184,12 +184,14 @@ import { ArtifactBrowserServer, type ReviewBatchNoteInput } from "./artifact-ser
 import {
   forwardToLiveAuthority,
   PageAskBridge,
+  PageAuthorityError,
   PageAuthorityServer,
   PageAuthorityStore,
   readLiveAuthorityLock,
   runPageCodeMode,
   type AskBridgeSessionInfo,
   type AskDispatchContext,
+  type FirstDraftNotice,
   type PageActor,
   type PageApplyOp,
   type PageApplyReceipt,
@@ -493,6 +495,7 @@ export class Hq2Daemon {
   private cachedProbes: HarnessProbeResult[] = [];
   private cachedBoardAuth?: BoardAuthStatus;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly inFlightFirstDraftNotices = new Set<string>();
   private started = false;
   private shuttingDown = false;
   private restoringQueues = false;
@@ -752,38 +755,80 @@ export class Hq2Daemon {
         }),
       pageRead: async (session, params) => {
         const actor = this.buildPageActorForSession(session);
+        const target = await this.resolvePageRequestTarget({
+          pageId: params.pageId,
+          threadId: params.threadId,
+          threadBinding: params.threadBinding,
+          callerSessionId: session.id,
+        });
+        const resolvedParams: PageReadRequest = {
+          ...params,
+          ...(target.pageId ? { pageId: target.pageId } : {}),
+          ...(target.threadBinding ? { threadBinding: target.threadBinding } : {}),
+        };
+        delete resolvedParams.threadId;
         return this.dispatchPageAuthority<PageReadResult>(
           "page.read",
           actor,
-          params as unknown as Record<string, unknown>,
-          () => this.pageStore.pageRead(actor, params),
+          resolvedParams as unknown as Record<string, unknown>,
+          () => this.pageStore.pageRead(actor, resolvedParams),
         );
       },
       pageApply: async (session, params) => {
         const actor = this.buildPageActorForSession(session);
+        const target = await this.resolvePageRequestTarget({
+          pageId: params.pageId,
+          threadId: params.threadId,
+          threadBinding: params.threadBinding,
+          callerSessionId: session.id,
+        });
+        const resolvedParams: PageApplyRequest = {
+          ...params,
+          ...(target.pageId ? { pageId: target.pageId } : {}),
+          ...(target.threadBinding ? { threadBinding: target.threadBinding } : {}),
+        };
+        delete resolvedParams.threadId;
         const receipt = await this.dispatchPageAuthority<PageApplyReceipt>(
           "page.apply",
           actor,
-          params as unknown as Record<string, unknown>,
-          () => this.pageStore.pageApply(actor, params),
+          resolvedParams as unknown as Record<string, unknown>,
+          () => this.pageStore.pageApply(actor, resolvedParams),
         );
         if (receipt.dispatchIntents.length > 0) {
           void this.pageAskBridge.handleDispatchIntents(receipt.dispatchIntents).catch(() => {});
+        }
+        if (receipt.firstDraftNoticePending) {
+          await this.deliverPendingFirstDraftNotices().catch(() => {});
         }
         return receipt;
       },
       pageRun: async (session, params) => {
         const actor = this.buildPageActorForSession(session);
+        const target = await this.resolvePageRequestTarget({
+          pageId: params.pageId,
+          threadId: params.threadId,
+          threadBinding: params.threadBinding,
+          callerSessionId: session.id,
+        });
+        const resolvedParams: PageRunRequest = {
+          ...params,
+          ...(target.pageId ? { pageId: target.pageId } : {}),
+          ...(target.threadBinding ? { threadBinding: target.threadBinding } : {}),
+        };
+        delete resolvedParams.threadId;
         const runRes = await this.dispatchPageAuthority<PageRunResult>(
           "page.run",
           actor,
-          params as unknown as Record<string, unknown>,
-          () => runPageCodeMode(this.pageStore, actor, params),
+          resolvedParams as unknown as Record<string, unknown>,
+          () => runPageCodeMode(this.pageStore, actor, resolvedParams),
         );
         if (runRes.applyReceipt?.dispatchIntents?.length) {
           void this.pageAskBridge
             .handleDispatchIntents(runRes.applyReceipt.dispatchIntents)
             .catch(() => {});
+        }
+        if (runRes.applyReceipt?.firstDraftNoticePending) {
+          await this.deliverPendingFirstDraftNotices().catch(() => {});
         }
         return runRes;
       },
@@ -1613,6 +1658,394 @@ export class Hq2Daemon {
   }
 
   /**
+   * Canonical thread-binding resolver shared by ALL Living Pages entry points
+   * (TUI `page.resolveThread`, MCP `page_read`/`page_apply`/`page_run`, and CLI `hq2 page`).
+   *
+   * 1. Reuses any existing authority binding for `(workspaceId, threadId)` first so callers
+   *    passing `"board"` vs `"hq/team-a"` NEVER fork a second Page.
+   * 2. Resolves the thread's actual owner from local workspace conversations or Board thread
+   *    metadata (never blindly trusting a guest agent's home team or stale active thread).
+   * 3. Produces canonical `source` matching `WorkspaceApp.tsx` (`team.boardChannel || channel || convId`).
+   */
+  async resolveCanonicalThreadBinding(params: {
+    threadId?: string;
+    threadBinding?: Partial<ThreadBinding>;
+    callerSessionId?: string;
+  }): Promise<ThreadBinding> {
+    const explicit = params.threadBinding;
+    const explicitWorkspaceId = explicit?.workspaceId?.trim() || undefined;
+    let threadId = params.threadId?.trim() || explicit?.threadId?.trim() || "";
+
+    if (!threadId) {
+      const caller = params.callerSessionId
+        ? this.findSession(params.callerSessionId)?.session
+        : undefined;
+      const activeThreads = [
+        ...new Set(
+          (caller?.activeBoardThreadIds && caller.activeBoardThreadIds.length > 0
+            ? caller.activeBoardThreadIds
+            : caller?.activeBoardThreadId
+              ? [caller.activeBoardThreadId]
+              : []
+          )
+            .map((id) => id.trim())
+            .filter(Boolean),
+        ),
+      ];
+      if (activeThreads.length === 1) {
+        threadId = activeThreads[0]!;
+      } else if (activeThreads.length > 1) {
+        throw new PageAuthorityError(
+          "ambiguous_thread",
+          `Ambiguous thread target: session has ${activeThreads.length} active threads (${activeThreads.join(", ")}). Pass an explicit "threadId" or "pageId".`,
+          400,
+        );
+      } else {
+        throw new PageAuthorityError(
+          "missing_thread_target",
+          'Missing "pageId" or "threadId": no single active thread is bound to this session. Pass an explicit "pageId", "threadId", or "threadBinding".',
+          400,
+        );
+      }
+    }
+
+    const lookupExistingBinding = async (
+      wsId: string,
+      tid: string,
+    ): Promise<ThreadBinding | null> => {
+      const found = await this.dispatchPageAuthority<{
+        pageId: string;
+        threadBinding: ThreadBinding;
+      } | null>(
+        "page.findThreadPageBinding",
+        null,
+        { workspaceId: wsId, threadId: tid },
+        () => this.pageStore.findThreadPageBinding(wsId, tid),
+      );
+      return found?.threadBinding ?? null;
+    };
+
+    const resolveWorkspaceForTeam = async (teamId?: string): Promise<string> => {
+      if (explicitWorkspaceId) return explicitWorkspaceId;
+      if (teamId) {
+        const standing = await this.dispatchPageAuthority<StandingTeamAdmission | null>(
+          "page.getStandingAdmission",
+          null,
+          { teamId },
+          () => this.pageStore.getStandingTeamAdmission(teamId) ?? null,
+        );
+        if (standing?.workspaceId?.trim()) {
+          return standing.workspaceId.trim();
+        }
+      }
+      return "default";
+    };
+
+    // (a) When workspaceId is explicitly given, reuse any existing authority binding first
+    if (explicitWorkspaceId) {
+      const existing = await lookupExistingBinding(explicitWorkspaceId, threadId);
+      if (existing) {
+        return existing;
+      }
+    }
+
+    const normalizeCh = (ch: string): string => ch.trim().toLowerCase().replace(/^#/, "");
+    const extractTitle = (text?: string): string | undefined => {
+      const firstLine = text?.split("\n").find((l) => l.trim())?.trim();
+      return firstLine ? firstLine.slice(0, 80) : undefined;
+    };
+    const isGenericSource = (src?: string): boolean => {
+      const norm = (src ?? "").trim().toLowerCase();
+      return !norm || norm === "board" || norm === "local";
+    };
+    const findTeamByChannel = (ch: string): Team | undefined => {
+      const target = normalizeCh(ch);
+      if (!target) return undefined;
+      return this.getMergedTeams().find((t) => normalizeCh(t.boardChannel) === target);
+    };
+    const findGroupByChannel = (ch: string) => {
+      const target = normalizeCh(ch);
+      if (!target) return undefined;
+      return this.workspaceStore
+        .getState()
+        .groups.find((g) => normalizeCh(g.boardChannel) === target);
+    };
+
+    // (b.1) Local workspace conversation thread
+    const localFound = this.workspaceStore.findLocalThread(threadId);
+    if (localFound) {
+      const canonicalThreadId =
+        localFound.thread.root.threadId?.trim() ||
+        localFound.thread.root.parentId?.trim() ||
+        localFound.thread.root.id?.trim() ||
+        threadId;
+      const canonicalLocal =
+        canonicalThreadId !== threadId
+          ? this.workspaceStore.findLocalThread(canonicalThreadId) ?? localFound
+          : localFound;
+      const owningConvId = canonicalLocal.conversationId;
+      const owningChannel = canonicalLocal.thread.root.channel?.trim() || undefined;
+      const owningTeam = owningConvId.startsWith("team:")
+        ? this.getMergedTeams().find((t) => t.id === owningConvId.slice("team:".length))
+        : owningChannel
+          ? findTeamByChannel(owningChannel)
+          : undefined;
+      const workspaceId = await resolveWorkspaceForTeam(owningTeam?.id);
+      const existingForRoot = await lookupExistingBinding(workspaceId, canonicalThreadId);
+      if (existingForRoot) {
+        return existingForRoot;
+      }
+      const canonicalSource = owningTeam?.boardChannel || owningChannel || owningConvId;
+      const threadTitle = extractTitle(canonicalLocal.thread.root.text) || explicit?.threadTitle;
+      return {
+        workspaceId,
+        source: canonicalSource,
+        threadId: canonicalThreadId,
+        ...(owningTeam ? { teamId: owningTeam.id } : {}),
+        ...(threadTitle ? { threadTitle } : {}),
+      };
+    }
+
+    // (b.2) Board thread metadata (cache first, then live lookup if Board router is configured)
+    const cachedRoot = this.boardRouter.getCachedMessage?.(threadId);
+    let boardChannel = cachedRoot?.channel?.trim() || "";
+    let boardRootText = cachedRoot?.text;
+    let canonicalBoardThreadId =
+      cachedRoot?.threadId?.trim() || cachedRoot?.parentId?.trim() || threadId;
+    if (!boardChannel && !threadId.startsWith("local_") && this.boardRouter.getResolvedTarget().configured) {
+      try {
+        const remoteThread = await this.boardRouter.readThread?.(threadId, { tail: 1 });
+        if (remoteThread?.root) {
+          boardChannel = remoteThread.root.channel?.trim() || "";
+          boardRootText = remoteThread.root.text;
+          canonicalBoardThreadId =
+            remoteThread.root.threadId?.trim() ||
+            remoteThread.root.parentId?.trim() ||
+            remoteThread.root.id?.trim() ||
+            canonicalBoardThreadId;
+        }
+      } catch {
+        // Fall through cleanly if live Board lookup fails transiently
+      }
+    }
+    if (boardChannel) {
+      const owningTeam = findTeamByChannel(boardChannel);
+      const owningGroup = !owningTeam ? findGroupByChannel(boardChannel) : undefined;
+      const workspaceId = await resolveWorkspaceForTeam(owningTeam?.id);
+      const existingForRoot = await lookupExistingBinding(workspaceId, canonicalBoardThreadId);
+      if (existingForRoot) {
+        return existingForRoot;
+      }
+      const canonicalSource = owningTeam?.boardChannel || owningGroup?.boardChannel || boardChannel;
+      const threadTitle = extractTitle(boardRootText) || explicit?.threadTitle;
+      return {
+        workspaceId,
+        source: canonicalSource,
+        threadId: canonicalBoardThreadId,
+        ...(owningTeam ? { teamId: owningTeam.id } : {}),
+        ...(threadTitle ? { threadTitle } : {}),
+      };
+    }
+
+    // (b.2.5) If Board/local metadata wasn't found, check existing binding in default workspace
+    if (!explicitWorkspaceId) {
+      const existingDefault = await lookupExistingBinding("default", threadId);
+      if (existingDefault) {
+        return existingDefault;
+      }
+    }
+
+    // (b.3) Explicit non-ambiguous threadBinding fallback (never guess a guest's home team!)
+    if (explicit) {
+      const explicitTeamId = explicit.teamId?.trim() || undefined;
+      const explicitTeam = explicitTeamId
+        ? this.getMergedTeams().find((t) => t.id === explicitTeamId)
+        : undefined;
+      const explicitNonGenericSource = !isGenericSource(explicit.source)
+        ? explicit.source?.trim()
+        : undefined;
+
+      if (explicitTeam) {
+        const workspaceId = await resolveWorkspaceForTeam(explicitTeam.id);
+        const existingForTeam = await lookupExistingBinding(workspaceId, threadId);
+        if (existingForTeam) return existingForTeam;
+        return {
+          workspaceId,
+          source:
+            explicitTeam.boardChannel ||
+            explicitNonGenericSource ||
+            explicit.source?.trim() ||
+            "board",
+          threadId,
+          teamId: explicitTeam.id,
+          ...(explicit.threadTitle ? { threadTitle: explicit.threadTitle } : {}),
+        };
+      }
+      if (explicitTeamId) {
+        const workspaceId = await resolveWorkspaceForTeam(explicitTeamId);
+        const existingForTeam = await lookupExistingBinding(workspaceId, threadId);
+        if (existingForTeam) return existingForTeam;
+        return {
+          workspaceId,
+          source: explicitNonGenericSource || explicit.source?.trim() || "board",
+          threadId,
+          teamId: explicitTeamId,
+          ...(explicit.threadTitle ? { threadTitle: explicit.threadTitle } : {}),
+        };
+      }
+      if (explicitNonGenericSource) {
+        const channelTeam = findTeamByChannel(explicitNonGenericSource);
+        const workspaceId = await resolveWorkspaceForTeam(channelTeam?.id);
+        const existingForChannel = await lookupExistingBinding(workspaceId, threadId);
+        if (existingForChannel) return existingForChannel;
+        return {
+          workspaceId,
+          source: channelTeam?.boardChannel || explicitNonGenericSource,
+          threadId,
+          ...(channelTeam ? { teamId: channelTeam.id } : {}),
+          ...(explicit.threadTitle ? { threadTitle: explicit.threadTitle } : {}),
+        };
+      }
+    }
+
+    throw new PageAuthorityError(
+      "thread_owner_unresolved",
+      `Cannot unambiguously resolve owner for thread "${threadId}". Ensure the thread exists on Board or local workspace, or pass an explicit "pageId" or "threadBinding" with "teamId" and "source".`,
+      400,
+    );
+  }
+
+  /**
+   * Resolves a Living Page request target: always prefers explicit `pageId`, otherwise resolves
+   * a canonical `ThreadBinding` from `threadId`, `threadBinding`, or the caller's single active thread.
+   */
+  private async resolvePageRequestTarget(params: {
+    pageId?: string;
+    threadId?: string;
+    threadBinding?: ThreadBinding;
+    callerSessionId?: string;
+  }): Promise<{ pageId?: string; threadBinding?: ThreadBinding }> {
+    const explicitPageId = params.pageId?.trim();
+    if (explicitPageId) {
+      return { pageId: explicitPageId };
+    }
+    const threadBinding = await this.resolveCanonicalThreadBinding({
+      threadId: params.threadId,
+      threadBinding: params.threadBinding,
+      callerSessionId: params.callerSessionId,
+    });
+    return { threadBinding };
+  }
+
+  /**
+   * Delivers any durable pending first-draft thread notices (credential-free, at-most-once).
+   * Safe to call after `page.apply`/`page.run`, on `Hq2Daemon.start()`, and on `watchdogTimer` ticks.
+   */
+  async deliverPendingFirstDraftNotices(): Promise<number> {
+    let pending: FirstDraftNotice[];
+    try {
+      pending = await this.dispatchPageAuthority<FirstDraftNotice[]>(
+        "page.listPendingFirstDraftNotices",
+        null,
+        {},
+        () => this.pageStore.listPendingFirstDraftNotices(),
+      );
+    } catch {
+      return 0;
+    }
+
+    let deliveredCount = 0;
+    for (const notice of pending) {
+      if (!notice.pageId || !notice.threadId) continue;
+      if (this.inFlightFirstDraftNotices.has(notice.pageId)) continue;
+      this.inFlightFirstDraftNotices.add(notice.pageId);
+      try {
+        const safeTitle = (notice.title || notice.pageId).replace(/\s+/g, " ").trim();
+        const text = `Started Living Page "${safeTitle}" (${notice.pageId}) — open draft in hq2 (press p in this thread) to review & co-edit.`;
+        let postedMessageId: string | undefined;
+
+        const localFound = this.workspaceStore.findLocalThread(notice.threadId);
+        if (localFound) {
+          const existingLocal = localFound.thread.replies.find(
+            (m) =>
+              m.labels?.hq2_page_notice === "first_draft" &&
+              m.labels?.hq2_page_id === notice.pageId,
+          );
+          if (existingLocal) {
+            postedMessageId = existingLocal.id;
+          } else {
+            const localMsg = this.workspaceStore.appendLocalMessage(localFound.conversationId, {
+              channel: localFound.thread.root.channel || notice.channel || localFound.conversationId,
+              threadId: localFound.thread.root.id || notice.threadId,
+              parentId: localFound.thread.root.id || notice.threadId,
+              text,
+              by: { name: notice.authorHandle || "hq2" },
+              labels: { hq2_page_id: notice.pageId, hq2_page_notice: "first_draft" },
+            });
+            postedMessageId = localMsg.id;
+            this.broadcastSnapshot();
+          }
+        } else if (
+          !notice.threadId.startsWith("local_") &&
+          this.boardRouter.getResolvedTarget().configured
+        ) {
+          let existingBoardId: string | undefined;
+          if (typeof this.boardRouter.readThread === "function") {
+            try {
+              const existingThread = await this.boardRouter.readThread(notice.threadId, { tail: 50 });
+              const existingReply = existingThread?.replies?.find(
+                (m) =>
+                  m.labels?.hq2_page_notice === "first_draft" &&
+                  m.labels?.hq2_page_id === notice.pageId,
+              );
+              if (existingReply?.id) {
+                existingBoardId = existingReply.id;
+              }
+            } catch {
+              // Proceed to idempotent replyToThread (which carries idempotencyKey)
+            }
+          }
+          if (existingBoardId) {
+            postedMessageId = existingBoardId;
+          } else {
+            const authorSession = this.getMergedSessions().find(
+              (s) => (s.boardProfile || s.id) === notice.authorId,
+            );
+            const posted = await this.boardRouter.replyToThread({
+              threadId: notice.threadId,
+              text,
+              ...(authorSession?.boardProfile ? { asProfile: authorSession.boardProfile } : {}),
+              idempotencyKey: `hq2-page-first-draft-${notice.pageId}`,
+              labels: { hq2_page_id: notice.pageId, hq2_page_notice: "first_draft" },
+            });
+            if (posted?.id) {
+              postedMessageId = posted.id;
+            }
+          }
+        }
+
+        if (postedMessageId) {
+          await this.dispatchPageAuthority(
+            "page.markFirstDraftNoticePosted",
+            null,
+            { pageId: notice.pageId, messageId: postedMessageId },
+            () => this.pageStore.markFirstDraftNoticePosted(notice.pageId, postedMessageId),
+          );
+          deliveredCount += 1;
+        }
+      } catch (err) {
+        this.log(
+          "warn",
+          `First-draft Living Page notice for ${notice.pageId} deferred: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      } finally {
+        this.inFlightFirstDraftNotices.delete(notice.pageId);
+      }
+    }
+    return deliveredCount;
+  }
+
+  /**
    * Syncs a team's standing Living Pages admission (persistent team agents + workspace operator owner)
    * into the active Page Authority (forwarding to a live `PageAuthorityServer` if running).
    */
@@ -1628,7 +2061,12 @@ export class Hq2Daemon {
     if (!team) return null;
     const workspaceId = options?.workspaceId?.trim() || "default";
     const op = options?.operator ?? { actorId: "human:operator", handle: "operator" };
-    const existing = this.pageStore.getStandingTeamAdmission(team.id);
+    const existing = await this.dispatchPageAuthority<StandingTeamAdmission | null>(
+      "page.getStandingAdmission",
+      null,
+      { teamId: team.id },
+      () => this.pageStore.getStandingTeamAdmission(team.id) ?? null,
+    );
     const persistentAgents = this.getMergedSessions()
       .filter((s) => s.teamId === team.id && s.kind !== "work" && s.kind !== "assistant")
       .map((s) => ({
@@ -1638,23 +2076,31 @@ export class Hq2Daemon {
         harness: s.harness,
         supportsIsolation: true,
       }));
+    const designatedHumanOwner = options?.operator ?? existing?.designatedHumanOwner ?? op;
     const humanMembers =
       options?.humanMembers ??
       (existing?.humanMembers?.length
         ? existing.humanMembers
-        : [{ actorId: op.actorId, handle: op.handle, displayName: op.displayName, role: "editor" as const }]);
+        : [
+            {
+              actorId: designatedHumanOwner.actorId,
+              handle: designatedHumanOwner.handle,
+              displayName: designatedHumanOwner.displayName,
+              role: "editor" as const,
+            },
+          ]);
     const admission: StandingTeamAdmission = {
       teamId: team.id,
       workspaceId: options?.workspaceId?.trim() || existing?.workspaceId || workspaceId,
-      designatedHumanOwner: options?.operator ?? existing?.designatedHumanOwner ?? op,
+      designatedHumanOwner,
       humanMembers,
       agents: persistentAgents,
-      grantedBy: op.actorId,
-      grantedAt: new Date().toISOString(),
+      grantedBy: options?.operator?.actorId ?? existing?.grantedBy ?? op.actorId,
+      grantedAt: existing?.grantedAt ?? new Date().toISOString(),
     };
     await this.dispatchPageAuthority(
       "page.setStandingAdmission",
-      { actorId: op.actorId, kind: "human", handle: op.handle },
+      { actorId: admission.grantedBy, kind: "human", handle: designatedHumanOwner.handle },
       { admission },
       () => {
         this.pageStore.setStandingTeamAdmission(admission);
@@ -2095,6 +2541,14 @@ export class Hq2Daemon {
     // Re-evaluate any persisted unassigned role-addressed messages on startup
     await this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
 
+    // Auto-admit existing teams into Living Pages without clobbering existing owners/roles/revocations
+    for (const team of this.getMergedTeams()) {
+      await this.syncTeamPageAdmissionWithRetry(team.id);
+    }
+
+    // Drain any durable pending Living Pages first-draft notices from prior runs
+    await this.deliverPendingFirstDraftNotices().catch(() => {});
+
     // Start remote SSH host proxies
     for (const host of this.state.hosts) {
       this.ensureRemoteProxy(host);
@@ -2113,6 +2567,7 @@ export class Hq2Daemon {
     // Start tmux watchdog
     this.watchdogTimer = setInterval(() => {
       void this.reconcileTmuxAndRecover({ isBoot: false });
+      void this.deliverPendingFirstDraftNotices().catch(() => {});
       void this.connectExternalPageEventStream().catch(() => {});
     }, this.watchdogIntervalMs);
     this.watchdogTimer.unref?.();
@@ -18367,17 +18822,58 @@ export class Hq2Daemon {
         );
       case "page.read": {
         const actor = this.resolvePageActorFromRpc(p);
-        return this.dispatchPageAuthority("page.read", actor, p, () =>
-          this.pageStore.pageRead(actor, p as unknown as PageReadRequest),
+        const callerSessionId =
+          typeof p.callerSessionId === "string" && p.callerSessionId.trim()
+            ? p.callerSessionId.trim()
+            : undefined;
+        const target = await this.resolvePageRequestTarget({
+          pageId: typeof p.pageId === "string" ? p.pageId : undefined,
+          threadId: typeof p.threadId === "string" ? p.threadId : undefined,
+          threadBinding:
+            p.threadBinding && typeof p.threadBinding === "object"
+              ? (p.threadBinding as ThreadBinding)
+              : undefined,
+          callerSessionId,
+        });
+        const readReq: PageReadRequest = {
+          ...(target.pageId ? { pageId: target.pageId } : {}),
+          ...(target.threadBinding ? { threadBinding: target.threadBinding } : {}),
+          ...(typeof p.includeBlocks === "boolean" ? { includeBlocks: p.includeBlocks } : {}),
+          ...(Array.isArray(p.blockIds) ? { blockIds: p.blockIds as string[] } : {}),
+          ...(typeof p.tableId === "string" ? { tableId: p.tableId } : {}),
+          ...(Array.isArray(p.rowIds) ? { rowIds: p.rowIds as string[] } : {}),
+          ...(typeof p.includeProposals === "boolean"
+            ? { includeProposals: p.includeProposals }
+            : {}),
+          ...(typeof p.includeComments === "boolean" ? { includeComments: p.includeComments } : {}),
+          ...(typeof p.includeAsks === "boolean" ? { includeAsks: p.includeAsks } : {}),
+          ...(typeof p.sinceSeq === "number" ? { sinceSeq: p.sinceSeq } : {}),
+        };
+        return this.dispatchPageAuthority(
+          "page.read",
+          actor,
+          readReq as unknown as Record<string, unknown>,
+          () => this.pageStore.pageRead(actor, readReq),
         );
       }
       case "page.apply": {
         const actor = this.resolvePageActorFromRpc(p);
-        const applyReq = {
-          ...(typeof p.pageId === "string" ? { pageId: p.pageId } : {}),
-          ...(p.threadBinding && typeof p.threadBinding === "object"
-            ? { threadBinding: p.threadBinding as ThreadBinding }
-            : {}),
+        const callerSessionId =
+          typeof p.callerSessionId === "string" && p.callerSessionId.trim()
+            ? p.callerSessionId.trim()
+            : undefined;
+        const target = await this.resolvePageRequestTarget({
+          pageId: typeof p.pageId === "string" ? p.pageId : undefined,
+          threadId: typeof p.threadId === "string" ? p.threadId : undefined,
+          threadBinding:
+            p.threadBinding && typeof p.threadBinding === "object"
+              ? (p.threadBinding as ThreadBinding)
+              : undefined,
+          callerSessionId,
+        });
+        const applyReq: PageApplyRequest = {
+          ...(target.pageId ? { pageId: target.pageId } : {}),
+          ...(target.threadBinding ? { threadBinding: target.threadBinding } : {}),
           opId: String(p.opId ?? ""),
           ops: Array.isArray(p.ops) ? (p.ops as PageApplyOp[]) : [],
           ...(typeof p.requesterId === "string" ? { requesterId: p.requesterId } : {}),
@@ -18385,21 +18881,35 @@ export class Hq2Daemon {
         const receipt = await this.dispatchPageAuthority<PageApplyReceipt>(
           "page.apply",
           actor,
-          applyReq,
+          applyReq as unknown as Record<string, unknown>,
           () => this.pageStore.pageApply(actor, applyReq),
         );
         if (receipt.dispatchIntents.length > 0) {
           void this.pageAskBridge.handleDispatchIntents(receipt.dispatchIntents).catch(() => {});
         }
+        if (receipt.firstDraftNoticePending) {
+          await this.deliverPendingFirstDraftNotices().catch(() => {});
+        }
         return receipt;
       }
       case "page.run": {
         const actor = this.resolvePageActorFromRpc(p);
-        const runReq = {
-          ...(typeof p.pageId === "string" ? { pageId: p.pageId } : {}),
-          ...(p.threadBinding && typeof p.threadBinding === "object"
-            ? { threadBinding: p.threadBinding as ThreadBinding }
-            : {}),
+        const callerSessionId =
+          typeof p.callerSessionId === "string" && p.callerSessionId.trim()
+            ? p.callerSessionId.trim()
+            : undefined;
+        const target = await this.resolvePageRequestTarget({
+          pageId: typeof p.pageId === "string" ? p.pageId : undefined,
+          threadId: typeof p.threadId === "string" ? p.threadId : undefined,
+          threadBinding:
+            p.threadBinding && typeof p.threadBinding === "object"
+              ? (p.threadBinding as ThreadBinding)
+              : undefined,
+          callerSessionId,
+        });
+        const runReq: PageRunRequest = {
+          ...(target.pageId ? { pageId: target.pageId } : {}),
+          ...(target.threadBinding ? { threadBinding: target.threadBinding } : {}),
           opId: String(p.opId ?? ""),
           code: String(p.code ?? ""),
           ...(p.input !== undefined ? { input: p.input } : {}),
@@ -18408,13 +18918,16 @@ export class Hq2Daemon {
         const runRes = await this.dispatchPageAuthority<PageRunResult>(
           "page.run",
           actor,
-          runReq,
+          runReq as unknown as Record<string, unknown>,
           () => runPageCodeMode(this.pageStore, actor, runReq),
         );
         if (runRes.applyReceipt?.dispatchIntents?.length) {
           void this.pageAskBridge
             .handleDispatchIntents(runRes.applyReceipt.dispatchIntents)
             .catch(() => {});
+        }
+        if (runRes.applyReceipt?.firstDraftNoticePending) {
+          await this.deliverPendingFirstDraftNotices().catch(() => {});
         }
         return runRes;
       }
@@ -18440,15 +18953,27 @@ export class Hq2Daemon {
       }
       case "page.resolveThread": {
         const actor = this.resolvePageActorFromRpc(p);
+        const callerSessionId =
+          typeof p.callerSessionId === "string" && p.callerSessionId.trim()
+            ? p.callerSessionId.trim()
+            : undefined;
         const materialize = p.materialize === true;
+        const canonicalBinding = await this.resolveCanonicalThreadBinding({
+          threadId: typeof p.threadId === "string" ? p.threadId : undefined,
+          threadBinding:
+            p.threadBinding && typeof p.threadBinding === "object"
+              ? (p.threadBinding as ThreadBinding)
+              : undefined,
+          callerSessionId,
+        });
         return this.dispatchPageAuthority(
           "page.resolveThread",
           actor,
-          { threadBinding: p.threadBinding, materialize },
+          { threadBinding: canonicalBinding, materialize },
           () =>
             materialize
-              ? this.pageStore.materializeThreadPage(actor, p.threadBinding as ThreadBinding)
-              : this.pageStore.resolveThreadPage(actor, p.threadBinding as ThreadBinding),
+              ? this.pageStore.materializeThreadPage(actor, canonicalBinding)
+              : this.pageStore.resolveThreadPage(actor, canonicalBinding),
         );
       }
       case "page.mintBrowserRedeemUrl": {
