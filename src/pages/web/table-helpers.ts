@@ -1,4 +1,4 @@
-import type { TableColumn, TableData } from "../types.js";
+import type { PageBlock, TableBlock, TableColumn, TableData } from "../types.js";
 
 export type ConnectionState = "connecting" | "synced" | "reconnecting" | "offline" | "quarantined" | "revoked";
 
@@ -376,4 +376,60 @@ export function computeSharedReorderFromPersonalView(
   const seen = new Set(visibleOrderedRowIds);
   const tail = table.rowOrder.filter((id) => !seen.has(id) && Boolean(table.rows[id]));
   return [...visibleOrderedRowIds, ...tail];
+}
+
+const PROPOSAL_ROW_LABEL_MAX_CHARS = 36;
+
+/**
+ * Formats a table cell proposal target into a human-readable `"<rowLabel> · <colName>"` label
+ * with a raw `"<rowId>.<colId>"` tooltip for Review cards.
+ */
+export function formatProposalCellTarget(
+  blocks: PageBlock[] | undefined,
+  tableId: string | undefined,
+  rowId: string,
+  colId: string,
+  _expectedValue?: unknown,
+): { label: string; tooltip: string } {
+  const tableBlocks = (blocks ?? []).filter((b): b is TableBlock => b.type === "table");
+  const matchedBlock =
+    (tableId ? tableBlocks.find((b) => b.table.tableId === tableId) : undefined) ??
+    tableBlocks.find((b) => Boolean(b.table.rows[rowId]) || b.table.rowOrder.includes(rowId));
+  const table = matchedBlock?.table;
+
+  const col = table?.columns.find((c) => c.colId === colId);
+  const colName = col?.name?.trim() ? col.name : colId;
+
+  let rowLabel: string | null = null;
+  if (table) {
+    const row = table.rows[rowId];
+    const rowIndex = table.rowOrder.indexOf(rowId);
+    const primaryCol = table.columns.find((c) => c.type !== "checkbox");
+    if (row && primaryCol && primaryCol.colId !== colId) {
+      const rawPrimary = row.cells[primaryCol.colId]?.value;
+      if (typeof rawPrimary === "string" && rawPrimary.trim().length > 0) {
+        const trimmed = rawPrimary.trim();
+        rowLabel =
+          trimmed.length > PROPOSAL_ROW_LABEL_MAX_CHARS
+            ? `${trimmed.slice(0, PROPOSAL_ROW_LABEL_MAX_CHARS - 1).trimEnd()}…`
+            : trimmed;
+      } else if (typeof rawPrimary === "number" && Number.isFinite(rawPrimary)) {
+        const text = String(rawPrimary);
+        rowLabel =
+          text.length > PROPOSAL_ROW_LABEL_MAX_CHARS
+            ? `${text.slice(0, PROPOSAL_ROW_LABEL_MAX_CHARS - 1)}…`
+            : text;
+      }
+    }
+    if (!rowLabel) {
+      rowLabel = rowIndex >= 0 ? `Row ${rowIndex + 1}` : rowId;
+    }
+  } else {
+    rowLabel = rowId;
+  }
+
+  return {
+    label: `${rowLabel} · ${colName}`,
+    tooltip: `${rowId}.${colId}`,
+  };
 }

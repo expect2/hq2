@@ -369,6 +369,9 @@ export class Hq2Daemon {
   private embeddedPageServer: PageAuthorityServer | null = null;
   private unsubPageDispatchIntents: (() => void) | null = null;
   private externalPageEventsAbort: AbortController | null = null;
+  private externalPageEventsKey: string | null = null;
+  private externalPageEventsRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private externalPageEventsRetryDelayMs = 500;
 
   private readonly homeDirOverride?: string;
   private readonly hq2Bin: string;
@@ -665,12 +668,12 @@ export class Hq2Daemon {
           { pageId, taskId },
           () => this.pageStore.getTaskState(pageId, taskId),
         ),
-      claimTask: (pageId, taskId, attemptId) =>
+      claimTask: (pageId, taskId, attemptId, claimOwnerId) =>
         this.dispatchPageAuthority<PageAskTask>(
           "page.claimTask",
           null,
-          { pageId, taskId, attemptId },
-          () => this.pageStore.claimTask(pageId, taskId, attemptId),
+          { pageId, taskId, attemptId, ...(claimOwnerId ? { claimOwnerId } : {}) },
+          () => this.pageStore.claimTask(pageId, taskId, attemptId, claimOwnerId),
         ),
       recordTaskDisconnected: (pageId, taskId) =>
         this.dispatchPageAuthority<PageAskTask>(
@@ -1521,30 +1524,70 @@ export class Hq2Daemon {
     return srv;
   }
 
+  private clearExternalPageEventsRetryTimer(): void {
+    if (this.externalPageEventsRetryTimer) {
+      clearTimeout(this.externalPageEventsRetryTimer);
+      this.externalPageEventsRetryTimer = null;
+    }
+  }
+
+  private scheduleExternalPageEventReconnect(): void {
+    if (this.shuttingDown || this.externalPageEventsRetryTimer) return;
+    const delayMs = this.externalPageEventsRetryDelayMs;
+    this.externalPageEventsRetryDelayMs = Math.min(2_000, this.externalPageEventsRetryDelayMs * 2);
+    this.externalPageEventsRetryTimer = setTimeout(() => {
+      this.externalPageEventsRetryTimer = null;
+      if (this.shuttingDown) return;
+      void this.connectExternalPageEventStream().catch(() => {});
+    }, delayMs);
+    this.externalPageEventsRetryTimer.unref?.();
+  }
+
   /**
    * Subscribes to SSE `dispatch_intents` events from an external standalone `PageAuthorityServer`
-   * if one is running on `this.pageStore.dataDir`.
+   * if one is running on `this.pageStore.dataDir`. Idempotent for the active lock key, cleans up
+   * when the external lock disappears or belongs to our own embedded server, and schedules a
+   * bounded reconnect on transient drops.
    */
   async connectExternalPageEventStream(): Promise<boolean> {
+    if (this.shuttingDown) return false;
     const lock = readLiveAuthorityLock(this.pageStore.dataDir);
     if (!lock || (this.embeddedPageServer && lock.pid === process.pid)) {
+      this.clearExternalPageEventsRetryTimer();
+      this.externalPageEventsAbort?.abort();
+      this.externalPageEventsAbort = null;
+      this.externalPageEventsKey = null;
+      this.externalPageEventsRetryDelayMs = 500;
       return false;
     }
+    const lockKey = `${lock.pid}:${lock.url}:${lock.serviceToken}`;
+    if (
+      this.externalPageEventsKey === lockKey &&
+      this.externalPageEventsAbort &&
+      !this.externalPageEventsAbort.signal.aborted
+    ) {
+      return true;
+    }
+    this.clearExternalPageEventsRetryTimer();
     this.externalPageEventsAbort?.abort();
     const ac = new AbortController();
     this.externalPageEventsAbort = ac;
+    this.externalPageEventsKey = lockKey;
     void (async () => {
+      let reader: { cancel(): Promise<unknown> } | null = null;
       try {
         const resp = await fetch(`${lock.url.replace(/\/$/, "")}/api/service/events`, {
           headers: { Authorization: `Bearer ${lock.serviceToken}` },
           signal: ac.signal,
         });
         if (!resp.ok || !resp.body) return;
-        const reader = resp.body.getReader();
+        this.externalPageEventsRetryDelayMs = 500;
+        const streamReader = resp.body.getReader();
+        reader = streamReader;
         const decoder = new TextDecoder();
         let buf = "";
         while (!ac.signal.aborted) {
-          const { done, value } = await reader.read();
+          const { done, value } = await streamReader.read();
           if (done) break;
           buf += decoder.decode(value, { stream: true });
           let idx: number;
@@ -1569,6 +1612,26 @@ export class Hq2Daemon {
         }
       } catch {
         // stream closed or aborted
+      } finally {
+        if (reader) {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore
+          }
+        }
+        if (this.externalPageEventsAbort === ac) {
+          this.externalPageEventsAbort = null;
+          if (this.externalPageEventsKey === lockKey) {
+            this.externalPageEventsKey = null;
+          }
+          if (!this.shuttingDown && !ac.signal.aborted) {
+            const liveLock = readLiveAuthorityLock(this.pageStore.dataDir);
+            if (liveLock && !(this.embeddedPageServer && liveLock.pid === process.pid)) {
+              this.scheduleExternalPageEventReconnect();
+            }
+          }
+        }
       }
     })();
     return true;
@@ -1588,6 +1651,7 @@ export class Hq2Daemon {
   ): Promise<T> {
     const forwarded = await forwardToLiveAuthority<T>(this.pageStore.dataDir, method, actor, params);
     if (forwarded.forwarded) {
+      void this.connectExternalPageEventStream().catch(() => {});
       return forwarded.result;
     }
     return await localFn();
@@ -1684,19 +1748,42 @@ export class Hq2Daemon {
     // (b.1) Local workspace conversation thread
     const localFound = this.workspaceStore.findLocalThread(threadId);
     if (localFound) {
-      const owningConvId = localFound.conversationId;
-      const owningChannel = localFound.thread.root.channel?.trim() || undefined;
+      const canonicalThreadId =
+        localFound.thread.root.threadId?.trim() ||
+        localFound.thread.root.parentId?.trim() ||
+        localFound.thread.root.id?.trim() ||
+        threadId;
+      const canonicalLocal =
+        canonicalThreadId !== threadId
+          ? this.workspaceStore.findLocalThread(canonicalThreadId) ?? localFound
+          : localFound;
+      if (canonicalThreadId !== threadId) {
+        const existingForRoot = await this.dispatchPageAuthority<{
+          pageId: string;
+          threadBinding: ThreadBinding;
+        } | null>(
+          "page.findThreadPageBinding",
+          null,
+          { workspaceId, threadId: canonicalThreadId },
+          () => this.pageStore.findThreadPageBinding(workspaceId, canonicalThreadId),
+        );
+        if (existingForRoot?.threadBinding) {
+          return existingForRoot.threadBinding;
+        }
+      }
+      const owningConvId = canonicalLocal.conversationId;
+      const owningChannel = canonicalLocal.thread.root.channel?.trim() || undefined;
       const owningTeam = owningConvId.startsWith("team:")
         ? this.getMergedTeams().find((t) => t.id === owningConvId.slice("team:".length))
         : owningChannel
           ? findTeamByChannel(owningChannel)
           : undefined;
       const canonicalSource = owningTeam?.boardChannel || owningChannel || owningConvId;
-      const threadTitle = extractTitle(localFound.thread.root.text) || explicit?.threadTitle;
+      const threadTitle = extractTitle(canonicalLocal.thread.root.text) || explicit?.threadTitle;
       return {
         workspaceId,
         source: canonicalSource,
-        threadId,
+        threadId: canonicalThreadId,
         ...(owningTeam ? { teamId: owningTeam.id } : {}),
         ...(threadTitle ? { threadTitle } : {}),
       };
@@ -1706,18 +1793,34 @@ export class Hq2Daemon {
     const cachedRoot = this.boardRouter.getCachedMessage?.(threadId);
     let boardChannel = cachedRoot?.channel?.trim() || "";
     let boardRootText = cachedRoot?.text;
+    let canonicalBoardThreadId = cachedRoot?.threadId?.trim() || threadId;
     if (!boardChannel && !threadId.startsWith("local_") && this.boardRouter.getResolvedTarget().configured) {
       try {
         const remoteThread = await this.boardRouter.readThread?.(threadId, { tail: 1 });
         if (remoteThread?.root) {
           boardChannel = remoteThread.root.channel?.trim() || "";
           boardRootText = remoteThread.root.text;
+          canonicalBoardThreadId = remoteThread.root.id?.trim() || canonicalBoardThreadId;
         }
       } catch {
         // Fall through cleanly if live Board lookup fails transiently
       }
     }
     if (boardChannel) {
+      if (canonicalBoardThreadId !== threadId) {
+        const existingForRoot = await this.dispatchPageAuthority<{
+          pageId: string;
+          threadBinding: ThreadBinding;
+        } | null>(
+          "page.findThreadPageBinding",
+          null,
+          { workspaceId, threadId: canonicalBoardThreadId },
+          () => this.pageStore.findThreadPageBinding(workspaceId, canonicalBoardThreadId),
+        );
+        if (existingForRoot?.threadBinding) {
+          return existingForRoot.threadBinding;
+        }
+      }
       const owningTeam = findTeamByChannel(boardChannel);
       const owningGroup = !owningTeam ? findGroupByChannel(boardChannel) : undefined;
       const canonicalSource = owningTeam?.boardChannel || owningGroup?.boardChannel || boardChannel;
@@ -1725,7 +1828,7 @@ export class Hq2Daemon {
       return {
         workspaceId,
         source: canonicalSource,
-        threadId,
+        threadId: canonicalBoardThreadId,
         ...(owningTeam ? { teamId: owningTeam.id } : {}),
         ...(threadTitle ? { threadTitle } : {}),
       };
@@ -1833,32 +1936,61 @@ export class Hq2Daemon {
 
         const localFound = this.workspaceStore.findLocalThread(notice.threadId);
         if (localFound) {
-          const localMsg = this.workspaceStore.appendLocalMessage(localFound.conversationId, {
-            channel: localFound.thread.root.channel || notice.channel || localFound.conversationId,
-            threadId: notice.threadId,
-            parentId: notice.threadId,
-            text,
-            by: { name: notice.authorHandle || "hq2" },
-            labels: { hq2_page_id: notice.pageId, hq2_page_notice: "first_draft" },
-          });
-          postedMessageId = localMsg.id;
-          this.broadcastSnapshot();
+          const existingLocal = localFound.thread.replies.find(
+            (m) =>
+              m.labels?.hq2_page_notice === "first_draft" &&
+              m.labels?.hq2_page_id === notice.pageId,
+          );
+          if (existingLocal) {
+            postedMessageId = existingLocal.id;
+          } else {
+            const localMsg = this.workspaceStore.appendLocalMessage(localFound.conversationId, {
+              channel: localFound.thread.root.channel || notice.channel || localFound.conversationId,
+              threadId: localFound.thread.root.id || notice.threadId,
+              parentId: localFound.thread.root.id || notice.threadId,
+              text,
+              by: { name: notice.authorHandle || "hq2" },
+              labels: { hq2_page_id: notice.pageId, hq2_page_notice: "first_draft" },
+            });
+            postedMessageId = localMsg.id;
+            this.broadcastSnapshot();
+          }
         } else if (
           !notice.threadId.startsWith("local_") &&
           this.boardRouter.getResolvedTarget().configured
         ) {
-          const authorSession = this.getMergedSessions().find(
-            (s) => (s.boardProfile || s.id) === notice.authorId,
-          );
-          const posted = await this.boardRouter.replyToThread({
-            threadId: notice.threadId,
-            text,
-            ...(authorSession?.boardProfile ? { asProfile: authorSession.boardProfile } : {}),
-            idempotencyKey: `hq2-page-first-draft-${notice.pageId}`,
-            labels: { hq2_page_id: notice.pageId, hq2_page_notice: "first_draft" },
-          });
-          if (posted?.id) {
-            postedMessageId = posted.id;
+          let existingBoardId: string | undefined;
+          if (typeof this.boardRouter.readThread === "function") {
+            try {
+              const existingThread = await this.boardRouter.readThread(notice.threadId, { tail: 50 });
+              const existingReply = existingThread?.replies?.find(
+                (m) =>
+                  m.labels?.hq2_page_notice === "first_draft" &&
+                  m.labels?.hq2_page_id === notice.pageId,
+              );
+              if (existingReply?.id) {
+                existingBoardId = existingReply.id;
+              }
+            } catch {
+              // Proceed to idempotent replyToThread (which carries idempotencyKey)
+            }
+          }
+          if (existingBoardId) {
+            postedMessageId = existingBoardId;
+          } else {
+            const authorSession = this.getMergedSessions().find(
+              (s) => (s.boardProfile || s.id) === notice.authorId,
+            );
+            const posted = await this.boardRouter.replyToThread({
+              threadId: notice.threadId,
+              text,
+              ...(authorSession?.boardProfile ? { asProfile: authorSession.boardProfile } : {}),
+              idempotencyKey: `hq2-page-first-draft-${notice.pageId}`,
+              labels: { hq2_page_id: notice.pageId, hq2_page_notice: "first_draft" },
+            });
+            if (posted?.id) {
+              postedMessageId = posted.id;
+            }
           }
         }
 
@@ -2399,10 +2531,14 @@ export class Hq2Daemon {
       await this.startUnixSocketServer();
     }
 
+    // Subscribe to external standalone `hq2 page serve` SSE dispatch_intents if already running
+    void this.connectExternalPageEventStream().catch(() => {});
+
     // Start tmux watchdog
     this.watchdogTimer = setInterval(() => {
       void this.reconcileTmuxAndRecover({ isBoot: false });
       void this.deliverPendingFirstDraftNotices().catch(() => {});
+      void this.connectExternalPageEventStream().catch(() => {});
     }, this.watchdogIntervalMs);
     this.watchdogTimer.unref?.();
 
@@ -2543,8 +2679,11 @@ export class Hq2Daemon {
     await runStep("mcpServer.close", () => this.mcpServer.close());
     this.unsubPageDispatchIntents?.();
     this.unsubPageDispatchIntents = null;
+    this.pageAskBridge.dispose();
+    this.clearExternalPageEventsRetryTimer();
     this.externalPageEventsAbort?.abort();
     this.externalPageEventsAbort = null;
+    this.externalPageEventsKey = null;
     if (this.embeddedPageServer) {
       const pageSrv = this.embeddedPageServer;
       this.embeddedPageServer = null;

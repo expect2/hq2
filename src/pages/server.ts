@@ -1302,6 +1302,7 @@ export class PageAuthorityServer {
           String(p.pageId ?? ""),
           String(p.taskId ?? ""),
           String(p.attemptId ?? ""),
+          typeof p.claimOwnerId === "string" && p.claimOwnerId.trim() ? p.claimOwnerId.trim() : undefined,
         );
       case "page.heartbeatTask":
         return this.store.heartbeatTask(
@@ -1452,6 +1453,14 @@ export class PageAuthorityServer {
         req.on("close", () => {
           this.serviceEventClients.delete(res);
         });
+        const pendingIntents = this.store.listPendingDispatchIntents();
+        if (pendingIntents.length > 0) {
+          try {
+            res.write(`event: dispatch_intents\ndata: ${JSON.stringify({ intents: pendingIntents })}\n\n`);
+          } catch {
+            this.serviceEventClients.delete(res);
+          }
+        }
         return;
       }
 

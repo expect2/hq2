@@ -1,5 +1,8 @@
+import { randomUUID } from "node:crypto";
 import type { AskDispatchContext } from "./store.js";
 import type { PageAskTask, PostCommitDispatchIntent } from "./types.js";
+
+const CLAIM_RETRY_BACKOFFS_MS = [150, 300, 600, 1200, 2000] as const;
 
 export interface AskBridgeSessionInfo {
   id: string;
@@ -22,7 +25,12 @@ export interface PageAskBridgeDeps {
   getSessionById: (sessionId: string) => AskBridgeSessionInfo | null;
   getAskDispatchContext: (pageId: string, askId: string) => Promise<AskDispatchContext | null>;
   getTaskState?: (pageId: string, taskId: string) => Promise<PageAskTask | null>;
-  claimTask: (pageId: string, taskId: string, attemptId: string) => Promise<PageAskTask>;
+  claimTask: (
+    pageId: string,
+    taskId: string,
+    attemptId: string,
+    claimOwnerId?: string,
+  ) => Promise<PageAskTask>;
   recordTaskDisconnected: (pageId: string, taskId: string) => Promise<PageAskTask>;
   markTaskEndedWithoutAnswer: (
     pageId: string,
@@ -101,12 +109,31 @@ export function buildPageAskWakePrompt(
  * with zero Board leakage.
  */
 export class PageAskBridge {
+  private readonly claimOwnerId = `bridge_${randomUUID().slice(0, 12)}`;
   private readonly seenAttempts = new Set<string>();
+  private readonly claimRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly queuedBySession = new Map<string, PostCommitDispatchIntent[]>();
   private readonly activeBySession = new Map<string, ActiveClaimedAsk[]>();
   private readonly sessionChains = new Map<string, Promise<void>>();
+  private disposed = false;
 
   constructor(private readonly deps: PageAskBridgeDeps) {}
+
+  dispose(): void {
+    this.disposed = true;
+    for (const timer of this.claimRetryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.claimRetryTimers.clear();
+  }
+
+  private clearClaimRetryTimer(attemptKey: string): void {
+    const existing = this.claimRetryTimers.get(attemptKey);
+    if (existing) {
+      clearTimeout(existing);
+      this.claimRetryTimers.delete(attemptKey);
+    }
+  }
 
   /** Serializes all state transitions for a given sessionId on a single FIFO promise chain. */
   private enqueueSessionOp(sessionId: string, fn: () => Promise<void>): Promise<void> {
@@ -127,9 +154,14 @@ export class PageAskBridge {
     }
   }
 
-  private async dispatchSingleIntent(intent: PostCommitDispatchIntent): Promise<void> {
+  private async dispatchSingleIntent(
+    intent: PostCommitDispatchIntent,
+    retryCount = 0,
+  ): Promise<void> {
+    if (this.disposed) return;
     const attemptKey = `${intent.taskId}:${intent.attemptId}`;
     if (this.seenAttempts.has(attemptKey)) return;
+    this.clearClaimRetryTimer(attemptKey);
     this.seenAttempts.add(attemptKey);
 
     const initialSession = this.deps.findSessionForRecipient(
@@ -188,7 +220,7 @@ export class PageAskBridge {
         return;
       }
 
-      await this.deliverNowUnlocked(session, intent);
+      await this.deliverNowUnlocked(session, intent, retryCount);
     });
   }
 
@@ -220,13 +252,44 @@ export class PageAskBridge {
   private async deliverNowUnlocked(
     session: AskBridgeSessionInfo,
     intent: PostCommitDispatchIntent,
+    retryCount = 0,
   ): Promise<void> {
-    // Claim strictly under the authority page lock (`waiting_to_deliver` + matching `attemptId`);
-    // this works on any private page without operator membership and prevents delayed dispatches
-    // from reopening a cancelled, answered, or failed Ask.
+    // Claim strictly under the authority page lock (`waiting_to_deliver` + matching `attemptId`,
+    // or idempotent re-verification when THIS exact bridge instance owns the live claimed lease
+    // after a lost HTTP claim response). Other workers, cancelled tasks, or stale attempts are fenced.
+    const attemptKey = `${intent.taskId}:${intent.attemptId}`;
     try {
-      await this.deps.claimTask(intent.pageId, intent.taskId, intent.attemptId);
+      await this.deps.claimTask(intent.pageId, intent.taskId, intent.attemptId, this.claimOwnerId);
+      this.clearClaimRetryTimer(attemptKey);
     } catch (err) {
+      const status =
+        (err as { status?: number; statusCode?: number } | null)?.status ??
+        (err as { statusCode?: number } | null)?.statusCode;
+      const code = (err as { code?: string } | null)?.code;
+      const isTerminalClaimReject =
+        status === 404 ||
+        status === 409 ||
+        status === 403 ||
+        code === "attempt_fenced" ||
+        code === "task_not_found" ||
+        code === "page_not_found" ||
+        code === "task_not_claimable" ||
+        code === "stale_attempt" ||
+        code === "forbidden";
+      if (!isTerminalClaimReject) {
+        this.seenAttempts.delete(attemptKey);
+        if (!this.disposed && !this.claimRetryTimers.has(attemptKey)) {
+          const idx = Math.min(retryCount, CLAIM_RETRY_BACKOFFS_MS.length - 1);
+          const delayMs = CLAIM_RETRY_BACKOFFS_MS[idx]!;
+          const timer = setTimeout(() => {
+            this.claimRetryTimers.delete(attemptKey);
+            if (this.disposed) return;
+            void this.dispatchSingleIntent(intent, retryCount + 1).catch(() => {});
+          }, delayMs);
+          timer.unref?.();
+          this.claimRetryTimers.set(attemptKey, timer);
+        }
+      }
       this.deps.log?.(
         "warn",
         `page.ask.claim_skipped task=${intent.taskId} err=${err instanceof Error ? err.message : String(err)}`,

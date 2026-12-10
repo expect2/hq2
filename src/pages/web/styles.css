@@ -388,6 +388,8 @@ html, body {
   border: 1px solid var(--lp-border);
   border-radius: 8px;
   padding: 12px 14px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .lp-block-header {
@@ -491,7 +493,7 @@ html, body {
 
 .lp-cell-input {
   width: 100%;
-  min-width: 72px;
+  min-width: 136px;
   background: transparent;
   border: 1px solid transparent;
   color: var(--lp-ink);
@@ -499,6 +501,10 @@ html, body {
   font-size: 13px;
   padding: 2px 4px;
   border-radius: 4px;
+}
+
+input[type="number"].lp-cell-input {
+  min-width: 76px;
 }
 
 select.lp-cell-input {
@@ -555,22 +561,26 @@ select.lp-cell-input {
 
 .lp-rail-tabs {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  align-items: center;
   gap: 2px;
-  padding: 8px;
+  padding: 8px 6px;
   border-bottom: 1px solid var(--lp-border);
   background: var(--lp-pane);
+  overflow-x: auto;
 }
 
 .lp-tab {
-  padding: 5px 8px;
+  padding: 5px 6px;
   border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--lp-muted);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .lp-tab:hover {

@@ -8,6 +8,7 @@ import type {
   PageRevision,
 } from "../types.js";
 import { pageApi } from "./api.js";
+import { formatProposalCellTarget } from "./table-helpers.js";
 
 export type RailTab = "proposals" | "asks" | "comments" | "share" | "history";
 
@@ -370,14 +371,23 @@ export function SideRail({
                   ) : null}
                   {prop.tableCellItems && prop.tableCellItems.length > 0 ? (
                     <div className="lp-mono">
-                      {prop.tableCellItems.map((ci) => (
-                        <div key={ci.itemId}>
-                          {ci.rowId}.{ci.colId}: {String(ci.expectedValue ?? "")} →{" "}
-                          <span style={{ color: "var(--lp-working)" }}>
-                            {String(ci.proposedValue ?? "")}
-                          </span>
-                        </div>
-                      ))}
+                      {prop.tableCellItems.map((ci) => {
+                        const target = formatProposalCellTarget(
+                          page.blocks,
+                          ci.tableId ?? prop.tableId,
+                          ci.rowId,
+                          ci.colId,
+                          ci.expectedValue,
+                        );
+                        return (
+                          <div key={ci.itemId}>
+                            <strong title={target.tooltip}>{target.label}</strong>: {String(ci.expectedValue ?? "")} →{" "}
+                            <span style={{ color: "var(--lp-working)" }}>
+                              {String(ci.proposedValue ?? "")}
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
                   ) : null}
                   {prop.status === "pending" && canEdit ? (

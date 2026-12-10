@@ -924,5 +924,166 @@ describe("Living Pages Natural Adoption & Zero-Friction Thread Binding", () => {
     expect(notices[0]!.text.toLowerCase()).not.toContain("redeem");
     expect(notices[0]!.text.toLowerCase()).not.toContain("token=");
     expect(daemon.pageStore.listPendingFirstDraftNotices()).toHaveLength(0);
+
+    // Passing a reply ID from the same local thread must canonicalize to the root thread's exact same Page
+    const replyRead = await callMcpTool<PageReadResult>(grant.url, grant.token, "page_read", {
+      threadId: notices[0]!.id,
+    });
+    expect(replyRead.isError).toBe(false);
+    expect(replyRead.parsed!.pageId).toBe(applyRes.parsed!.pageId);
+    expect(replyRead.parsed!.threadBinding?.threadId).toBe(rootMsg.id);
+  });
+
+  it("6. Crash between first-draft post and markPosted reconciles cleanly without duplicate notices (local & hosted Board)", async () => {
+    const hq2Home = makeTempDir("hq2-adopt-crash-dedup-");
+    const teamC: Team = {
+      id: "team-crash",
+      name: "team-crash",
+      boardChannel: "hq/team-crash",
+      createdAt: "2026-12-09T10:00:00Z",
+    };
+    const agentC = makeDaemonSession("s-crash", "neon", {
+      teamId: teamC.id,
+      boardProfile: "team-crash-neon",
+    });
+    mkdirSync(hq2Home, { recursive: true });
+    writeFileSync(
+      join(hq2Home, "state.json"),
+      JSON.stringify({ version: 1, sessions: [agentC], teams: [teamC], hosts: [] }),
+      "utf8",
+    );
+
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      tmux: makeFakeTmux(),
+    });
+    await daemon.start({ listenSocket: false });
+    cleanups.push(() => daemon.shutdown());
+
+    // (a) Local thread crash-between-post-and-mark
+    const wsStore = (
+      daemon as unknown as {
+        workspaceStore: {
+          appendLocalMessage: (convId: string, msg: Record<string, unknown>) => BoardMessage;
+          getLocalMessages: (convId: string) => BoardMessage[];
+        };
+      }
+    ).workspaceStore;
+    const convId = `team:${teamC.id}`;
+    const localRoot = wsStore.appendLocalMessage(convId, {
+      channel: teamC.boardChannel,
+      text: "Local crash test thread",
+      by: { name: "meir" },
+    });
+
+    const actor = {
+      actorId: agentC.boardProfile!,
+      kind: "agent" as const,
+      handle: agentC.boardProfile!,
+      harness: agentC.harness,
+    };
+    const localBinding = await daemon.resolveCanonicalThreadBinding({ threadId: localRoot.id });
+    const localReceipt = await daemon.pageStore.pageApply(actor, {
+      threadBinding: localBinding,
+      opId: "op-crash-local-1",
+      ops: [{ key: "p1", op: "propose_block", block: { type: "paragraph", text: "Draft." } }],
+    });
+    expect(daemon.pageStore.listPendingFirstDraftNotices().map((n) => n.pageId)).toContain(
+      localReceipt.pageId,
+    );
+
+    // Simulate crash right AFTER local message was appended, BEFORE markFirstDraftNoticePosted ran
+    const preExistingLocal = wsStore.appendLocalMessage(convId, {
+      channel: teamC.boardChannel,
+      threadId: localRoot.id,
+      parentId: localRoot.id,
+      text: `Started Living Page "${localReceipt.pageId}" (${localReceipt.pageId}) — open draft in hq2.`,
+      by: { name: agentC.boardProfile },
+      labels: { hq2_page_id: localReceipt.pageId, hq2_page_notice: "first_draft" },
+    });
+
+    const deliveredLocal = await daemon.deliverPendingFirstDraftNotices();
+    expect(deliveredLocal).toBe(1);
+    const localNotices = wsStore
+      .getLocalMessages(convId)
+      .filter((m) => m.labels?.hq2_page_notice === "first_draft" && m.labels?.hq2_page_id === localReceipt.pageId);
+    expect(localNotices).toHaveLength(1);
+    expect(localNotices[0]!.id).toBe(preExistingLocal.id);
+    expect(daemon.pageStore.listPendingFirstDraftNotices()).toHaveLength(0);
+
+    // (b) Hosted Board thread crash-between-post-and-mark + Board reply-ID canonicalization
+    const boardRootId = "msg_crash_board_1";
+    const boardReplyId = "msg_crash_board_2";
+    const boardNoticeId = "msg_crash_board_3";
+    const boardReplies: BoardMessage[] = [];
+    let replyCalls = 0;
+
+    const fakeRouter = daemon.boardRouter as unknown as {
+      getResolvedTarget: () => { configured: boolean; scope?: string; name?: string; cliFlags: string[]; env: NodeJS.ProcessEnv };
+      getCachedMessage: (id: string) => BoardMessage | undefined;
+      readThread: (id: string, opts?: { tail?: number }) => Promise<{ root: BoardMessage; replies: BoardMessage[] } | null>;
+      replyToThread: (params: Record<string, unknown>) => Promise<BoardMessage>;
+    };
+    const boardRootMsg: BoardMessage = {
+      id: boardRootId,
+      channel: teamC.boardChannel,
+      threadId: boardRootId,
+      text: "Hosted crash test thread",
+      createdAt: "2026-12-10T09:00:00Z",
+      by: { name: "meir" },
+    };
+    const boardReplyMsg: BoardMessage = {
+      id: boardReplyId,
+      channel: teamC.boardChannel,
+      threadId: boardRootId,
+      parentId: boardRootId,
+      text: "A reply inside the thread",
+      createdAt: "2026-12-10T09:01:00Z",
+      by: { name: "meir" },
+    };
+    fakeRouter.getResolvedTarget = () => ({ configured: true, cliFlags: [], env: process.env });
+    fakeRouter.getCachedMessage = (id: string) =>
+      id === boardRootId ? boardRootMsg : id === boardReplyId ? boardReplyMsg : undefined;
+    fakeRouter.readThread = async (id: string) =>
+      id === boardRootId || id === boardReplyId ? { root: boardRootMsg, replies: [...boardReplies] } : null;
+    fakeRouter.replyToThread = async () => {
+      replyCalls += 1;
+      throw new Error("Should not call replyToThread when labeled notice already exists on Board");
+    };
+
+    // Passing reply ID resolves canonical binding to root thread ID
+    const canonicalFromReply = await daemon.resolveCanonicalThreadBinding({ threadId: boardReplyId });
+    expect(canonicalFromReply.threadId).toBe(boardRootId);
+    expect(canonicalFromReply.source).toBe(teamC.boardChannel);
+    expect(canonicalFromReply.teamId).toBe(teamC.id);
+
+    const boardReceipt = await daemon.pageStore.pageApply(actor, {
+      threadBinding: canonicalFromReply,
+      opId: "op-crash-board-1",
+      ops: [{ key: "p1", op: "propose_block", block: { type: "paragraph", text: "Hosted draft." } }],
+    });
+    expect(daemon.pageStore.listPendingFirstDraftNotices().map((n) => n.pageId)).toContain(
+      boardReceipt.pageId,
+    );
+
+    // Simulate crash right AFTER Board reply landed, BEFORE markFirstDraftNoticePosted ran
+    boardReplies.push({
+      id: boardNoticeId,
+      channel: teamC.boardChannel,
+      threadId: boardRootId,
+      parentId: boardRootId,
+      text: `Started Living Page "${boardReceipt.pageId}" (${boardReceipt.pageId}) — open draft in hq2.`,
+      createdAt: "2026-12-10T09:02:00Z",
+      by: { name: agentC.boardProfile },
+      labels: { hq2_page_id: boardReceipt.pageId, hq2_page_notice: "first_draft" },
+    });
+
+    const deliveredBoard = await daemon.deliverPendingFirstDraftNotices();
+    expect(deliveredBoard).toBe(1);
+    expect(replyCalls).toBe(0);
+    expect(daemon.pageStore.listPendingFirstDraftNotices()).toHaveLength(0);
   });
 });

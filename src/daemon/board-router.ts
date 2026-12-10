@@ -1078,6 +1078,14 @@ export class BoardRouter {
                 return r.labels?.slack_source === slackSource;
               }
               if (deliveryLabel && r.labels?.work_delivery === deliveryLabel) return true;
+              if (
+                params.labels?.hq2_page_notice === "first_draft" &&
+                params.labels?.hq2_page_id &&
+                r.labels?.hq2_page_notice === "first_draft" &&
+                r.labels?.hq2_page_id === params.labels.hq2_page_id
+              ) {
+                return true;
+              }
               return r.text.trim() === text;
             });
             if (existing) {

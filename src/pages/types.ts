@@ -421,6 +421,8 @@ export interface PageAskTask {
   createdAt: string;
   updatedAt: string;
   claimedAt?: string;
+  /** Unique lease owner token for the active `PageAskBridge` instance that claimed this attempt. */
+  claimedBy?: string;
   heartbeatAt?: string;
   disconnected?: boolean;
   endedWithoutAnswer?: boolean;
@@ -811,6 +813,7 @@ export interface PostCommitDispatchIntent {
   recipientHandle: string;
   attemptId: string;
   instruction: string;
+  createdAt?: string;
 }
 
 export interface PageApplyReceipt {
