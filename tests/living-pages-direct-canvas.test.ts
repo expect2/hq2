@@ -1625,5 +1625,23 @@ describe("Living Pages: Direct-to-Canvas Drafting, Durable Stewardship & Table R
         addBlocks: [{ block: mkTable("human-dup-tbl-blk", "talk") }],
       }),
     ).rejects.toThrow(/already exists/i);
+
+    // 5. A87@6: padded explicit tableId ("padded ") trims consistently across normalizeNewBlock & collision checks
+    await store.humanMutateBlocks(ADA, {
+      pageId,
+      addBlocks: [{ block: mkTable("padded-tbl-1", "padded ") }],
+    });
+    await expect(
+      store.humanMutateBlocks(ADA, {
+        pageId,
+        addBlocks: [{ block: mkTable("padded-tbl-2", "padded ") }],
+      }),
+    ).rejects.toThrow(/already exists/i);
+    const paddedAgentDup = await store.pageApply(EDITOR, {
+      pageId,
+      opId: "padded-agent-dup",
+      ops: [{ key: "pt", op: "propose_block", block: mkTable("padded-tbl-3", "padded ") }],
+    });
+    expect(paddedAgentDup.results[0]!.status).toBe("rejected");
   });
 });

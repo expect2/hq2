@@ -653,7 +653,8 @@ function normalizeNewBlock(
   const explicitHumanTouched = options?.humanTouched;
   if (cloned.type === "table") {
     const tbl = cloned.table as TableData;
-    if (!tbl.tableId) tbl.tableId = `tbl_${randomUUID().slice(0, 10)}`;
+    const trimmedTableId = typeof tbl.tableId === "string" ? tbl.tableId.trim() : "";
+    tbl.tableId = trimmedTableId || `tbl_${randomUUID().slice(0, 10)}`;
     for (const col of tbl.columns) {
       if (!col.colId) col.colId = `col_${randomUUID().slice(0, 8)}`;
     }
@@ -3793,11 +3794,11 @@ export class PageAuthorityStore {
       }
 
       const isHumanActor = actor.kind === "human";
-      const liveBlockIds = new Set(draft.blocks.map((b) => b.blockId));
+      const liveBlockIds = new Set(draft.blocks.map((b) => b.blockId.trim()));
       const liveTableIds = new Set(
         draft.blocks
           .filter((b): b is TableBlock => b.type === "table")
-          .map((b) => b.table.tableId),
+          .map((b) => b.table.tableId.trim()),
       );
       for (const add of params.addBlocks ?? []) {
         const explicitBlockId = typeof add.block.blockId === "string" ? add.block.blockId.trim() : "";
@@ -5259,11 +5260,11 @@ export class PageAuthorityStore {
   ): PageApplyItemResult {
     const forceProposal = op.forceProposal === true;
     const isHumanActor = actor.kind === "human";
-    const existingBlockIds = new Set(page.blocks.map((b) => b.blockId));
+    const existingBlockIds = new Set(page.blocks.map((b) => b.blockId.trim()));
     const existingTableIds = new Set(
       page.blocks
         .filter((b): b is TableBlock => b.type === "table")
-        .map((b) => b.table.tableId),
+        .map((b) => b.table.tableId.trim()),
     );
 
     if (op.tableRow) {
@@ -6289,13 +6290,13 @@ export class PageAuthorityStore {
           params.insertAfterBlockId !== undefined ? params.insertAfterBlockId : proposal.afterBlockId;
         const blk = deepClone(proposal.proposedBlock);
         repairBlockTableCells(blk);
-        const liveBlockIds = new Set(draft.blocks.map((b) => b.blockId));
+        const liveBlockIds = new Set(draft.blocks.map((b) => b.blockId.trim()));
         const liveTableIds = new Set(
           draft.blocks
             .filter((b): b is TableBlock => b.type === "table")
-            .map((b) => b.table.tableId),
+            .map((b) => b.table.tableId.trim()),
         );
-        if (liveBlockIds.has(blk.blockId)) {
+        if (liveBlockIds.has(blk.blockId.trim())) {
           return {
             ok: false,
             status: "conflict",
@@ -6306,7 +6307,7 @@ export class PageAuthorityStore {
             seq: draft.seq,
           };
         }
-        if (blk.type === "table" && liveTableIds.has(blk.table.tableId)) {
+        if (blk.type === "table" && liveTableIds.has(blk.table.tableId.trim())) {
           return {
             ok: false,
             status: "conflict",
@@ -6358,16 +6359,17 @@ export class PageAuthorityStore {
         const insertAfter =
           params.insertAfterBlockId !== undefined ? params.insertAfterBlockId : proposal.afterBlockId;
         const clones = deepClone(proposal.draftBlocks);
-        const liveBlockIds = new Set(draft.blocks.map((b) => b.blockId));
+        const liveBlockIds = new Set(draft.blocks.map((b) => b.blockId.trim()));
         const liveTableIds = new Set(
           draft.blocks
             .filter((b): b is TableBlock => b.type === "table")
-            .map((b) => b.table.tableId),
+            .map((b) => b.table.tableId.trim()),
         );
         const seenDraftBlockIds = new Set<string>();
         const seenDraftTableIds = new Set<string>();
         for (const blk of clones) {
-          if (liveBlockIds.has(blk.blockId) || seenDraftBlockIds.has(blk.blockId)) {
+          const bid = blk.blockId.trim();
+          if (liveBlockIds.has(bid) || seenDraftBlockIds.has(bid)) {
             return {
               ok: false,
               status: "conflict",
@@ -6378,9 +6380,10 @@ export class PageAuthorityStore {
               seq: draft.seq,
             };
           }
-          seenDraftBlockIds.add(blk.blockId);
+          seenDraftBlockIds.add(bid);
           if (blk.type === "table") {
-            if (liveTableIds.has(blk.table.tableId) || seenDraftTableIds.has(blk.table.tableId)) {
+            const tid = blk.table.tableId.trim();
+            if (liveTableIds.has(tid) || seenDraftTableIds.has(tid)) {
               return {
                 ok: false,
                 status: "conflict",
@@ -6391,7 +6394,7 @@ export class PageAuthorityStore {
                 seq: draft.seq,
               };
             }
-            seenDraftTableIds.add(blk.table.tableId);
+            seenDraftTableIds.add(tid);
           }
         }
         for (const blk of clones) {
