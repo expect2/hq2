@@ -319,7 +319,12 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
           required: ["workspaceId", "source", "threadId"],
         },
         opId: { type: "string", description: "Caller-chosen idempotency key for this batch." },
-        ops: { type: "array", items: { type: "object" }, description: "Ordered list of typed write ops." },
+        ops: {
+          type: "array",
+          items: { type: "object" },
+          description:
+            "Ordered list of typed write ops; each op needs `{ key, op, ... }` where `op` is `propose_block` (`block` or `draftBlocks`), `propose_edit` (`blockId`+`expectedVersion`+`text`, or `tableId`+`cells`), `update_draft` (`proposalId`, `expectedDraftVersion`, `blocks` or `appendBlock`), `comment`, or `ask_peer`. Supported block `type` values: `paragraph` (`{ type:'paragraph', text }`), `heading` (`{ type:'heading', level:1|2|3, text }`), `list` (`{ type:'list', items:string[] }`), `callout` (`{ type:'callout', tone, text }`), `code` (`{ type:'code', language, code }`), `diagram` (`{ type:'diagram', format, source }`), `table` (`{ type:'table', table }`).",
+        },
         requesterId: { type: "string", description: "Optional human requester actorId." },
       },
       required: ["opId", "ops"],
