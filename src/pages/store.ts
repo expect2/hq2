@@ -5670,6 +5670,39 @@ export class PageAuthorityStore {
   }
 
   /**
+   * Scans all non-archived pages and returns PostCommitDispatchIntent entries for every
+   * currently `waiting_to_deliver` Ask task (ordered oldest-first by `createdAt`).
+   * Used to seed newly connected `/api/service/events` SSE streams race-free.
+   */
+  listPendingDispatchIntents(): PostCommitDispatchIntent[] {
+    this.refreshFromDiskIfChanged();
+    const pending: Array<{ createdAt: string; intent: PostCommitDispatchIntent }> = [];
+    for (const page of this.pages.values()) {
+      if (page.archived) continue;
+      for (const task of Object.values(page.tasks)) {
+        if (task.status !== "waiting_to_deliver") continue;
+        const ask = page.asks[task.askId];
+        if (!ask) continue;
+        pending.push({
+          createdAt: task.createdAt,
+          intent: {
+            taskId: task.taskId,
+            askId: task.askId,
+            pageId: page.pageId,
+            recipientId: task.recipientId,
+            recipientHandle: task.recipientHandle,
+            attemptId: task.attemptId,
+            instruction: ask.instruction,
+            createdAt: task.createdAt,
+          },
+        });
+      }
+    }
+    pending.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return pending.map((entry) => entry.intent);
+  }
+
+  /**
    * Builds a self-contained pre-seeded context excerpt for waking an admitted agent on a Page Ask.
    */
   getAskDispatchContext(pageId: string, askId: string): AskDispatchContext | null {

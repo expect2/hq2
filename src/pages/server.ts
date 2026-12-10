@@ -1438,6 +1438,14 @@ export class PageAuthorityServer {
         req.on("close", () => {
           this.serviceEventClients.delete(res);
         });
+        const pendingIntents = this.store.listPendingDispatchIntents();
+        if (pendingIntents.length > 0) {
+          try {
+            res.write(`event: dispatch_intents\ndata: ${JSON.stringify({ intents: pendingIntents })}\n\n`);
+          } catch {
+            this.serviceEventClients.delete(res);
+          }
+        }
         return;
       }
 

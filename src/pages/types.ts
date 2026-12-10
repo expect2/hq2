@@ -793,6 +793,7 @@ export interface PostCommitDispatchIntent {
   recipientHandle: string;
   attemptId: string;
   instruction: string;
+  createdAt?: string;
 }
 
 export interface PageApplyReceipt {

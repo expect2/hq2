@@ -8,6 +8,7 @@ import * as Y from "yjs";
 import { runPageCli } from "../src/cli/page.js";
 import { BoardRouter } from "../src/daemon/board-router.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
+import type { TmuxController } from "../src/daemon/tmux.js";
 import {
   PageAuthorityServer,
   PageAuthorityStore,
@@ -24,6 +25,7 @@ import {
   buildVersionedPasteUndoPatch,
   computePageDirtyState,
   computePersonalTableRowOrder,
+  formatProposalCellTarget,
   parseSpreadsheetPaste,
 } from "../src/pages/web/table-helpers.js";
 import { applyBrowserYjsTableCellEdit } from "../src/pages/web/yjs-cell.js";
@@ -1608,5 +1610,344 @@ describe("Living Pages Slice 3 — E2E Two-Human / Two-Harness Pilot Gates", () 
     } finally {
       unsub();
     }
+  });
+
+  it("Pilot Follow-up 1 — Standalone SSE Ask-bridge delivery when server starts BEFORE daemon", async () => {
+    const hq2Home = makeTempDir("hq2-s3-sse-before-");
+    const pagesDir = join(hq2Home, "pages");
+
+    // 1. Start standalone PageAuthorityServer FIRST (no in-memory link to Hq2Daemon)
+    const standaloneStore = new PageAuthorityStore({ dataDir: pagesDir });
+    const standaloneServer = new PageAuthorityServer({ store: standaloneStore });
+    const bound = await standaloneServer.start();
+    cleanups.push(() => standaloneServer.close());
+
+    const page = await standaloneStore.createPrivatePage(ADA, {
+      workspaceId: "ws-sse",
+      title: "Standalone SSE Before Daemon",
+      initialBlocks: [{ blockId: "blk-1", type: "paragraph", text: "Initial body." }],
+    });
+    await standaloneStore.admitAgent(ADA, page.pageId, {
+      actorId: "agent:atlas",
+      handle: "atlas",
+      harness: "claude",
+      supportsIsolation: true,
+      isolatedSessionId: "sess-atlas",
+    });
+
+    // 2. Start Hq2Daemon on the same pagesDir (separate store instance)
+    const fakeTmux = {
+      isAvailable: async () => true,
+      hasSession: async () => false,
+      listSessions: async () => [],
+      newSession: async () => {},
+      killSession: async () => {},
+      sendKeys: async () => {},
+      capturePane: async () => "",
+      getAttachedClients: async () => 0,
+      setSessionOption: async () => {},
+      setSessionEnv: async () => {},
+      setGlobalOption: async () => {},
+      setWaitingBanner: async () => {},
+      switchClient: async () => {},
+      attachSession: async () => {},
+    } as unknown as TmuxController;
+
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: fakeTmux,
+      boardRouter: new BoardRouter({}),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+    });
+    cleanups.push(() => daemon.shutdown({ stopSessions: false }));
+
+    const daemonInternal = daemon as unknown as {
+      state: { sessions: AgentSession[] };
+      reconcileTmuxAndRecover: () => Promise<void>;
+      sendInputToSession: (
+        sessionId: string,
+        text: string,
+        opts?: unknown,
+      ) => Promise<{ delivered: boolean; queued: boolean; steered: boolean; rejected?: boolean; error?: string }>;
+      externalPageEventsAbort: AbortController | null;
+      externalPageEventsKey: string | null;
+      externalPageEventsRetryTimer: ReturnType<typeof setTimeout> | null;
+      watchdogTimer: ReturnType<typeof setInterval> | null;
+    };
+    vi.spyOn(daemonInternal, "reconcileTmuxAndRecover").mockResolvedValue();
+    daemonInternal.state.sessions.push(
+      makeDaemonSession("sess-atlas", "atlas", {
+        harness: "claude",
+        boardProfile: "atlas",
+        runtimeMode: "protocol",
+      }),
+    );
+    const deliveredPrompts: Array<{ sessionId: string; prompt: string }> = [];
+    vi.spyOn(daemonInternal, "sendInputToSession").mockImplementation(async (sessionId, prompt) => {
+      deliveredPrompts.push({ sessionId, prompt });
+      return { delivered: true, queued: false, steered: false };
+    });
+
+    await daemon.start({ listenSocket: false });
+    await waitFor(() => Boolean(daemonInternal.externalPageEventsKey), 3_000, "daemon SSE connection");
+
+    // 3. Submit browser HTTP POST /api/pages/:id/asks directly to standalone server
+    const { cookieHeader } = await redeemBrowserCookie(standaloneServer.mintBrowserRedeemUrl(ADA, page.pageId)!);
+    const askRes = await fetch(`${bound.url}/api/pages/${encodeURIComponent(page.pageId)}/asks`, {
+      method: "POST",
+      headers: {
+        Cookie: cookieHeader,
+        Origin: bound.url,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        recipientIds: ["agent:atlas"],
+        instruction: "Review section 1 over standalone SSE",
+      }),
+    });
+    expect(askRes.status).toBe(201);
+    const askReceipt = (await askRes.json()) as PageApplyReceipt;
+    expect(askReceipt.ok).toBe(true);
+    const taskId = askReceipt.dispatchIntents[0]!.taskId;
+
+    // 4. Assert Hq2Daemon automatically receives SSE dispatch_intents and claims/delivers the Ask
+    await waitFor(() => deliveredPrompts.length === 1, 5_000, "standalone SSE Ask delivery");
+    expect(deliveredPrompts[0]!.sessionId).toBe("sess-atlas");
+    expect(deliveredPrompts[0]!.prompt).toContain("Review section 1 over standalone SSE");
+
+    await waitFor(
+      () => standaloneStore.getTaskState(page.pageId, taskId)?.status === "claimed",
+      5_000,
+      "standalone task claimed",
+    );
+  });
+
+  it("Pilot Follow-up 2 — Standalone SSE Ask-bridge delivery when server starts AFTER daemon and Ask is submitted BEFORE watchdog tick connects", async () => {
+    const hq2Home = makeTempDir("hq2-s3-sse-after-");
+    const pagesDir = join(hq2Home, "pages");
+
+    const fakeTmux = {
+      isAvailable: async () => true,
+      hasSession: async () => false,
+      listSessions: async () => [],
+      newSession: async () => {},
+      killSession: async () => {},
+      sendKeys: async () => {},
+      capturePane: async () => "",
+      getAttachedClients: async () => 0,
+      setSessionOption: async () => {},
+      setSessionEnv: async () => {},
+      setGlobalOption: async () => {},
+      setWaitingBanner: async () => {},
+      switchClient: async () => {},
+      attachSession: async () => {},
+    } as unknown as TmuxController;
+
+    // 1. Start Hq2Daemon FIRST (no external PageAuthorityServer running yet)
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: fakeTmux,
+      boardRouter: new BoardRouter({}),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 250,
+    });
+    cleanups.push(() => daemon.shutdown({ stopSessions: false }));
+
+    const daemonInternal = daemon as unknown as {
+      state: { sessions: AgentSession[] };
+      reconcileTmuxAndRecover: () => Promise<void>;
+      sendInputToSession: (
+        sessionId: string,
+        text: string,
+        opts?: unknown,
+      ) => Promise<{ delivered: boolean; queued: boolean; steered: boolean; rejected?: boolean; error?: string }>;
+      externalPageEventsAbort: AbortController | null;
+      externalPageEventsKey: string | null;
+      externalPageEventsRetryTimer: ReturnType<typeof setTimeout> | null;
+      watchdogTimer: ReturnType<typeof setInterval> | null;
+    };
+    vi.spyOn(daemonInternal, "reconcileTmuxAndRecover").mockResolvedValue();
+    daemonInternal.state.sessions.push(
+      makeDaemonSession("sess-atlas", "atlas", {
+        harness: "claude",
+        boardProfile: "atlas",
+        runtimeMode: "protocol",
+      }),
+    );
+    const deliveredPrompts: Array<{ sessionId: string; prompt: string }> = [];
+    vi.spyOn(daemonInternal, "sendInputToSession").mockImplementation(async (sessionId, prompt) => {
+      deliveredPrompts.push({ sessionId, prompt });
+      return { delivered: true, queued: false, steered: false };
+    });
+
+    await daemon.start({ listenSocket: false });
+    expect(daemonInternal.externalPageEventsKey).toBeNull();
+
+    // 2. Start standalone PageAuthorityServer AFTER daemon and immediately submit an Ask
+    //    BEFORE the next watchdog tick connects!
+    const standaloneStore = new PageAuthorityStore({ dataDir: pagesDir });
+    const standaloneServer = new PageAuthorityServer({ store: standaloneStore });
+    const bound = await standaloneServer.start();
+    cleanups.push(() => standaloneServer.close());
+
+    const page = await standaloneStore.createPrivatePage(ADA, {
+      workspaceId: "ws-sse-after",
+      title: "Standalone SSE After Daemon",
+      initialBlocks: [{ blockId: "blk-1", type: "paragraph", text: "Pre-connect Ask body." }],
+    });
+    await standaloneStore.admitAgent(ADA, page.pageId, {
+      actorId: "agent:atlas",
+      handle: "atlas",
+      harness: "claude",
+      supportsIsolation: true,
+      isolatedSessionId: "sess-atlas",
+    });
+
+    const { cookieHeader } = await redeemBrowserCookie(standaloneServer.mintBrowserRedeemUrl(ADA, page.pageId)!);
+    const askRes = await fetch(`${bound.url}/api/pages/${encodeURIComponent(page.pageId)}/asks`, {
+      method: "POST",
+      headers: {
+        Cookie: cookieHeader,
+        Origin: bound.url,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        recipientIds: ["agent:atlas"],
+        instruction: "Handle pre-connect Ask via initial SSE snapshot",
+      }),
+    });
+    expect(askRes.status).toBe(201);
+    const askReceipt = (await askRes.json()) as PageApplyReceipt;
+    const taskId = askReceipt.dispatchIntents[0]!.taskId;
+
+    // Verify listPendingDispatchIntents sees the waiting task (if not yet connected)
+    const pendingBeforeOrDuring = standaloneStore.listPendingDispatchIntents();
+    expect(
+      pendingBeforeOrDuring.some((i) => i.taskId === taskId) ||
+        standaloneStore.getTaskState(page.pageId, taskId)?.status === "claimed",
+    ).toBe(true);
+
+    // 3. Wait for the watchdog tick to connect, receive the initial pending dispatch_intents
+    //    snapshot over SSE, and automatically claim/deliver the Ask!
+    await waitFor(() => deliveredPrompts.length === 1, 5_000, "watchdog SSE initial snapshot delivery");
+    expect(deliveredPrompts[0]!.sessionId).toBe("sess-atlas");
+    expect(deliveredPrompts[0]!.prompt).toContain("Handle pre-connect Ask via initial SSE snapshot");
+
+    await waitFor(
+      () => standaloneStore.getTaskState(page.pageId, taskId)?.status === "claimed",
+      5_000,
+      "pre-connect task claimed after watchdog SSE connect",
+    );
+
+    // 4. Clean shutdown leaves zero open SSE controllers/keys/retry timers/watchdog timers
+    await daemon.shutdown({ stopSessions: false });
+    expect(daemonInternal.externalPageEventsAbort).toBeNull();
+    expect(daemonInternal.externalPageEventsKey).toBeNull();
+    expect(daemonInternal.externalPageEventsRetryTimer).toBeNull();
+    expect(daemonInternal.watchdogTimer).toBeNull();
+  });
+
+  it("Pilot Follow-up 3 — formatProposalCellTarget renders human-readable labels, primary-column fallback, missing-row fallback & raw tooltip", () => {
+    const tableBlock: TableBlock = {
+      blockId: "blk-tbl-fmt",
+      type: "table",
+      version: 1,
+      updatedAt: "2026-12-09T10:00:00Z",
+      updatedBy: ADA.actorId,
+      table: {
+        tableId: "tbl-pilot",
+        title: "Pilot Tasks",
+        columns: [
+          { colId: "done", name: "Done", type: "checkbox" },
+          { colId: "item", name: "Item", type: "text" },
+          { colId: "owner", name: "Owner", type: "participant" },
+        ],
+        rows: {
+          row_paste_mxhb4qzc_17_jhyt: {
+            rowId: "row_paste_mxhb4qzc_17_jhyt",
+            cells: {
+              done: { value: false, version: 1, updatedAt: "2026-12-09T10:00:00Z", updatedBy: ADA.actorId },
+              item: { value: "Pilot task 18", version: 1, updatedAt: "2026-12-09T10:00:00Z", updatedBy: ADA.actorId },
+              owner: { value: "Pending review", version: 1, updatedAt: "2026-12-09T10:00:00Z", updatedBy: ADA.actorId },
+            },
+            createdAt: "2026-12-09T10:00:00Z",
+            createdBy: ADA.actorId,
+            updatedAt: "2026-12-09T10:00:00Z",
+            updatedBy: ADA.actorId,
+          },
+          row_long_label: {
+            rowId: "row_long_label",
+            cells: {
+              done: { value: false, version: 1, updatedAt: "2026-12-09T10:00:00Z", updatedBy: ADA.actorId },
+              item: {
+                value: "A very long pilot task title that should truncate cleanly beyond thirty-six chars",
+                version: 1,
+                updatedAt: "2026-12-09T10:00:00Z",
+                updatedBy: ADA.actorId,
+              },
+              owner: { value: "ada", version: 1, updatedAt: "2026-12-09T10:00:00Z", updatedBy: ADA.actorId },
+            },
+            createdAt: "2026-12-09T10:00:00Z",
+            createdBy: ADA.actorId,
+            updatedAt: "2026-12-09T10:00:00Z",
+            updatedBy: ADA.actorId,
+          },
+        },
+        rowOrder: ["row_paste_mxhb4qzc_17_jhyt", "row_long_label"],
+      },
+    };
+
+    // Human-readable primary column label (skips leading checkbox column) + raw tooltip
+    const ownerTarget = formatProposalCellTarget(
+      [tableBlock],
+      "tbl-pilot",
+      "row_paste_mxhb4qzc_17_jhyt",
+      "owner",
+      "Pending review",
+    );
+    expect(ownerTarget).toEqual({
+      label: "Pilot task 18 · Owner",
+      tooltip: "row_paste_mxhb4qzc_17_jhyt.owner",
+    });
+
+    // Primary-column edit falls back to 1-based Row index ("Row 1 · Item")
+    const primaryEditTarget = formatProposalCellTarget(
+      [tableBlock],
+      "tbl-pilot",
+      "row_paste_mxhb4qzc_17_jhyt",
+      "item",
+      "Pilot task 18",
+    );
+    expect(primaryEditTarget).toEqual({
+      label: "Row 1 · Item",
+      tooltip: "row_paste_mxhb4qzc_17_jhyt.item",
+    });
+
+    // Long primary cell truncates cleanly at <= 36 chars with ellipsis
+    const longTarget = formatProposalCellTarget([tableBlock], undefined, "row_long_label", "owner");
+    expect(longTarget.tooltip).toBe("row_long_label.owner");
+    const [rowPart, colPart] = longTarget.label.split(" · ");
+    expect(colPart).toBe("Owner");
+    expect(rowPart!.length).toBeLessThanOrEqual(36);
+    expect(rowPart!.endsWith("…")).toBe(true);
+
+    // Missing row falls back to raw rowId while still resolving column name when table exists
+    const missingRowTarget = formatProposalCellTarget([tableBlock], "tbl-pilot", "row_gone_99", "owner");
+    expect(missingRowTarget).toEqual({
+      label: "row_gone_99 · Owner",
+      tooltip: "row_gone_99.owner",
+    });
+
+    // Missing table falls back to raw rowId and colId
+    const missingTableTarget = formatProposalCellTarget([], "tbl-unknown", "row_gone_99", "owner");
+    expect(missingTableTarget).toEqual({
+      label: "row_gone_99 · owner",
+      tooltip: "row_gone_99.owner",
+    });
   });
 });

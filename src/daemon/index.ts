@@ -367,6 +367,9 @@ export class Hq2Daemon {
   private embeddedPageServer: PageAuthorityServer | null = null;
   private unsubPageDispatchIntents: (() => void) | null = null;
   private externalPageEventsAbort: AbortController | null = null;
+  private externalPageEventsKey: string | null = null;
+  private externalPageEventsRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private externalPageEventsRetryDelayMs = 500;
 
   private readonly homeDirOverride?: string;
   private readonly hq2Bin: string;
@@ -1476,30 +1479,70 @@ export class Hq2Daemon {
     return srv;
   }
 
+  private clearExternalPageEventsRetryTimer(): void {
+    if (this.externalPageEventsRetryTimer) {
+      clearTimeout(this.externalPageEventsRetryTimer);
+      this.externalPageEventsRetryTimer = null;
+    }
+  }
+
+  private scheduleExternalPageEventReconnect(): void {
+    if (this.shuttingDown || this.externalPageEventsRetryTimer) return;
+    const delayMs = this.externalPageEventsRetryDelayMs;
+    this.externalPageEventsRetryDelayMs = Math.min(2_000, this.externalPageEventsRetryDelayMs * 2);
+    this.externalPageEventsRetryTimer = setTimeout(() => {
+      this.externalPageEventsRetryTimer = null;
+      if (this.shuttingDown) return;
+      void this.connectExternalPageEventStream().catch(() => {});
+    }, delayMs);
+    this.externalPageEventsRetryTimer.unref?.();
+  }
+
   /**
    * Subscribes to SSE `dispatch_intents` events from an external standalone `PageAuthorityServer`
-   * if one is running on `this.pageStore.dataDir`.
+   * if one is running on `this.pageStore.dataDir`. Idempotent for the active lock key, cleans up
+   * when the external lock disappears or belongs to our own embedded server, and schedules a
+   * bounded reconnect on transient drops.
    */
   async connectExternalPageEventStream(): Promise<boolean> {
+    if (this.shuttingDown) return false;
     const lock = readLiveAuthorityLock(this.pageStore.dataDir);
     if (!lock || (this.embeddedPageServer && lock.pid === process.pid)) {
+      this.clearExternalPageEventsRetryTimer();
+      this.externalPageEventsAbort?.abort();
+      this.externalPageEventsAbort = null;
+      this.externalPageEventsKey = null;
+      this.externalPageEventsRetryDelayMs = 500;
       return false;
     }
+    const lockKey = `${lock.pid}:${lock.url}:${lock.serviceToken}`;
+    if (
+      this.externalPageEventsKey === lockKey &&
+      this.externalPageEventsAbort &&
+      !this.externalPageEventsAbort.signal.aborted
+    ) {
+      return true;
+    }
+    this.clearExternalPageEventsRetryTimer();
     this.externalPageEventsAbort?.abort();
     const ac = new AbortController();
     this.externalPageEventsAbort = ac;
+    this.externalPageEventsKey = lockKey;
     void (async () => {
+      let reader: { cancel(): Promise<unknown> } | null = null;
       try {
         const resp = await fetch(`${lock.url.replace(/\/$/, "")}/api/service/events`, {
           headers: { Authorization: `Bearer ${lock.serviceToken}` },
           signal: ac.signal,
         });
         if (!resp.ok || !resp.body) return;
-        const reader = resp.body.getReader();
+        this.externalPageEventsRetryDelayMs = 500;
+        const streamReader = resp.body.getReader();
+        reader = streamReader;
         const decoder = new TextDecoder();
         let buf = "";
         while (!ac.signal.aborted) {
-          const { done, value } = await reader.read();
+          const { done, value } = await streamReader.read();
           if (done) break;
           buf += decoder.decode(value, { stream: true });
           let idx: number;
@@ -1524,6 +1567,26 @@ export class Hq2Daemon {
         }
       } catch {
         // stream closed or aborted
+      } finally {
+        if (reader) {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore
+          }
+        }
+        if (this.externalPageEventsAbort === ac) {
+          this.externalPageEventsAbort = null;
+          if (this.externalPageEventsKey === lockKey) {
+            this.externalPageEventsKey = null;
+          }
+          if (!this.shuttingDown && !ac.signal.aborted) {
+            const liveLock = readLiveAuthorityLock(this.pageStore.dataDir);
+            if (liveLock && !(this.embeddedPageServer && liveLock.pid === process.pid)) {
+              this.scheduleExternalPageEventReconnect();
+            }
+          }
+        }
       }
     })();
     return true;
@@ -1543,6 +1606,7 @@ export class Hq2Daemon {
   ): Promise<T> {
     const forwarded = await forwardToLiveAuthority<T>(this.pageStore.dataDir, method, actor, params);
     if (forwarded.forwarded) {
+      void this.connectExternalPageEventStream().catch(() => {});
       return forwarded.result;
     }
     return await localFn();
@@ -2043,9 +2107,13 @@ export class Hq2Daemon {
       await this.startUnixSocketServer();
     }
 
+    // Subscribe to external standalone `hq2 page serve` SSE dispatch_intents if already running
+    void this.connectExternalPageEventStream().catch(() => {});
+
     // Start tmux watchdog
     this.watchdogTimer = setInterval(() => {
       void this.reconcileTmuxAndRecover({ isBoot: false });
+      void this.connectExternalPageEventStream().catch(() => {});
     }, this.watchdogIntervalMs);
     this.watchdogTimer.unref?.();
 
@@ -2186,8 +2254,10 @@ export class Hq2Daemon {
     await runStep("mcpServer.close", () => this.mcpServer.close());
     this.unsubPageDispatchIntents?.();
     this.unsubPageDispatchIntents = null;
+    this.clearExternalPageEventsRetryTimer();
     this.externalPageEventsAbort?.abort();
     this.externalPageEventsAbort = null;
+    this.externalPageEventsKey = null;
     if (this.embeddedPageServer) {
       const pageSrv = this.embeddedPageServer;
       this.embeddedPageServer = null;

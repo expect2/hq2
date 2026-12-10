@@ -207,6 +207,7 @@ async function runBrowserSuite(browserType, browserName) {
       );
 
       let drawerCheck = { tested: false, overlapPx: 0 };
+      let desktopTabsSingleRow = null;
       if (vp.expectCollapsedRail) {
         assert(
           metrics.railDisplay === "none",
@@ -266,6 +267,25 @@ async function runBrowserSuite(browserType, browserName) {
           metrics.toggleDisplay === "none",
           `${browserName}@${vp.name}: rail toggle button should be hidden on desktop`,
         );
+
+        const tabMetrics = await adaPage.evaluate(() => {
+          const tabs = Array.from(document.querySelectorAll(".lp-rail-tabs .lp-tab"));
+          const tops = tabs.map((t) => Math.round(t.getBoundingClientRect().top));
+          return {
+            count: tabs.length,
+            minTop: tops.length ? Math.min(...tops) : 0,
+            maxTop: tops.length ? Math.max(...tops) : 0,
+          };
+        });
+        assert(
+          tabMetrics.count === 5,
+          `${browserName}@${vp.name}: expected 5 right-rail tabs, got ${tabMetrics.count}`,
+        );
+        assert(
+          tabMetrics.maxTop - tabMetrics.minTop <= 2,
+          `${browserName}@${vp.name}: right-rail tabs wrapped onto multiple rows (minTop=${tabMetrics.minTop}, maxTop=${tabMetrics.maxTop})`,
+        );
+        desktopTabsSingleRow = tabMetrics.maxTop - tabMetrics.minTop <= 2;
       }
 
       viewportResults.push({
@@ -275,6 +295,7 @@ async function runBrowserSuite(browserType, browserName) {
         topbarHeight: metrics.topbarHeight,
         railCollapsed: vp.expectCollapsedRail,
         drawerOverlapPx: drawerCheck.overlapPx,
+        ...(desktopTabsSingleRow !== null ? { tabsSingleRow: desktopTabsSingleRow } : {}),
       });
     }
 
@@ -446,6 +467,11 @@ async function runBrowserSuite(browserType, browserName) {
 
     // 5d. Ada accepts Atlas's pending proposal -> Ben converges on status="done" for r2!
     await adaPage.click('button[role="tab"]:has-text("Review")');
+    const reviewTargetLabel = await adaPage.textContent('.lp-rail .lp-card strong[title="r2.status"]');
+    assert(
+      reviewTargetLabel === "WebKit viewer · Status",
+      `${browserName}: expected human-readable proposal label "WebKit viewer · Status", got "${reviewTargetLabel}"`,
+    );
     await adaPage.click('.lp-rail button:has-text("Accept")');
     await benPage.waitForFunction(
       () => {
