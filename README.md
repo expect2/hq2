@@ -33,9 +33,9 @@ Most agent tools force a trade-off: one-shot task runners start from zero on eve
 
 ---
 
-## Examples: Standing Multi-Agent Machines
+## Examples: Multi-Agent Workflows *(Built with `hq2` Assistant)*
 
-Rather than one-off prompts in isolated chat windows, `hq2` lets you install **standing multi-agent loops** that run continuously across your terminal, Vercel Board, and Slack. Because every agent runs inside your own configured harness (with your existing MCP servers and CLIs for GitHub, Linear, Sentry, Google Drive, Notion, or Gong), connecting to external sources requires no custom glue—just ask in the thread.
+Rather than wiring CLI flags or JSON presets by hand, open the built-in **`hq2` assistant** in the sidebar and describe the team, roles, models, and workflow you want in plain English. The assistant inspects your live roster and quota state, writes team charters and reusable mixed-model presets, wires Board/Slack channels, and starts the team for you. Because every agent runs inside your own configured harness (with your existing MCP servers and CLIs for GitHub, Linear, Sentry, Google Drive, Notion, or Gong), connecting to external sources requires no custom glue—just ask in the thread.
 
 ### 1. The Always-On Product-to-Ship Council
 A permanent 3-model team (`claude`, `agy`, `codex`) sits in one channel across 3–5 parallel threads:
@@ -43,11 +43,8 @@ A permanent 3-model team (`claude`, `agy`, `codex`) sits in one channel across 3
 - **Flip to build:** One sentence assigns implementation ownership to one lead—who stays immediately responsive across every sibling thread by delegating builds to isolated Git worktree helpers (`hq2 spawn`)—while the other two shift into independent adversarial reviewers attacking every commit.
 - **Continuity:** Decisions shipped in one thread inform sibling threads automatically, and quota failover hands the point-person baton to a backup lead when a vendor throttles.
 
-```bash
-hq2 team start product-eng --template jam
-hq2 slack link product-eng C0123456789   # optional: bridge into Slack
-```
-> *"Pull this week's open Linear bugs and GitHub PRs on billing sync. Our retry path feels fragile—debate the cleanest design together before anyone edits code."*  
+> *In `hq2` assistant:* *"Create a standing `product-eng` jam team on this repo with Claude, Gemini, and Codex so they can debate designs together, delegate builds to isolated worktree helpers, and adversarially review each other's commits. Link it to our Slack channel too."*  
+> *Then in `#product-eng`:* *"Pull this week's open Linear bugs and GitHub PRs on billing sync. Our retry path feels fragile—debate the cleanest design together before anyone edits code."*  
 > *(Later in the same thread:)* *"Good plan. Gemini implement in a worktree; Claude and Codex try to break every commit."*
 
 ### 2. The Continuous Reliability & Toolchain Immune Loop
@@ -56,42 +53,36 @@ A standing observer watches raw execution traces, Sentry alerts, or staging runs
 - **Engineering** reproduces and patches the bug in an isolated worktree.
 - **Observer** re-attacks the exact failing trace; a 1-tap approval card reaches your phone or Slack only once the live repro turns green.
 
-```bash
-hq2 team start reliability --template delivery --agents 2
-```
-> *"Watch Sentry checkout errors and our staging logs continuously. When you confirm a real regression, hand the exact trace to Codex to reproduce and patch in a worktree, re-run the failing trace against the branch, and ping me only once it passes."*
+> *In `hq2` assistant:* *"Set up a 2-agent `reliability` delivery team on this repo: a trace observer watching Sentry checkout errors and staging logs, paired with a Codex engineer that reproduces and patches confirmed regressions in a worktree and re-runs the failing trace before pinging me."*
 
 ### 3. The Continuous Blind-Trial Release Gate
 Two firewalled teams enforce strict zero-leakage evaluation whenever your team changes a prompt, rubric, or decision workflow:
 - **`#blind-trial` (Model A)** runs the candidate workflow strictly on masked historical inputs it has never seen—with zero access to outcomes.
 - **`#answer-key` (Model B)** holds the real historical ground truth and scores the blind outputs, flagging calibration regressions (or clipped judge context) before rollout.
 
-```bash
-hq2 team start blind-trial --template spotlight --agents 1
-hq2 team start answer-key  --template spotlight --agents 1
-```
-> *In `#blind-trial`:* *"Run our updated scoring rubric on every new packet added to Google Drive `eval-holdout/inputs` and post committed forecasts. Do not read outside this folder."*  
-> *In `#answer-key`:* *"Grade each new forecast from `#blind-trial` against `eval-holdout/outcomes.csv` and block rollout if accuracy drops below baseline."*
+> *In `hq2` assistant:* *"Create two separate spotlight teams—`blind-trial` (Model A) and `answer-key` (Model B)—so `blind-trial` only reads masked packets in Google Drive `eval-holdout/inputs` and posts committed forecasts, while `answer-key` grades every forecast against `eval-holdout/outcomes.csv` and blocks rollout on regressions."*
 
 ### 4. The Standing Deal & Bid Diligence Pipeline
 Wired to an incoming RFP, contract, or deal data-room inbox:
 - **Shortlist Analyst (Model A)** reads each arriving PDF/spreadsheet packet against your Notion playbook and posts a ranked brief with exact page and clause citations.
 - **Hostile Disqualifier (Model B, different vendor)** automatically attacks every shortlisted candidate—hunting exclusively for buried exclusion clauses, eligibility gaps, or contradicting numbers (and tracking past kill-reasons across deals) before your team wastes weeks chasing a trap.
 
-```bash
-hq2 team start diligence --template red-team --agents 2
-```
-> *"Whenever a new procurement packet lands in Google Drive `tenders/incoming`, Gemini builds a cited eligibility brief against our Notion `Bid Playbook`, and Claude tries to disqualify every shortlisted bid—flagging any clause that flips the go/no-go call."*
+> *In `hq2` assistant:* *"Spin up a `diligence` red-team with Gemini as shortlist analyst and Claude as hostile disqualifier. Whenever a new procurement packet lands in Google Drive `tenders/incoming`, Gemini writes a cited eligibility brief against our Notion `Bid Playbook` and Claude hunts for any clause that flips the go/no-go call."*
 
 ### 5. The Always-On Promise-vs-Reality Reconciliation Loop
 Each customer or launch workstream keeps its own persistent specialist thread inside one shared team:
 - Specialists continuously watch **Gong call transcripts, Linear tickets, CRM notes, and live feature flags**.
 - The moment a ticket closes while a customer's org flag stays off—or an onboarding thread promises an admin workflow on a viewer-only pilot account—the **Lead** fans out a blast-radius check across threads, rules out false alarms, and queues one verified customer update ready for 1-tap send before Friday's call.
 
-```bash
-hq2 team start customer-ops --template jam --agents 3
-```
-> *"Continuously cross-check our Gong pilot calls, Linear rollout tickets, and org feature flags across each customer thread. Whenever a closed ticket disagrees with a live account flag or access role, flag the affected commitments, rule out false alarms, and draft the account update."*
+> *In `hq2` assistant:* *"Create a 3-agent `customer-ops` jam team that continuously cross-checks Gong pilot calls, Linear rollout tickets, and live org feature flags across per-customer threads. Whenever a closed ticket disagrees with an active account flag or role, rule out false alarms and draft the verified customer update."*
+
+### 6. The Cross-Team Adversarial Bake-Off
+For high-stakes build-vs-buy, vendor, or architecture evaluations, describe a custom decision room once—`hq2` assistant inspects who is online or on quota, saves a reusable mixed-model preset (`~/.hq2/presets/`), and wires a live Q&A bridge directly into your standing engineering team:
+- **Buyer (Neutral Judge):** Reads primary docs first, cross-examines rival advocates across rounds, requires `[verified]` vs. `[documented]` vs. `unknown` evidence labels, and writes the final decision brief.
+- **Rival Advocates + Your Live Engineering Team:** Each candidate option gets a dedicated advocate defending its approach from official docs—while your standing domain team acts as the in-house advocate backed by live repo inspection and test runs.
+- **Buyer's Friend (Different Model Family):** An independent skeptical advisor (`friend`) sanity-checks claims, exposes blind spots, and sharpens cross-examination questions before you commit.
+
+> *In `hq2` assistant:* *"Create a comparison team with a neutral `buyer`, one advocate per competing tool on high-reasoning Gemini, a skeptical `friend` on Codex to challenge their claims, and a dedicated Q&A thread into our standing engineering team so `buyer` can interrogate our own codebase directly. Save this as a reusable preset."*
 
 ---
 
