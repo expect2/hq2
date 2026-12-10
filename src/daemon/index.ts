@@ -1673,7 +1673,7 @@ export class Hq2Daemon {
     callerSessionId?: string;
   }): Promise<ThreadBinding> {
     const explicit = params.threadBinding;
-    const workspaceId = explicit?.workspaceId?.trim() || "default";
+    const explicitWorkspaceId = explicit?.workspaceId?.trim() || undefined;
     let threadId = params.threadId?.trim() || explicit?.threadId?.trim() || "";
 
     if (!threadId) {
@@ -1709,18 +1709,44 @@ export class Hq2Daemon {
       }
     }
 
-    // (a) Reuse existing authority binding first so bare "board" vs channel name never forks a Page
-    const existing = await this.dispatchPageAuthority<{
-      pageId: string;
-      threadBinding: ThreadBinding;
-    } | null>(
-      "page.findThreadPageBinding",
-      null,
-      { workspaceId, threadId },
-      () => this.pageStore.findThreadPageBinding(workspaceId, threadId),
-    );
-    if (existing?.threadBinding) {
-      return existing.threadBinding;
+    const lookupExistingBinding = async (
+      wsId: string,
+      tid: string,
+    ): Promise<ThreadBinding | null> => {
+      const found = await this.dispatchPageAuthority<{
+        pageId: string;
+        threadBinding: ThreadBinding;
+      } | null>(
+        "page.findThreadPageBinding",
+        null,
+        { workspaceId: wsId, threadId: tid },
+        () => this.pageStore.findThreadPageBinding(wsId, tid),
+      );
+      return found?.threadBinding ?? null;
+    };
+
+    const resolveWorkspaceForTeam = async (teamId?: string): Promise<string> => {
+      if (explicitWorkspaceId) return explicitWorkspaceId;
+      if (teamId) {
+        const standing = await this.dispatchPageAuthority<StandingTeamAdmission | null>(
+          "page.getStandingAdmission",
+          null,
+          { teamId },
+          () => this.pageStore.getStandingTeamAdmission(teamId) ?? null,
+        );
+        if (standing?.workspaceId?.trim()) {
+          return standing.workspaceId.trim();
+        }
+      }
+      return "default";
+    };
+
+    // (a) When workspaceId is explicitly given, reuse any existing authority binding first
+    if (explicitWorkspaceId) {
+      const existing = await lookupExistingBinding(explicitWorkspaceId, threadId);
+      if (existing) {
+        return existing;
+      }
     }
 
     const normalizeCh = (ch: string): string => ch.trim().toLowerCase().replace(/^#/, "");
@@ -1757,20 +1783,6 @@ export class Hq2Daemon {
         canonicalThreadId !== threadId
           ? this.workspaceStore.findLocalThread(canonicalThreadId) ?? localFound
           : localFound;
-      if (canonicalThreadId !== threadId) {
-        const existingForRoot = await this.dispatchPageAuthority<{
-          pageId: string;
-          threadBinding: ThreadBinding;
-        } | null>(
-          "page.findThreadPageBinding",
-          null,
-          { workspaceId, threadId: canonicalThreadId },
-          () => this.pageStore.findThreadPageBinding(workspaceId, canonicalThreadId),
-        );
-        if (existingForRoot?.threadBinding) {
-          return existingForRoot.threadBinding;
-        }
-      }
       const owningConvId = canonicalLocal.conversationId;
       const owningChannel = canonicalLocal.thread.root.channel?.trim() || undefined;
       const owningTeam = owningConvId.startsWith("team:")
@@ -1778,6 +1790,11 @@ export class Hq2Daemon {
         : owningChannel
           ? findTeamByChannel(owningChannel)
           : undefined;
+      const workspaceId = await resolveWorkspaceForTeam(owningTeam?.id);
+      const existingForRoot = await lookupExistingBinding(workspaceId, canonicalThreadId);
+      if (existingForRoot) {
+        return existingForRoot;
+      }
       const canonicalSource = owningTeam?.boardChannel || owningChannel || owningConvId;
       const threadTitle = extractTitle(canonicalLocal.thread.root.text) || explicit?.threadTitle;
       return {
@@ -1793,36 +1810,32 @@ export class Hq2Daemon {
     const cachedRoot = this.boardRouter.getCachedMessage?.(threadId);
     let boardChannel = cachedRoot?.channel?.trim() || "";
     let boardRootText = cachedRoot?.text;
-    let canonicalBoardThreadId = cachedRoot?.threadId?.trim() || threadId;
+    let canonicalBoardThreadId =
+      cachedRoot?.threadId?.trim() || cachedRoot?.parentId?.trim() || threadId;
     if (!boardChannel && !threadId.startsWith("local_") && this.boardRouter.getResolvedTarget().configured) {
       try {
         const remoteThread = await this.boardRouter.readThread?.(threadId, { tail: 1 });
         if (remoteThread?.root) {
           boardChannel = remoteThread.root.channel?.trim() || "";
           boardRootText = remoteThread.root.text;
-          canonicalBoardThreadId = remoteThread.root.id?.trim() || canonicalBoardThreadId;
+          canonicalBoardThreadId =
+            remoteThread.root.threadId?.trim() ||
+            remoteThread.root.parentId?.trim() ||
+            remoteThread.root.id?.trim() ||
+            canonicalBoardThreadId;
         }
       } catch {
         // Fall through cleanly if live Board lookup fails transiently
       }
     }
     if (boardChannel) {
-      if (canonicalBoardThreadId !== threadId) {
-        const existingForRoot = await this.dispatchPageAuthority<{
-          pageId: string;
-          threadBinding: ThreadBinding;
-        } | null>(
-          "page.findThreadPageBinding",
-          null,
-          { workspaceId, threadId: canonicalBoardThreadId },
-          () => this.pageStore.findThreadPageBinding(workspaceId, canonicalBoardThreadId),
-        );
-        if (existingForRoot?.threadBinding) {
-          return existingForRoot.threadBinding;
-        }
-      }
       const owningTeam = findTeamByChannel(boardChannel);
       const owningGroup = !owningTeam ? findGroupByChannel(boardChannel) : undefined;
+      const workspaceId = await resolveWorkspaceForTeam(owningTeam?.id);
+      const existingForRoot = await lookupExistingBinding(workspaceId, canonicalBoardThreadId);
+      if (existingForRoot) {
+        return existingForRoot;
+      }
       const canonicalSource = owningTeam?.boardChannel || owningGroup?.boardChannel || boardChannel;
       const threadTitle = extractTitle(boardRootText) || explicit?.threadTitle;
       return {
@@ -1832,6 +1845,14 @@ export class Hq2Daemon {
         ...(owningTeam ? { teamId: owningTeam.id } : {}),
         ...(threadTitle ? { threadTitle } : {}),
       };
+    }
+
+    // (b.2.5) If Board/local metadata wasn't found, check existing binding in default workspace
+    if (!explicitWorkspaceId) {
+      const existingDefault = await lookupExistingBinding("default", threadId);
+      if (existingDefault) {
+        return existingDefault;
+      }
     }
 
     // (b.3) Explicit non-ambiguous threadBinding fallback (never guess a guest's home team!)
@@ -1845,6 +1866,9 @@ export class Hq2Daemon {
         : undefined;
 
       if (explicitTeam) {
+        const workspaceId = await resolveWorkspaceForTeam(explicitTeam.id);
+        const existingForTeam = await lookupExistingBinding(workspaceId, threadId);
+        if (existingForTeam) return existingForTeam;
         return {
           workspaceId,
           source:
@@ -1858,6 +1882,9 @@ export class Hq2Daemon {
         };
       }
       if (explicitTeamId) {
+        const workspaceId = await resolveWorkspaceForTeam(explicitTeamId);
+        const existingForTeam = await lookupExistingBinding(workspaceId, threadId);
+        if (existingForTeam) return existingForTeam;
         return {
           workspaceId,
           source: explicitNonGenericSource || explicit.source?.trim() || "board",
@@ -1868,6 +1895,9 @@ export class Hq2Daemon {
       }
       if (explicitNonGenericSource) {
         const channelTeam = findTeamByChannel(explicitNonGenericSource);
+        const workspaceId = await resolveWorkspaceForTeam(channelTeam?.id);
+        const existingForChannel = await lookupExistingBinding(workspaceId, threadId);
+        if (existingForChannel) return existingForChannel;
         return {
           workspaceId,
           source: channelTeam?.boardChannel || explicitNonGenericSource,

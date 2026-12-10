@@ -1086,4 +1086,180 @@ describe("Living Pages Natural Adoption & Zero-Friction Thread Binding", () => {
     expect(replyCalls).toBe(0);
     expect(daemon.pageStore.listPendingFirstDraftNotices()).toHaveLength(0);
   });
+
+  it("7. A88@1 regressions: cold hosted reply root canonicalization, named workspace standing admission, and remote CLI --thread parity & access control", async () => {
+    const hq2Home = makeTempDir("hq2-adopt-a88-");
+    const now = "2026-12-10T10:00:00Z";
+    const teamW: Team = {
+      id: "writers",
+      name: "writers",
+      boardChannel: "hq/writers",
+      createdAt: now,
+    };
+    const writerAgent = makeDaemonSession("s-writers-1", "first", {
+      teamId: teamW.id,
+      boardProfile: "writers-first",
+    });
+    mkdirSync(hq2Home, { recursive: true });
+    writeFileSync(
+      join(hq2Home, "state.json"),
+      JSON.stringify({ version: 1, teams: [teamW], sessions: [writerAgent], hosts: [] }),
+      "utf8",
+    );
+
+    const rootId = "msg_11111111-2222-4333-a444-555555555555_1";
+    const replyId = "msg_11111111-2222-4333-a444-555555555555_2";
+    const rootMsg = { id: rootId, channel: teamW.boardChannel, text: "Talk outline", createdAt: now };
+    const replyMsg = {
+      id: replyId,
+      channel: teamW.boardChannel,
+      text: "Please add a closing slide.",
+      re: rootId,
+      replyTo: rootId,
+      createdAt: now,
+    };
+    const posted: Array<Record<string, unknown>> = [];
+    const boardConfig = { url: "https://board.invalid" };
+    const router = new BoardRouter({
+      cwd: hq2Home,
+      boardConfig,
+      useDirectHttp: false,
+      runner: async (_cmd, args) => {
+        if (args[1] === "read") {
+          return { stdout: JSON.stringify({ message: rootMsg, replies: [replyMsg, ...posted] }), stderr: "" };
+        }
+        if (args[1] === "reply") {
+          const labels = Object.fromEntries(
+            args.flatMap((a, i) => (a === "--label" ? [args[i + 1]!.split("=")] : [])),
+          );
+          const msg = {
+            id: rootId.replace(/_1$/, `_${3 + posted.length}`),
+            text: args[3],
+            re: rootId,
+            channel: teamW.boardChannel,
+            labels,
+            createdAt: now,
+          };
+          posted.push(msg);
+          return { stdout: JSON.stringify({ message: msg }), stderr: "" };
+        }
+        return { stdout: "[]", stderr: "" };
+      },
+    });
+
+    // Pre-existing standing admission in custom named workspace "editorial" + pre-existing bound Page
+    const seedStore = new PageAuthorityStore({ dataDir: join(hq2Home, "pages") });
+    seedStore.setStandingTeamAdmission({
+      teamId: teamW.id,
+      workspaceId: "editorial",
+      designatedHumanOwner: MEIR,
+      humanMembers: [{ ...MEIR, role: "editor" }],
+      agents: [
+        {
+          actorId: writerAgent.boardProfile!,
+          handle: "first",
+          harness: "codex",
+          supportsIsolation: true,
+        },
+      ],
+      grantedBy: MEIR.actorId,
+      grantedAt: now,
+    });
+    const customBind = {
+      workspaceId: "editorial",
+      source: teamW.boardChannel,
+      teamId: teamW.id,
+      threadId: rootId,
+      threadTitle: "Talk outline",
+    };
+    const preexisting = await seedStore.materializeThreadPage(MEIR, customBind);
+
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      boardRouter: router,
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    await daemon.start({ listenSocket: false });
+    cleanups.push(() => daemon.shutdown());
+    router.setConfig(boardConfig, hq2Home);
+
+    await daemon.mcpServer.ensureStarted();
+    const grant = daemon.mcpServer.issueTokenForSession(writerAgent.id);
+
+    // Cold hosted reply lookup must canonicalize to rootId AND derive workspace "editorial" -> same Page!
+    const input = {
+      opId: "a88-write-1",
+      ops: [{ key: "p", op: "propose_block", block: { type: "paragraph", text: "First draft." } }],
+    };
+    const appliedFromReply = await callMcpTool<PageApplyReceipt>(grant.url, grant.token, "page_apply", {
+      threadId: replyId,
+      ...input,
+    });
+    expect(appliedFromReply.isError).toBe(false);
+    expect(appliedFromReply.parsed!.pageId).toBe(preexisting.pageId);
+
+    // Replaying same opId with rootId must deduplicate to the same Page & 1 single notice
+    const replayFromRoot = await callMcpTool<PageApplyReceipt>(grant.url, grant.token, "page_apply", {
+      threadId: rootId,
+      ...input,
+    });
+    expect(replayFromRoot.isError).toBe(false);
+    expect(replayFromRoot.parsed!.pageId).toBe(preexisting.pageId);
+    expect(replayFromRoot.parsed!.deduplicated).toBe(true);
+    expect(posted).toHaveLength(1);
+
+    // Authenticated remote standalone PageAuthorityServer CLI --thread parity + unauthorized 403 refusal
+    const remoteServer = new PageAuthorityServer({ store: daemon.pageStore });
+    const { url } = await remoteServer.start();
+    cleanups.push(() => remoteServer.close());
+
+    const envMeir = { HQ2_PAGE_URL: url, HQ2_PAGE_TOKEN: remoteServer.issueSessionToken(MEIR) };
+    let readOut = "";
+    await runPageCli(["read", "--thread", rootId], {
+      env: envMeir,
+      stdinText: async () => "",
+      stdout: (s) => {
+        readOut += s;
+      },
+    });
+    expect(JSON.parse(readOut).pageId).toBe(preexisting.pageId);
+
+    let applyOut = "";
+    await runPageCli(["apply", "--thread", rootId, "--json-stdin"], {
+      env: envMeir,
+      stdinText: async () =>
+        JSON.stringify({
+          opId: "a88-remote-apply-1",
+          ops: [{ key: "p2", op: "propose_block", block: { type: "paragraph", text: "Remote draft." } }],
+        }),
+      stdout: (s) => {
+        applyOut += s;
+      },
+    });
+    expect(JSON.parse(applyOut).pageId).toBe(preexisting.pageId);
+
+    let runOut = "";
+    await runPageCli(["run", "--thread", rootId, "--json-stdin"], {
+      env: envMeir,
+      stdinText: async () => JSON.stringify({ opId: "a88-remote-run-1", code: "return 42" }),
+      stdout: (s) => {
+        runOut += s;
+      },
+    });
+    expect(JSON.parse(runOut).result).toBe(42);
+
+    // Unadmitted actor must be refused (403), never bypassing admission via --thread
+    const outsider: PageActor = { actorId: "human:outsider", kind: "human", handle: "outsider" };
+    const envOutsider = { HQ2_PAGE_URL: url, HQ2_PAGE_TOKEN: remoteServer.issueSessionToken(outsider) };
+    await expect(
+      runPageCli(["read", "--thread", rootId], {
+        env: envOutsider,
+        stdinText: async () => "",
+        stdout: () => {},
+      }),
+    ).rejects.toThrow(/403|access|forbidden/i);
+  });
 });

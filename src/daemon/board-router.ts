@@ -879,7 +879,19 @@ export class BoardRouter {
         const messages = parseBoardMessagesJson(stdout);
         if (messages.length > 0) {
           this.mergeCachedMessages(messages);
-          const root = messages.find((m) => m.id === threadId) ?? messages[0]!;
+          const requested = messages.find((m) => m.id === threadId);
+          const canonicalRootId =
+            requested?.threadId?.trim() || requested?.parentId?.trim() || undefined;
+          const root =
+            (canonicalRootId && canonicalRootId !== threadId
+              ? messages.find((m) => m.id === canonicalRootId)
+              : undefined) ??
+            (requested && !requested.parentId && (!requested.threadId || requested.threadId === requested.id)
+              ? requested
+              : undefined) ??
+            messages.find((m) => !m.parentId && (!m.threadId || m.threadId === m.id)) ??
+            requested ??
+            messages[0]!;
           const allReplies = messages
             .filter((m) => m.id !== root.id)
             .sort((a, b) => a.createdAt.localeCompare(b.createdAt));

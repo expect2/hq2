@@ -1732,13 +1732,46 @@ export class PageAuthorityServer {
         return;
       }
 
+      // Helper for authenticated remote routes accepting pageId, threadBinding, or plain threadId
+      const resolveRemoteTarget = (
+        actor: PageActor,
+        body: Record<string, unknown>,
+      ): { pageId?: string; threadBinding?: ThreadBinding } => {
+        const pageId = typeof body.pageId === "string" && body.pageId.trim() ? body.pageId.trim() : undefined;
+        if (pageId) return { pageId };
+        const binding = body.threadBinding as ThreadBinding | undefined;
+        if (binding?.workspaceId && binding.source && binding.threadId) {
+          return { threadBinding: binding };
+        }
+        const threadId =
+          typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : undefined;
+        if (threadId) {
+          const workspaceId =
+            typeof body.workspaceId === "string" && body.workspaceId.trim()
+              ? body.workspaceId.trim()
+              : undefined;
+          const found = this.store.findAccessibleThreadPageByThreadId(actor, threadId, workspaceId);
+          return { pageId: found.pageId, threadBinding: found.threadBinding };
+        }
+        return {};
+      };
+
       // POST /api/pages/resolve-thread
       if (method === "POST" && path === "/api/pages/resolve-thread") {
         const actor = requireActor();
         const body = await readJsonBody(req);
-        const binding = body.threadBinding as ThreadBinding | undefined;
+        let binding = body.threadBinding as ThreadBinding | undefined;
         if (!binding?.workspaceId || !binding.source || !binding.threadId) {
-          throw new PageAuthorityError("invalid_request", "threadBinding is required.", 400);
+          const threadId =
+            typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : undefined;
+          if (!threadId) {
+            throw new PageAuthorityError("invalid_request", "threadBinding or threadId is required.", 400);
+          }
+          const workspaceId =
+            typeof body.workspaceId === "string" && body.workspaceId.trim()
+              ? body.workspaceId.trim()
+              : undefined;
+          binding = this.store.findAccessibleThreadPageByThreadId(actor, threadId, workspaceId).threadBinding;
         }
         const resolved =
           body.materialize === true
@@ -1748,13 +1781,33 @@ export class PageAuthorityServer {
         return;
       }
 
-      // POST /api/pages/apply (supports threadBinding lazy materialization)
+      // POST /api/pages/read (supports pageId, threadBinding, or plain threadId)
+      if (method === "POST" && path === "/api/pages/read") {
+        const actor = requireActor();
+        const body = await readJsonBody(req);
+        const target = resolveRemoteTarget(actor, body);
+        const result = this.store.pageRead(actor, {
+          ...target,
+          includeBlocks: body.includeBlocks as boolean | undefined,
+          blockIds: Array.isArray(body.blockIds) ? (body.blockIds as string[]) : undefined,
+          tableId: typeof body.tableId === "string" ? body.tableId : undefined,
+          rowIds: Array.isArray(body.rowIds) ? (body.rowIds as string[]) : undefined,
+          includeProposals: body.includeProposals as boolean | undefined,
+          includeComments: body.includeComments as boolean | undefined,
+          includeAsks: body.includeAsks as boolean | undefined,
+          sinceSeq: typeof body.sinceSeq === "number" ? body.sinceSeq : undefined,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // POST /api/pages/apply (supports pageId, threadBinding, or plain threadId)
       if (method === "POST" && path === "/api/pages/apply") {
         const actor = requireActor();
         const body = await readJsonBody(req);
+        const target = resolveRemoteTarget(actor, body);
         const receipt = await this.store.pageApply(actor, {
-          pageId: typeof body.pageId === "string" ? body.pageId : undefined,
-          threadBinding: body.threadBinding as ThreadBinding | undefined,
+          ...target,
           opId: String(body.opId ?? ""),
           ops: Array.isArray(body.ops) ? (body.ops as PageApplyOp[]) : [],
           requesterId: typeof body.requesterId === "string" ? body.requesterId : undefined,
@@ -1763,16 +1816,16 @@ export class PageAuthorityServer {
         return;
       }
 
-      // POST /api/pages/run (Level 2 Code Mode)
+      // POST /api/pages/run (Level 2 Code Mode — supports pageId, threadBinding, or plain threadId)
       if (method === "POST" && path === "/api/pages/run") {
         const actor = requireActor();
         const body = await readJsonBody(req);
+        const target = resolveRemoteTarget(actor, body);
         const result = await runPageCodeMode(
           this.store,
           actor,
           {
-            pageId: typeof body.pageId === "string" ? body.pageId : undefined,
-            threadBinding: body.threadBinding as ThreadBinding | undefined,
+            ...target,
             opId: String(body.opId ?? ""),
             code: String(body.code ?? ""),
             ...(body.input !== undefined ? { input: body.input } : {}),

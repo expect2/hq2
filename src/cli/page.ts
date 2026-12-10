@@ -281,11 +281,14 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
       if (!payload.threadId && flags.has("thread")) {
         payload.threadId = flags.get("thread");
       }
+      if (!payload.workspaceId && flags.has("workspace")) {
+        payload.workspaceId = flags.get("workspace");
+      }
       if (remoteUrl && remoteToken) {
         const pageId = typeof payload.pageId === "string" ? payload.pageId : "";
         const res = pageId
           ? await callRemotePageServer(remoteUrl, remoteToken, "POST", `/api/pages/${encodeURIComponent(pageId)}/read`, payload)
-          : await callRemotePageServer(remoteUrl, remoteToken, "POST", "/api/pages/resolve-thread", payload);
+          : await callRemotePageServer(remoteUrl, remoteToken, "POST", "/api/pages/read", payload);
         out(JSON.stringify(res, null, 2));
         return;
       }
@@ -300,6 +303,9 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
       const payload = JSON.parse(raw) as Record<string, unknown>;
       if (!payload.threadId && flags.has("thread")) {
         payload.threadId = flags.get("thread");
+      }
+      if (!payload.workspaceId && flags.has("workspace")) {
+        payload.workspaceId = flags.get("workspace");
       }
       if (remoteUrl && remoteToken) {
         const res = await callRemotePageServer(remoteUrl, remoteToken, "POST", "/api/pages/apply", payload);
@@ -317,6 +323,9 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
       const payload = JSON.parse(raw) as Record<string, unknown>;
       if (!payload.threadId && flags.has("thread")) {
         payload.threadId = flags.get("thread");
+      }
+      if (!payload.workspaceId && flags.has("workspace")) {
+        payload.workspaceId = flags.get("workspace");
       }
       if (remoteUrl && remoteToken) {
         const res = await callRemotePageServer(remoteUrl, remoteToken, "POST", "/api/pages/run", payload);

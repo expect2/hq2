@@ -1966,6 +1966,60 @@ export class PageAuthorityStore {
     return null;
   }
 
+  /**
+   * Resolves an existing bound Page by plain `threadId` (with optional `workspaceId`) strictly
+   * enforcing actor admission. Used by authenticated remote HTTP/CLI `--thread` calls.
+   */
+  findAccessibleThreadPageByThreadId(
+    actor: PageActor,
+    threadId: string,
+    workspaceId?: string,
+  ): { pageId: string; threadBinding: ThreadBinding } {
+    this.assertNotWorkHelper(actor);
+    this.refreshFromDiskIfChanged();
+    const tid = threadId.trim();
+    const ws = workspaceId?.trim() || undefined;
+    if (!tid) {
+      throw new PageAuthorityError("invalid_request", "threadId is required.", 400);
+    }
+
+    const allMatches: PageDocumentState[] = [];
+    for (const page of this.pages.values()) {
+      if (!page.threadBinding || page.threadBinding.threadId !== tid) continue;
+      if (ws && page.workspaceId !== ws) continue;
+      allMatches.push(page);
+    }
+
+    const accessible = allMatches.filter((page) => {
+      try {
+        this.assertAccess(actor, page, "read");
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (accessible.length === 1) {
+      const page = accessible[0]!;
+      return { pageId: page.pageId, threadBinding: deepClone(page.threadBinding!) };
+    }
+    if (accessible.length > 1) {
+      const workspaces = [...new Set(accessible.map((p) => p.workspaceId))];
+      throw new PageAuthorityError(
+        "ambiguous_thread",
+        `Ambiguous thread "${tid}": bound in multiple workspaces (${workspaces.join(", ")}). Pass an explicit pageId or workspaceId.`,
+        400,
+      );
+    }
+    if (allMatches.length > 0) {
+      throw new PageAuthorityError("forbidden", "You do not have access to this thread's Living Page.", 403);
+    }
+    throw new PageAuthorityError(
+      "page_not_found",
+      `No Living Page is bound to thread "${tid}". Pass an explicit pageId or threadBinding.`,
+      404,
+    );
+  }
+
   /** Lists all pages with a durable pending first-draft thread pointer notice. */
   listPendingFirstDraftNotices(): FirstDraftNotice[] {
     this.refreshFromDiskIfChanged();

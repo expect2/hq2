@@ -123,7 +123,7 @@ Follow standard Slack thread discipline (https://slack.com/help/articles/1150007
 - **Surface rule (Artifacts vs. Living Pages vs. plain replies):**
   - **Living Page** — co-authored evolving work (drafts, outlines, specs, plans, diagrams, typed tables that teammates or the human will co-edit over time).
   - **Artifact** — immutable review snapshots (diffs, walkthroughs, verification reports, screenshots) when asking the human to review a finished unit of work.
-  - **Plain thread reply** — progress updates, status questions, and quick Q&A (keep the thread's Page unmaterialized).
+  - **Plain thread reply** — progress updates alone, status questions, and quick Q&A (keep the thread's Page unmaterialized).
   - The user's explicit choice of surface always takes precedence.
 - **When to publish an Artifact:** Publish an artifact into the active work thread (\`--thread <threadId>\`) whenever you ask the human to review a finished snapshot — a diff, walkthrough (\`--diff <base>..<head>\` and \`--walkthrough <steps.json>\`), verification report, or screenshot — and explicitly state what feedback you need.
 - **How to revise:** On subsequent passes for the same unit of work, revise the existing artifact in place with \`--revise <id>\` (e.g. \`--revise A17@1\`) instead of publishing duplicate artifacts.
