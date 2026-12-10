@@ -388,11 +388,11 @@ describe("Living Pages Natural Adoption & Zero-Friction Thread Binding", () => {
     const mcpRun = await callMcpTool<PageRunResult>(neonGrant.url, neonGrant.token, "page_run", {
       threadId: "msg_parity_1",
       opId: "op-parity-run-1",
-      code: "const p = await page.read(); return { pageId: p.pageId, proposals: (p.proposals || []).length };",
+      code: "const p = await page.read(); return { pageId: p.pageId, blocks: (p.blocks || []).length, proposals: (p.proposals || []).length };",
     });
     expect(mcpRun.isError).toBe(false);
     expect(mcpRun.parsed?.ok).toBe(true);
-    expect(mcpRun.parsed?.result).toEqual({ pageId: mcpPageId, proposals: 1 });
+    expect(mcpRun.parsed?.result).toEqual({ pageId: mcpPageId, blocks: 1, proposals: 0 });
 
     // 1e. Omitting threadId works when session has ONE unambiguous active thread
     const liveNeon = (daemon as unknown as { state: { sessions: AgentSession[] } }).state.sessions.find(
