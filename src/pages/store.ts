@@ -190,7 +190,262 @@ interface YjsCellPayload {
   baseUpdatedBy?: string;
   updatedAt: string;
   updatedBy: string;
+  humanTouched?: boolean;
   conflicts?: TableCell["conflicts"];
+}
+
+const TABLE_CELL_WRAPPER_KEYS = new Set([
+  "value",
+  "version",
+  "updatedAt",
+  "updatedBy",
+  "humanTouched",
+  "conflicts",
+  "__hq2TableCell",
+  "tableId",
+  "rowId",
+  "colId",
+]);
+
+function isTableCellWrapperObject(raw: unknown): raw is Record<string, unknown> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const obj = raw as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(obj, "value")) return false;
+  const keys = Object.keys(obj);
+  if (keys.length === 0) return false;
+  return keys.every((k) => TABLE_CELL_WRAPPER_KEYS.has(k));
+}
+
+/**
+ * Unwraps accidental `{ value: ... }` wrapper objects (including nested wrappers) while
+ * preserving falsy scalar values (`false`, `0`, `""`, `null`) and typed arrays (e.g. `string[]`).
+ */
+export function repairWrappedTableCellValue(raw: unknown): { value: unknown; repaired: boolean } {
+  let cur = raw;
+  let repaired = false;
+  let depth = 0;
+  while (depth < 16 && isTableCellWrapperObject(cur)) {
+    cur = cur.value;
+    repaired = true;
+    depth += 1;
+  }
+  return { value: cur, repaired };
+}
+
+function repairBlockTableCells(block: PageBlock | undefined): boolean {
+  if (!block || block.type !== "table" || !block.table?.rows) return false;
+  let changed = false;
+  for (const [rid, row] of Object.entries(block.table.rows)) {
+    if (!row || typeof row !== "object") continue;
+    if (!row.rowId) {
+      row.rowId = rid;
+      changed = true;
+    }
+    for (const [cid, rawCell] of Object.entries(row.cells ?? {})) {
+      if (!rawCell || typeof rawCell !== "object" || Array.isArray(rawCell)) {
+        row.cells[cid] = {
+          value: rawCell,
+          version: 1,
+          updatedAt: row.updatedAt ?? row.createdAt ?? new Date(0).toISOString(),
+          updatedBy: row.updatedBy ?? row.createdBy ?? "system",
+        };
+        changed = true;
+        continue;
+      }
+      const cell = rawCell as TableCell;
+      const unwrapped = repairWrappedTableCellValue(cell.value);
+      if (unwrapped.repaired) {
+        cell.value = unwrapped.value;
+        changed = true;
+      }
+      if (Array.isArray(cell.conflicts)) {
+        for (const conf of cell.conflicts) {
+          const confUnwrapped = repairWrappedTableCellValue(conf.value);
+          if (confUnwrapped.repaired) {
+            conf.value = confUnwrapped.value;
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+/**
+ * Safely repairs persisted `{ value: ... }` wrapped table cell payloads across live blocks,
+ * proposals (draftBlocks, draftHistory, tableCellItems, proposedRow), and revisions,
+ * preserving `rowId`, `version`, `updatedAt`, `updatedBy`, `humanTouched`, falsy scalars, and arrays.
+ */
+export function repairPageTableCells(state: PageDocumentState): boolean {
+  let repaired = false;
+  for (const blk of state.blocks ?? []) {
+    if (repairBlockTableCells(blk)) repaired = true;
+  }
+  for (const prop of Object.values(state.proposals ?? {})) {
+    if (repairBlockTableCells(prop.proposedBlock)) repaired = true;
+    for (const db of prop.draftBlocks ?? []) {
+      if (repairBlockTableCells(db)) repaired = true;
+    }
+    for (const hist of prop.draftHistory ?? []) {
+      for (const hb of hist.blocks ?? []) {
+        if (repairBlockTableCells(hb)) repaired = true;
+      }
+    }
+    for (const item of prop.tableCellItems ?? []) {
+      const exp = repairWrappedTableCellValue(item.expectedValue);
+      if (exp.repaired) {
+        item.expectedValue = exp.value;
+        repaired = true;
+      }
+      const propVal = repairWrappedTableCellValue(item.proposedValue);
+      if (propVal.repaired) {
+        item.proposedValue = propVal.value;
+        repaired = true;
+      }
+      if (item.currentValueAtCheck !== undefined) {
+        const curVal = repairWrappedTableCellValue(item.currentValueAtCheck);
+        if (curVal.repaired) {
+          item.currentValueAtCheck = curVal.value;
+          repaired = true;
+        }
+      }
+    }
+    if (prop.proposedRow?.cells) {
+      for (const [cid, val] of Object.entries(prop.proposedRow.cells)) {
+        const unw = repairWrappedTableCellValue(val);
+        if (unw.repaired) {
+          prop.proposedRow.cells[cid] = unw.value;
+          repaired = true;
+        }
+      }
+    }
+  }
+  for (const rev of state.revisions ?? []) {
+    for (const sb of rev.blockSnapshots ?? []) {
+      if (repairBlockTableCells(sb)) repaired = true;
+    }
+  }
+  return repaired;
+}
+
+function hasWrappedYjsTableCells(doc: Y.Doc): boolean {
+  const cellsMap = doc.getMap<string>("tableCells");
+  for (const raw of cellsMap.values()) {
+    if (typeof raw !== "string") continue;
+    try {
+      const parsed = JSON.parse(raw) as { value?: unknown };
+      if (isTableCellWrapperObject(parsed?.value)) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
+function isActorHuman(page: PageDocumentState, actorId: string | undefined): boolean {
+  if (!actorId) return false;
+  const member = page.members?.[actorId];
+  if (member) return member.kind === "human";
+  return actorId.startsWith("human:");
+}
+
+const LEGACY_NON_EDIT_CHANGE_KINDS = new Set<PageChangeKind>([
+  "proposal_kept",
+  "proposal_declined",
+  "page_created",
+]);
+
+/**
+ * Determines whether a non-table block has been touched (created or edited) by a human.
+ * - Authoritative when `block.humanTouched` is an explicit boolean (`true` / `false`).
+ * - Fail-safe legacy inference (`A87@2`) when `block.humanTouched === undefined`.
+ */
+export function isBlockHumanTouched(page: PageDocumentState, block: PageBlock): boolean {
+  if (typeof block.humanTouched === "boolean") {
+    return block.humanTouched;
+  }
+  if (isActorHuman(page, block.updatedBy)) {
+    return true;
+  }
+  for (const ev of page.changes ?? []) {
+    if (LEGACY_NON_EDIT_CHANGE_KINDS.has(ev.kind)) continue;
+    if (ev.kind !== "human_edit") continue;
+    if (ev.blockId && ev.blockId !== block.blockId) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Determines whether a table cell `(tableBlock, rowId, colId)` has been touched by a human.
+ * - Authoritative when `cell.humanTouched` is an explicit boolean (`true` / `false`).
+ * - Fail-safe legacy inference (`A87@2`) when `cell.humanTouched === undefined`:
+ *   inspects `updatedBy`, `row.createdBy`, and `page.changes` (ignoring `proposal_kept` /
+ *   `proposal_declined` / `page_created`). If a legacy `human_edit` on `tableBlock.blockId`
+ *   unambiguously identifies a single column by name or colId, only that column is marked;
+ *   if ambiguous, fails safe to `true` for all cells in that table.
+ */
+export function isTableCellHumanTouched(
+  page: PageDocumentState,
+  tableBlock: TableBlock,
+  rowId: string,
+  colId: string,
+): boolean {
+  const row = tableBlock.table.rows[rowId];
+  const cell = row?.cells[colId];
+  if (typeof cell?.humanTouched === "boolean") {
+    return cell.humanTouched;
+  }
+  if (cell && isActorHuman(page, cell.updatedBy)) {
+    return true;
+  }
+  if (row && isActorHuman(page, row.createdBy)) {
+    return true;
+  }
+  const columns = tableBlock.table.columns ?? [];
+  for (const ev of page.changes ?? []) {
+    if (LEGACY_NON_EDIT_CHANGE_KINDS.has(ev.kind)) continue;
+    if (ev.kind !== "human_edit" && ev.kind !== "table_conflict") continue;
+    if (ev.blockId && ev.blockId !== tableBlock.blockId) continue;
+    if (ev.tableId && ev.tableId !== tableBlock.table.tableId) continue;
+
+    // Structured cell coordinates recorded on newer events
+    if (ev.colId) {
+      if (ev.rowId && ev.rowId !== rowId) continue;
+      if (ev.colId === colId) return true;
+      continue;
+    }
+
+    const summary = (ev.summary ?? "").trim();
+    const cellMatch = /\bupdated table cell\s+(.+)$/i.exec(summary);
+    if (cellMatch) {
+      const named = cellMatch[1]!.trim();
+      const matchedCols = columns.filter((c) => c.name === named || c.colId === named);
+      if (matchedCols.length === 1) {
+        if (matchedCols[0]!.colId === colId) return true;
+        continue;
+      }
+      // Ambiguous column reference -> fail safe to true
+      return true;
+    }
+
+    const conflictMatch = /^Conflicting offline edits on\s+(.+?)\s+\(([^)]+)\)$/i.exec(summary);
+    if (conflictMatch) {
+      const named = conflictMatch[1]!.trim();
+      const conflictRowId = conflictMatch[2]!.trim();
+      const matchedCols = columns.filter((c) => c.name === named || c.colId === named);
+      if (matchedCols.length === 1) {
+        if (matchedCols[0]!.colId === colId && conflictRowId === rowId) return true;
+        continue;
+      }
+      return true;
+    }
+
+    // Ambiguous human_edit on this table (or without blockId) -> fail safe to true
+    return true;
+  }
+  return false;
 }
 
 function stableJsonStringify(value: unknown): string {
@@ -382,13 +637,19 @@ function validateBlockShape(raw: unknown): void {
   }
 }
 
-function normalizeNewBlock(input: PageBlockInput, actorId: string, nowIso: string): PageBlock {
+function normalizeNewBlock(
+  input: PageBlockInput,
+  actorId: string,
+  nowIso: string,
+  options?: { humanTouched?: boolean },
+): PageBlock {
   validateBlockShape(input);
   const cloned = deepClone(input) as Record<string, unknown>;
   const blockId =
     typeof cloned.blockId === "string" && cloned.blockId.trim()
       ? cloned.blockId.trim()
       : `blk_${randomUUID().slice(0, 12)}`;
+  const explicitHumanTouched = options?.humanTouched;
   if (cloned.type === "table") {
     const tbl = cloned.table as TableData;
     if (!tbl.tableId) tbl.tableId = `tbl_${randomUUID().slice(0, 10)}`;
@@ -404,16 +665,31 @@ function normalizeNewBlock(input: PageBlockInput, actorId: string, nowIso: strin
       if (!row.createdBy) row.createdBy = actorId;
       if (!row.updatedAt) row.updatedAt = nowIso;
       if (!row.updatedBy) row.updatedBy = actorId;
-      for (const [cid, cell] of Object.entries(row.cells ?? {})) {
-        if (cell && typeof cell === "object" && "version" in cell) {
-          if (!cell.updatedAt) cell.updatedAt = nowIso;
-          if (!cell.updatedBy) cell.updatedBy = actorId;
+      for (const [cid, rawCell] of Object.entries(row.cells ?? {})) {
+        if (isTableCellWrapperObject(rawCell)) {
+          const cellObj = rawCell as Partial<TableCell> & { value: unknown };
+          const unwrapped = repairWrappedTableCellValue(cellObj.value).value;
+          const cellHumanTouched =
+            explicitHumanTouched !== undefined
+              ? explicitHumanTouched
+              : typeof cellObj.humanTouched === "boolean"
+                ? cellObj.humanTouched
+                : undefined;
+          row.cells[cid] = {
+            value: unwrapped,
+            version: typeof cellObj.version === "number" && cellObj.version >= 1 ? cellObj.version : 1,
+            updatedAt: typeof cellObj.updatedAt === "string" && cellObj.updatedAt ? cellObj.updatedAt : nowIso,
+            updatedBy: typeof cellObj.updatedBy === "string" && cellObj.updatedBy ? cellObj.updatedBy : actorId,
+            ...(cellHumanTouched !== undefined ? { humanTouched: cellHumanTouched } : {}),
+            ...(Array.isArray(cellObj.conflicts) ? { conflicts: cellObj.conflicts } : {}),
+          };
         } else {
           row.cells[cid] = {
-            value: cell,
+            value: rawCell,
             version: 1,
             updatedAt: nowIso,
             updatedBy: actorId,
+            ...(explicitHumanTouched !== undefined ? { humanTouched: explicitHumanTouched } : {}),
           };
         }
       }
@@ -422,12 +698,19 @@ function normalizeNewBlock(input: PageBlockInput, actorId: string, nowIso: strin
       tbl.rowOrder = Object.keys(tbl.rows);
     }
   }
+  const blockHumanTouched =
+    explicitHumanTouched !== undefined
+      ? explicitHumanTouched
+      : typeof cloned.humanTouched === "boolean"
+        ? cloned.humanTouched
+        : undefined;
   return {
     ...(cloned as unknown as PageBlock),
     blockId,
     version: 1,
     updatedAt: nowIso,
     updatedBy: actorId,
+    ...(blockHumanTouched !== undefined ? { humanTouched: blockHumanTouched } : {}),
   };
 }
 
@@ -805,6 +1088,7 @@ function writeStateToYDoc(
               version: cell.version,
               updatedAt: cell.updatedAt,
               updatedBy: cell.updatedBy,
+              ...(cell.humanTouched !== undefined ? { humanTouched: cell.humanTouched } : {}),
               ...(cell.conflicts ? { conflicts: cell.conflicts } : {}),
             };
             const cellJson = stableJsonStringify(cellPayload);
@@ -889,7 +1173,8 @@ function mergeIncomingTableCell(
   const col = liveTableBlock.table.columns.find((c) => c.colId === colId);
   const row = liveTableBlock.table.rows[rowId];
   if (!col || !row) return { changed: false, conflictRecorded: false };
-  if (!validateCellValueForType(incoming.value, col.type, col.options)) {
+  const incomingValue = repairWrappedTableCellValue(incoming.value).value;
+  if (!validateCellValueForType(incomingValue, col.type, col.options)) {
     throw new PageAuthorityError("invalid_cell_value", `Invalid value for column type "${col.type}".`, 400);
   }
   const liveCell: TableCell = row.cells[colId] ?? {
@@ -898,6 +1183,12 @@ function mergeIncomingTableCell(
     updatedAt: nowIso,
     updatedBy: actor.actorId,
   };
+  const nextHumanTouched =
+    actor.kind === "human"
+      ? true
+      : typeof liveCell.humanTouched === "boolean"
+        ? liveCell.humanTouched
+        : undefined;
 
   // For whole-block snapshots (NOT targeted cell edits), an untouched cell from an older snapshot
   // has incoming.version < liveCell.version -> preserve live cell without overwriting!
@@ -919,14 +1210,15 @@ function mergeIncomingTableCell(
 
   // Non-concurrent causal successor -> apply cleanly (clears any prior conflicts since editor acted on latest version)
   if (!isConcurrent && incoming.version > liveCell.version) {
-    if (deepEqual(liveCell.value, incoming.value) && !liveCell.conflicts?.length) {
+    if (deepEqual(liveCell.value, incomingValue) && !liveCell.conflicts?.length) {
       return { changed: false, conflictRecorded: false };
     }
     row.cells[colId] = {
-      value: incoming.value,
+      value: incomingValue,
       version: Math.max(incoming.version, liveCell.version + 1),
       updatedAt: nowIso,
       updatedBy: actor.actorId,
+      ...(nextHumanTouched !== undefined ? { humanTouched: nextHumanTouched } : {}),
     };
     row.updatedAt = nowIso;
     row.updatedBy = actor.actorId;
@@ -936,15 +1228,16 @@ function mergeIncomingTableCell(
   // Targeted cell edit with incoming.version <= liveCell.version (or whole-block equal-version race):
   // This is an unseen concurrent offline edit from an earlier base (supports 2, 3, ..., N concurrent editors!).
   if (col.type === "text") {
-    if (deepEqual(liveCell.value, incoming.value)) {
+    if (deepEqual(liveCell.value, incomingValue)) {
       return { changed: false, conflictRecorded: false };
     }
-    const merged = `${String(liveCell.value ?? "")}\n${String(incoming.value ?? "")}`.trim();
+    const merged = `${String(liveCell.value ?? "")}\n${String(incomingValue ?? "")}`.trim();
     row.cells[colId] = {
       value: merged,
       version: liveCell.version + 1,
       updatedAt: nowIso,
       updatedBy: actor.actorId,
+      ...(nextHumanTouched !== undefined ? { humanTouched: nextHumanTouched } : {}),
     };
     row.updatedAt = nowIso;
     row.updatedBy = actor.actorId;
@@ -953,7 +1246,7 @@ function mergeIncomingTableCell(
 
   if (SINGLE_VALUE_COLUMN_TYPES.has(col.type)) {
     const hasConflicts = Boolean(liveCell.conflicts && liveCell.conflicts.length > 0);
-    if (!hasConflicts && deepEqual(liveCell.value, incoming.value) && liveCell.updatedBy === actor.actorId) {
+    if (!hasConflicts && deepEqual(liveCell.value, incomingValue) && liveCell.updatedBy === actor.actorId) {
       return { changed: false, conflictRecorded: false };
     }
     const prevAuthorHandle = page.members[liveCell.updatedBy]?.handle ?? liveCell.updatedBy;
@@ -969,9 +1262,9 @@ function mergeIncomingTableCell(
         recordedAt: liveCell.updatedAt,
       });
     }
-    if (!conflicts.some((c) => deepEqual(c.value, incoming.value) && c.authorId === actor.actorId)) {
+    if (!conflicts.some((c) => deepEqual(c.value, incomingValue) && c.authorId === actor.actorId)) {
       conflicts.push({
-        value: incoming.value,
+        value: incomingValue,
         authorId: actor.actorId,
         authorHandle: actor.handle,
         recordedAt: nowIso,
@@ -985,6 +1278,9 @@ function mergeIncomingTableCell(
     liveCell.conflicts = conflicts;
     liveCell.version += 1;
     liveCell.updatedAt = nowIso;
+    if (nextHumanTouched !== undefined) {
+      liveCell.humanTouched = nextHumanTouched;
+    }
     row.cells[colId] = liveCell;
     row.updatedAt = nowIso;
     return { changed: true, conflictRecorded: true };
@@ -1002,6 +1298,7 @@ function extractBlocksFromXmlFragment(
   existingBlocks: PageBlock[],
   actorId: string,
   nowIso: string,
+  isHuman = true,
 ): { title: string; blocks: PageBlock[]; changedBlockIds: string[] } {
   const title = doc.getText("title").toString();
   const frag = doc.getXmlFragment("default");
@@ -1034,6 +1331,9 @@ function extractBlocksFromXmlFragment(
             const parsed = JSON.parse(raw) as PageBlock;
             validateBlockShape(parsed);
             parsed.blockId = blockId;
+            if (isHuman && parsed.humanTouched === undefined) {
+              parsed.humanTouched = true;
+            }
             blocks.push(parsed);
           } catch {
             // ignore malformed structured block
@@ -1095,17 +1395,22 @@ function extractBlocksFromXmlFragment(
 
     const prev = existingById.get(blockId);
     if (!prev) {
+      nextBlock.humanTouched = isHuman;
       changedBlockIds.push(blockId);
     } else {
-      const prevNorm = { ...prev, version: 0, updatedAt: "", updatedBy: "" };
-      const nextNorm = { ...nextBlock, version: 0, updatedAt: "", updatedBy: "" };
+      const prevNorm = { ...prev, version: 0, updatedAt: "", updatedBy: "", humanTouched: undefined };
+      const nextNorm = { ...nextBlock, version: 0, updatedAt: "", updatedBy: "", humanTouched: undefined };
       if (!deepEqual(prevNorm, nextNorm)) {
         nextBlock.version = prev.version + 1;
+        nextBlock.humanTouched = isHuman ? true : prev.humanTouched;
         changedBlockIds.push(blockId);
       } else {
         nextBlock.version = prev.version;
         nextBlock.updatedAt = prev.updatedAt;
         nextBlock.updatedBy = prev.updatedBy;
+        if (prev.humanTouched !== undefined) {
+          nextBlock.humanTouched = prev.humanTouched;
+        }
       }
     }
     blocks.push(nextBlock);
@@ -1119,6 +1424,7 @@ function extractBlocksFromYDoc(
   existingBlocks: PageBlock[],
   actorId: string,
   nowIso: string,
+  isHuman = true,
 ): { title: string; blocks: PageBlock[]; changedBlockIds: string[] } {
   const title = doc.getText("title").toString();
   const blockOrder = doc.getArray<string>("blockOrder").toArray();
@@ -1155,23 +1461,28 @@ function extractBlocksFromYDoc(
       parsed.version = 1;
       parsed.updatedAt = nowIso;
       parsed.updatedBy = actorId;
+      parsed.humanTouched = isHuman;
       changedBlockIds.push(blockId);
     } else if (prev.type === "table" && parsed.type === "table") {
       // Preserve live table baseline here; cell-level 3-way merge runs right after!
       blocks.push(deepClone(prev));
       continue;
     } else {
-      const prevNorm = { ...prev, version: 0, updatedAt: "", updatedBy: "" };
-      const nextNorm = { ...parsed, version: 0, updatedAt: "", updatedBy: "" };
+      const prevNorm = { ...prev, version: 0, updatedAt: "", updatedBy: "", humanTouched: undefined };
+      const nextNorm = { ...parsed, version: 0, updatedAt: "", updatedBy: "", humanTouched: undefined };
       if (!deepEqual(prevNorm, nextNorm)) {
         parsed.version = prev.version + 1;
         parsed.updatedAt = nowIso;
         parsed.updatedBy = actorId;
+        parsed.humanTouched = isHuman ? true : prev.humanTouched;
         changedBlockIds.push(blockId);
       } else {
         parsed.version = prev.version;
         parsed.updatedAt = prev.updatedAt;
         parsed.updatedBy = prev.updatedBy;
+        if (prev.humanTouched !== undefined) {
+          parsed.humanTouched = prev.humanTouched;
+        }
       }
     }
     blocks.push(parsed);
@@ -1467,6 +1778,7 @@ export class PageAuthorityStore {
       return;
     }
     const state = JSON.parse(readFileSync(statePath, "utf8")) as PageDocumentState;
+    const repaired = repairPageTableCells(state);
     this.pages.set(pageId, state);
     if (sig) this.pageDiskSigs.set(pageId, sig);
     const ydoc = new Y.Doc();
@@ -1481,6 +1793,10 @@ export class PageAuthorityStore {
       } else {
         writeStateToYDoc(ydoc, state);
       }
+    }
+    if (repaired || hasWrappedYjsTableCells(ydoc)) {
+      writeStateToYDoc(ydoc, state, "authority-repair", { syncProseFragment: false });
+      state.yjsStateBase64 = Buffer.from(Y.encodeStateAsUpdate(ydoc)).toString("base64");
     }
     this.ydocs.set(pageId, ydoc);
   }
@@ -2237,7 +2553,9 @@ export class PageAuthorityStore {
     const pageId = `pg_${randomUUID().slice(0, 12)}`;
     return this.withPageLock(pageId, () => {
       const now = this.nowIso();
-      const blocks = (params.initialBlocks ?? []).map((b) => normalizeNewBlock(b, creator.actorId, now));
+      const blocks = (params.initialBlocks ?? []).map((b) =>
+        normalizeNewBlock(b, creator.actorId, now, { humanTouched: true }),
+      );
       const title = params.title.trim() || "Untitled page";
       const initialRev: PageRevision = {
         revisionId: `rev_${randomUUID().slice(0, 12)}`,
@@ -2972,16 +3290,18 @@ export class PageAuthorityStore {
       }
 
       const now = this.nowIso();
+      const isHumanActor = actor.kind === "human";
       const fragAfter = serializeXmlFragmentSignature(candidate.getXmlFragment("default"));
       const fragChanged = fragAfter !== fragBefore;
       const extracted = fragChanged
-        ? extractBlocksFromXmlFragment(candidate, draft.blocks, actor.actorId, now)
-        : extractBlocksFromYDoc(candidate, draft.blocks, actor.actorId, now);
+        ? extractBlocksFromXmlFragment(candidate, draft.blocks, actor.actorId, now, isHumanActor)
+        : extractBlocksFromYDoc(candidate, draft.blocks, actor.actorId, now, isHumanActor);
       const changedBlockIds = new Set(extracted.changedBlockIds);
 
       // Cell-level 3-way merge for BOTH `tableCells` map edits AND whole-block `blocks` table updates
       const { incomingTableBlocks, incomingCells } = extractIncomingTablePayloads(params.update);
       const tableConflicts: Array<{ blockId: string; colName: string; rowId: string }> = [];
+      const changedCellsMeta: Array<{ blockId: string; tableId: string; rowId: string; colId: string; colName: string }> = [];
 
       // 1. Merge targeted cell-level `tableCells` updates (from applyYjsTableCellEdit / Slice 2 clients)
       for (const cellPayload of incomingCells) {
@@ -3009,8 +3329,15 @@ export class PageAuthorityStore {
           targetTbl.updatedAt = now;
           targetTbl.updatedBy = actor.actorId;
           changedBlockIds.add(targetTbl.blockId);
+          const colName = targetTbl.table.columns.find((c) => c.colId === cellPayload.colId)?.name ?? cellPayload.colId;
+          changedCellsMeta.push({
+            blockId: targetTbl.blockId,
+            tableId: targetTbl.table.tableId,
+            rowId: cellPayload.rowId,
+            colId: cellPayload.colId,
+            colName,
+          });
           if (merged.conflictRecorded) {
-            const colName = targetTbl.table.columns.find((c) => c.colId === cellPayload.colId)?.name ?? cellPayload.colId;
             tableConflicts.push({ blockId: targetTbl.blockId, colName, rowId: cellPayload.rowId });
           }
         }
@@ -3027,7 +3354,16 @@ export class PageAuthorityStore {
         let tableChanged = false;
         for (const [rowId, incRow] of Object.entries(incBlock.table.rows ?? {})) {
           if (!targetTbl.table.rows[rowId]) {
-            targetTbl.table.rows[rowId] = deepClone(incRow);
+            const clonedRow = deepClone(incRow);
+            if (isHumanActor) {
+              for (const cell of Object.values(clonedRow.cells ?? {})) {
+                if (cell && typeof cell === "object") {
+                  cell.value = repairWrappedTableCellValue(cell.value).value;
+                  cell.humanTouched = true;
+                }
+              }
+            }
+            targetTbl.table.rows[rowId] = clonedRow;
             if (!targetTbl.table.rowOrder.includes(rowId)) targetTbl.table.rowOrder.push(rowId);
             tableChanged = true;
             continue;
@@ -3045,8 +3381,15 @@ export class PageAuthorityStore {
             );
             if (merged.changed) {
               tableChanged = true;
+              const colName = targetTbl.table.columns.find((c) => c.colId === colId)?.name ?? colId;
+              changedCellsMeta.push({
+                blockId: targetTbl.blockId,
+                tableId: targetTbl.table.tableId,
+                rowId,
+                colId,
+                colName,
+              });
               if (merged.conflictRecorded) {
-                const colName = targetTbl.table.columns.find((c) => c.colId === colId)?.name ?? colId;
                 tableConflicts.push({ blockId: targetTbl.blockId, colName, rowId });
               }
             }
@@ -3088,12 +3431,25 @@ export class PageAuthorityStore {
         });
       }
       if (tableConflicts.length === 0) {
+        const singleCell =
+          changedCellsMeta.length === 1 && changedArr.length === 1 ? changedCellsMeta[0] : undefined;
         this.appendChange(draft, {
           kind: "human_edit",
           actorId: actor.actorId,
           actorHandle: actor.handle,
-          summary: `${actor.handle} edited the page`,
-          ...(changedArr[0] ? { blockId: changedArr[0] } : {}),
+          summary: singleCell
+            ? `${actor.handle} updated table cell ${singleCell.colName}`
+            : `${actor.handle} edited the page`,
+          ...(singleCell
+            ? {
+                blockId: singleCell.blockId,
+                tableId: singleCell.tableId,
+                rowId: singleCell.rowId,
+                colId: singleCell.colId,
+              }
+            : changedArr[0]
+              ? { blockId: changedArr[0] }
+              : {}),
         });
       }
 
@@ -3228,8 +3584,9 @@ export class PageAuthorityStore {
         draft.title = params.title.trim();
       }
 
+      const isHumanActor = actor.kind === "human";
       for (const add of params.addBlocks ?? []) {
-        const blk = normalizeNewBlock(add.block, actor.actorId, now);
+        const blk = normalizeNewBlock(add.block, actor.actorId, now, { humanTouched: isHumanActor });
         if (add.afterBlockId === null) {
           draft.blocks.unshift(blk);
         } else if (add.afterBlockId) {
@@ -3265,6 +3622,7 @@ export class PageAuthorityStore {
         blk.version += 1;
         blk.updatedAt = now;
         blk.updatedBy = actor.actorId;
+        if (isHumanActor) blk.humanTouched = true;
         changedBlockIds.push(blk.blockId);
       }
 
@@ -3361,7 +3719,8 @@ export class PageAuthorityStore {
       if (!col) throw new PageAuthorityError("column_not_found", "Table column not found.", 404);
       const row = tableBlock.table.rows[params.rowId];
       if (!row) throw new PageAuthorityError("row_not_found", "Table row not found.", 404);
-      if (!validateCellValueForType(params.value, col.type, col.options)) {
+      const cleanValue = repairWrappedTableCellValue(params.value).value;
+      if (!validateCellValueForType(cleanValue, col.type, col.options)) {
         throw new PageAuthorityError(
           "invalid_cell_value",
           `Value does not match column type "${col.type}".`,
@@ -3382,10 +3741,10 @@ export class PageAuthorityStore {
         !params.resolveConflicts &&
         typeof params.expectedVersion === "number" &&
         existing.version !== params.expectedVersion &&
-        !deepEqual(existing.value, params.value)
+        !deepEqual(existing.value, cleanValue)
       ) {
         if (col.type === "text") {
-          const merged = `${String(existing.value ?? "")}\n${String(params.value ?? "")}`.trim();
+          const merged = `${String(existing.value ?? "")}\n${String(cleanValue ?? "")}`.trim();
           existing.value = merged;
           existing.version += 1;
           existing.updatedAt = now;
@@ -3403,7 +3762,7 @@ export class PageAuthorityStore {
             });
           }
           conflicts.push({
-            value: params.value,
+            value: cleanValue,
             authorId: actor.actorId,
             authorHandle: actor.handle,
             recordedAt: now,
@@ -3416,17 +3775,23 @@ export class PageAuthorityStore {
             actorId: actor.actorId,
             actorHandle: actor.handle,
             blockId: tableBlock.blockId,
+            tableId: params.tableId,
+            rowId: params.rowId,
+            colId: params.colId,
             summary: `Conflicting offline edits on ${col.name} (${params.rowId})`,
           });
         }
       } else {
-        existing.value = params.value;
+        existing.value = cleanValue;
         existing.version += 1;
         existing.updatedAt = now;
         existing.updatedBy = actor.actorId;
         if (params.resolveConflicts) {
           delete existing.conflicts;
         }
+      }
+      if (actor.kind === "human") {
+        existing.humanTouched = true;
       }
 
       row.cells[params.colId] = existing;
@@ -3444,6 +3809,9 @@ export class PageAuthorityStore {
           actorId: actor.actorId,
           actorHandle: actor.handle,
           blockId: tableBlock.blockId,
+          tableId: params.tableId,
+          rowId: params.rowId,
+          colId: params.colId,
           summary: `${actor.handle} updated table cell ${col.name}`,
         });
       }
@@ -3668,7 +4036,8 @@ export class PageAuthorityStore {
           for (const col of tableBlock.table.columns) {
             const rawVal = spec.cells[col.colId];
             if (rawVal !== undefined) {
-              if (!validateCellValueForType(rawVal, col.type, col.options)) {
+              const cleanVal = repairWrappedTableCellValue(rawVal).value;
+              if (!validateCellValueForType(cleanVal, col.type, col.options)) {
                 throw new PageAuthorityError(
                   "invalid_cell_value",
                   `Value is incompatible with column "${col.name}" (${col.type}).`,
@@ -3676,10 +4045,11 @@ export class PageAuthorityStore {
                 );
               }
               cells[col.colId] = {
-                value: rawVal,
+                value: cleanVal,
                 version: 1,
                 updatedAt: now,
                 updatedBy: actor.actorId,
+                ...(actor.kind === "human" ? { humanTouched: true } : {}),
               };
               appliedCellVersions.push({ rowId, colId: col.colId, version: 1 });
             }
@@ -3728,7 +4098,8 @@ export class PageAuthorityStore {
             });
             continue;
           }
-          if (!validateCellValueForType(edit.value, col.type, col.options)) {
+          const cleanVal = repairWrappedTableCellValue(edit.value).value;
+          if (!validateCellValueForType(cleanVal, col.type, col.options)) {
             throw new PageAuthorityError(
               "invalid_cell_value",
               `Value is incompatible with column "${col.name}" (${col.type}).`,
@@ -3737,10 +4108,15 @@ export class PageAuthorityStore {
           }
           const nextVersion = curVersion + 1;
           row.cells[edit.colId] = {
-            value: edit.value,
+            value: cleanVal,
             version: nextVersion,
             updatedAt: now,
             updatedBy: actor.actorId,
+            ...(actor.kind === "human"
+              ? { humanTouched: true }
+              : prev?.humanTouched !== undefined
+                ? { humanTouched: prev.humanTouched }
+                : {}),
           };
           row.updatedAt = now;
           row.updatedBy = actor.actorId;
@@ -3768,11 +4144,20 @@ export class PageAuthorityStore {
       tableBlock.updatedBy = actor.actorId;
       draft.updatedAt = now;
       draft.lastHumanEditAt = now;
+      const singlePatchedCell =
+        appliedCellVersions.length === 1 &&
+        insertedRowIds.length === 0 &&
+        !(patch.deleteRowIds?.length) &&
+        !(patch.deleteRowsIfUnmodified?.length)
+          ? appliedCellVersions[0]
+          : undefined;
       this.appendChange(draft, {
         kind: "human_edit",
         actorId: actor.actorId,
         actorHandle: actor.handle,
         blockId: tableBlock.blockId,
+        tableId,
+        ...(singlePatchedCell ? { rowId: singlePatchedCell.rowId, colId: singlePatchedCell.colId } : {}),
         summary: patch.summary ?? `${actor.handle} updated table ${tableBlock.table.title ?? tableId}`,
       });
       const draftDoc = cloneYDoc(this.ensureYDoc(pageId, page));
@@ -4000,6 +4385,10 @@ export class PageAuthorityStore {
       const results: PageApplyItemResult[] = [];
       const resultsByKey = new Map<string, PageApplyItemResult>();
       const dispatchIntents: PostCommitDispatchIntent[] = [];
+      const liveMutationState = {
+        mutated: false,
+        changedBlockIds: new Set<string>(),
+      };
 
       for (const op of req.ops) {
         // 1. Check dependsOn prerequisites (supports both "opKey" and cell-scoped "opKey:rowId")
@@ -4060,10 +4449,10 @@ export class PageAuthorityStore {
         let itemResult: PageApplyItemResult;
         switch (op.op) {
           case "propose_edit":
-            itemResult = this.execProposeEditOp(draft, actor, op, now);
+            itemResult = this.execProposeEditOp(draft, actor, op, now, liveMutationState);
             break;
           case "propose_block":
-            itemResult = this.execProposeBlockOp(draft, actor, op, now);
+            itemResult = this.execProposeBlockOp(draft, actor, op, now, liveMutationState);
             break;
           case "update_draft":
             itemResult = this.execUpdateDraftOp(draft, actor, op, now);
@@ -4083,7 +4472,12 @@ export class PageAuthorityStore {
           !(op.op === "comment" && op.isClarification)
         ) {
           const contributionId =
-            itemResult.proposalId ?? itemResult.commentId ?? itemResult.askId ?? op.key;
+            itemResult.proposalId ??
+            itemResult.revisionId ??
+            itemResult.blockIds?.[0] ??
+            itemResult.commentId ??
+            itemResult.askId ??
+            op.key;
           answerTask.status = "answered";
           answerTask.answeredAt = now;
           answerTask.updatedAt = now;
@@ -4097,6 +4491,7 @@ export class PageAuthorityStore {
             askId: answerTask.askId,
             taskId: answerTask.taskId,
             ...(itemResult.proposalId ? { proposalId: itemResult.proposalId } : {}),
+            ...(itemResult.revisionId ? { revisionId: itemResult.revisionId } : {}),
             summary: `${actor.handle} answered Ask`,
           });
         }
@@ -4106,6 +4501,17 @@ export class PageAuthorityStore {
       }
 
       draft.updatedAt = now;
+
+      let yjsDeltaBase64: string | undefined;
+      if (liveMutationState.mutated) {
+        const beforeSv = Y.encodeStateVector(draftDoc);
+        writeStateToYDoc(draftDoc, draft);
+        const yjsDelta = Y.encodeStateAsUpdate(draftDoc, beforeSv);
+        if (yjsDelta.length > 0) {
+          yjsDeltaBase64 = Buffer.from(yjsDelta).toString("base64");
+        }
+      }
+
       const receipt: PageApplyReceipt = {
         ok: results.every((r) => r.status === "delivered"),
         pageId: draft.pageId,
@@ -4167,7 +4573,14 @@ export class PageAuthorityStore {
         type: "page.applied",
         seq: draft.seq,
         docGeneration: draft.docGeneration,
-        payload: { opId: req.opId, actorId: actor.actorId },
+        payload: {
+          opId: req.opId,
+          actorId: actor.actorId,
+          ...(liveMutationState.mutated
+            ? { appliedLive: true, changedBlockIds: Array.from(liveMutationState.changedBlockIds) }
+            : {}),
+        },
+        ...(yjsDeltaBase64 ? { yjsUpdateBase64: yjsDeltaBase64 } : {}),
       });
       if (receipt.dispatchIntents.length > 0) {
         this.emitDispatchIntents(receipt.dispatchIntents);
@@ -4181,7 +4594,10 @@ export class PageAuthorityStore {
     actor: PageActor,
     op: Extract<PageApplyOp, { op: "propose_edit" }>,
     now: string,
+    liveMutationState: { mutated: boolean; changedBlockIds: Set<string> },
   ): PageApplyItemResult {
+    const forceProposal = op.forceProposal === true;
+
     if (op.tableId && Array.isArray(op.cells)) {
       const tableBlock = page.blocks.find(
         (b): b is TableBlock => b.type === "table" && b.table.tableId === op.tableId,
@@ -4198,10 +4614,14 @@ export class PageAuthorityStore {
       const cellOutcomes: NonNullable<PageApplyItemResult["cellOutcomes"]> = [];
       const proposalItems: TableCellProposalItem[] = [];
       let deliveredCount = 0;
+      let liveAppliedCount = 0;
+      let stagedProposalCount = 0;
 
       for (const c of op.cells) {
         const col = tableBlock.table.columns.find((x) => x.colId === c.colId);
         const row = tableBlock.table.rows[c.rowId];
+        const expectedValue = repairWrappedTableCellValue(c.expectedValue).value;
+        const proposedValue = repairWrappedTableCellValue(c.proposedValue).value;
         if (!col || !row) {
           const reason = !row ? `Row "${c.rowId}" no longer exists.` : `Column "${c.colId}" no longer exists.`;
           cellOutcomes.push({ rowId: c.rowId, colId: c.colId, status: "missing_target", reason });
@@ -4210,10 +4630,10 @@ export class PageAuthorityStore {
             tableId: op.tableId,
             rowId: c.rowId,
             colId: c.colId,
-            expectedValue: c.expectedValue,
+            expectedValue,
             expectedType: c.expectedType,
             expectedVersion: c.expectedVersion,
-            proposedValue: c.proposedValue,
+            proposedValue,
             rationale: c.rationale ?? op.rationale,
             status: "missing_target",
             conflictReason: reason,
@@ -4221,7 +4641,7 @@ export class PageAuthorityStore {
           continue;
         }
         const liveCell = row.cells[c.colId];
-        const liveVal = liveCell?.value ?? "";
+        const liveVal = repairWrappedTableCellValue(liveCell?.value ?? "").value;
         const liveVer = liveCell?.version ?? 0;
         if (col.type !== c.expectedType) {
           const reason = `Column "${col.name}" type changed from "${c.expectedType}" to "${col.type}".`;
@@ -4237,10 +4657,10 @@ export class PageAuthorityStore {
             tableId: op.tableId,
             rowId: c.rowId,
             colId: c.colId,
-            expectedValue: c.expectedValue,
+            expectedValue,
             expectedType: c.expectedType,
             expectedVersion: c.expectedVersion,
-            proposedValue: c.proposedValue,
+            proposedValue,
             rationale: c.rationale ?? op.rationale,
             status: "stale",
             conflictReason: reason,
@@ -4249,7 +4669,7 @@ export class PageAuthorityStore {
           continue;
         }
         if (
-          !deepEqual(liveVal, c.expectedValue) ||
+          !deepEqual(liveVal, expectedValue) ||
           (typeof c.expectedVersion === "number" && liveVer !== c.expectedVersion)
         ) {
           const reason = `Cell (${c.rowId}, ${col.name}) changed since agent read it.`;
@@ -4265,10 +4685,10 @@ export class PageAuthorityStore {
             tableId: op.tableId,
             rowId: c.rowId,
             colId: c.colId,
-            expectedValue: c.expectedValue,
+            expectedValue,
             expectedType: c.expectedType,
             expectedVersion: c.expectedVersion,
-            proposedValue: c.proposedValue,
+            proposedValue,
             rationale: c.rationale ?? op.rationale,
             status: "stale",
             conflictReason: reason,
@@ -4276,7 +4696,7 @@ export class PageAuthorityStore {
           });
           continue;
         }
-        if (!validateCellValueForType(c.proposedValue, col.type, col.options)) {
+        if (!validateCellValueForType(proposedValue, col.type, col.options)) {
           const reason = `Proposed value is invalid for column type "${col.type}".`;
           cellOutcomes.push({
             rowId: c.rowId,
@@ -4287,20 +4707,50 @@ export class PageAuthorityStore {
           });
           continue;
         }
-        deliveredCount += 1;
-        cellOutcomes.push({ rowId: c.rowId, colId: c.colId, status: "delivered" });
-        proposalItems.push({
-          itemId: `ci_${randomUUID().slice(0, 10)}`,
-          tableId: op.tableId,
-          rowId: c.rowId,
-          colId: c.colId,
-          expectedValue: c.expectedValue,
-          expectedType: c.expectedType,
-          expectedVersion: liveVer,
-          proposedValue: c.proposedValue,
-          rationale: c.rationale ?? op.rationale,
-          status: "pending",
-        });
+
+        const cellHumanTouched = isTableCellHumanTouched(page, tableBlock, c.rowId, c.colId);
+        if (!forceProposal && !cellHumanTouched) {
+          // Direct-to-canvas live edit for untouched agent-only cell
+          row.cells[c.colId] = {
+            value: proposedValue,
+            version: liveVer + 1,
+            updatedAt: now,
+            updatedBy: actor.actorId,
+            humanTouched: false,
+          };
+          row.updatedAt = now;
+          row.updatedBy = actor.actorId;
+          liveAppliedCount += 1;
+          deliveredCount += 1;
+          cellOutcomes.push({
+            rowId: c.rowId,
+            colId: c.colId,
+            status: "delivered",
+            disposition: "applied_live",
+          });
+        } else {
+          // Stage human-touched (or forceProposal) cell for human review
+          stagedProposalCount += 1;
+          deliveredCount += 1;
+          cellOutcomes.push({
+            rowId: c.rowId,
+            colId: c.colId,
+            status: "delivered",
+            disposition: "proposed",
+          });
+          proposalItems.push({
+            itemId: `ci_${randomUUID().slice(0, 10)}`,
+            tableId: op.tableId,
+            rowId: c.rowId,
+            colId: c.colId,
+            expectedValue,
+            expectedType: c.expectedType,
+            expectedVersion: liveVer,
+            proposedValue,
+            rationale: c.rationale ?? op.rationale,
+            status: "pending",
+          });
+        }
       }
 
       if (deliveredCount === 0) {
@@ -4314,37 +4764,71 @@ export class PageAuthorityStore {
         };
       }
 
-      const proposalId = `prop_${randomUUID().slice(0, 12)}`;
-      const proposal: PageProposal = {
-        proposalId,
-        pageId: page.pageId,
-        kind: "table_cells",
-        status: "pending",
-        authorId: actor.actorId,
-        authorHandle: actor.handle,
-        authorKind: actor.kind,
-        ...(op.requesterId ? { requesterId: op.requesterId } : {}),
-        ...(op.rationale ? { rationale: op.rationale } : {}),
-        ...(op.answerFor ? { answerFor: deepClone(op.answerFor) } : {}),
-        tableId: op.tableId,
-        tableCellItems: proposalItems,
-        createdAt: now,
-        updatedAt: now,
-      };
-      page.proposals[proposalId] = proposal;
-      this.appendChange(page, {
-        kind: "proposal_created",
-        actorId: actor.actorId,
-        actorHandle: actor.handle,
-        blockId: tableBlock.blockId,
-        proposalId,
-        summary: `${actor.handle} proposed ${deliveredCount} table cell edit(s)`,
-      });
+      let liveRevisionId: string | undefined;
+      if (liveAppliedCount > 0) {
+        tableBlock.version += 1;
+        tableBlock.updatedAt = now;
+        tableBlock.updatedBy = actor.actorId;
+        liveMutationState.mutated = true;
+        liveMutationState.changedBlockIds.add(tableBlock.blockId);
+
+        const rev = this.appendRevision(page, {
+          kind: "agent_edit",
+          summary: op.rationale ?? `${actor.handle} updated ${liveAppliedCount} table cell(s)`,
+          authors: [actor.handle],
+          reviewers: [],
+          createdBy: actor.actorId,
+        });
+        liveRevisionId = rev.revisionId;
+        this.appendChange(page, {
+          kind: "agent_edit",
+          actorId: actor.actorId,
+          actorHandle: actor.handle,
+          blockId: tableBlock.blockId,
+          tableId: op.tableId,
+          revisionId: rev.revisionId,
+          summary: op.rationale ?? `${actor.handle} updated ${liveAppliedCount} table cell(s)`,
+        });
+      }
+
+      let proposalId: string | undefined;
+      if (stagedProposalCount > 0) {
+        proposalId = `prop_${randomUUID().slice(0, 12)}`;
+        const proposal: PageProposal = {
+          proposalId,
+          pageId: page.pageId,
+          kind: "table_cells",
+          status: "pending",
+          authorId: actor.actorId,
+          authorHandle: actor.handle,
+          authorKind: actor.kind,
+          ...(op.requesterId ? { requesterId: op.requesterId } : {}),
+          ...(op.rationale ? { rationale: op.rationale } : {}),
+          ...(op.answerFor ? { answerFor: deepClone(op.answerFor) } : {}),
+          tableId: op.tableId,
+          tableCellItems: proposalItems,
+          createdAt: now,
+          updatedAt: now,
+        };
+        page.proposals[proposalId] = proposal;
+        this.appendChange(page, {
+          kind: "proposal_created",
+          actorId: actor.actorId,
+          actorHandle: actor.handle,
+          blockId: tableBlock.blockId,
+          tableId: op.tableId,
+          proposalId,
+          summary: `${actor.handle} proposed ${stagedProposalCount} table cell edit(s)`,
+        });
+      }
+
       return {
         key: op.key,
         op: op.op,
         status: "delivered",
-        proposalId,
+        ...(proposalId ? { proposalId } : {}),
+        ...(liveAppliedCount > 0 ? { appliedLive: true, blockIds: [tableBlock.blockId] } : {}),
+        ...(liveRevisionId ? { revisionId: liveRevisionId } : {}),
         cellOutcomes,
       };
     }
@@ -4371,6 +4855,63 @@ export class PageAuthorityStore {
         op: op.op,
         status: "stale_target",
         reason: `Target passage in block "${op.blockId}" changed since agent read it.`,
+      };
+    }
+
+    const blockHumanTouched = isBlockHumanTouched(page, targetBlock);
+    if (!forceProposal && !blockHumanTouched) {
+      const expected = op.expectedText ?? currentText;
+      const replaced =
+        typeof op.expectedText === "string"
+          ? currentText.replace(expected, op.proposedText ?? "")
+          : (op.proposedText ?? "");
+      if (
+        targetBlock.type === "paragraph" ||
+        targetBlock.type === "heading" ||
+        targetBlock.type === "callout"
+      ) {
+        targetBlock.text = replaced;
+      } else if (targetBlock.type === "code") {
+        targetBlock.code = replaced;
+      } else if (targetBlock.type === "diagram") {
+        targetBlock.source = replaced;
+      } else if (targetBlock.type === "list") {
+        targetBlock.items = replaced.split("\n");
+      } else if (targetBlock.type === "image") {
+        targetBlock.altText = replaced;
+      }
+      targetBlock.version += 1;
+      targetBlock.updatedAt = now;
+      targetBlock.updatedBy = actor.actorId;
+      targetBlock.humanTouched = false;
+
+      this.recheckPendingProposalsAgainstBlocks(page, [targetBlock.blockId], now);
+      liveMutationState.mutated = true;
+      liveMutationState.changedBlockIds.add(targetBlock.blockId);
+
+      const rev = this.appendRevision(page, {
+        kind: "agent_edit",
+        summary: op.rationale ?? `${actor.handle} edited ${targetBlock.type} block`,
+        authors: [actor.handle],
+        reviewers: [],
+        createdBy: actor.actorId,
+      });
+      this.appendChange(page, {
+        kind: "agent_edit",
+        actorId: actor.actorId,
+        actorHandle: actor.handle,
+        blockId: targetBlock.blockId,
+        quotedText: expected,
+        revisionId: rev.revisionId,
+        summary: op.rationale ?? `${actor.handle} edited ${targetBlock.type} block`,
+      });
+      return {
+        key: op.key,
+        op: op.op,
+        status: "delivered",
+        appliedLive: true,
+        blockIds: [targetBlock.blockId],
+        revisionId: rev.revisionId,
       };
     }
 
@@ -4412,7 +4953,11 @@ export class PageAuthorityStore {
     actor: PageActor,
     op: Extract<PageApplyOp, { op: "propose_block" }>,
     now: string,
+    liveMutationState: { mutated: boolean; changedBlockIds: Set<string> },
   ): PageApplyItemResult {
+    const forceProposal = op.forceProposal === true;
+    const isHumanActor = actor.kind === "human";
+
     if (op.tableRow) {
       const tableBlock = page.blocks.find(
         (b): b is TableBlock => b.type === "table" && b.table.tableId === op.tableRow!.tableId,
@@ -4425,8 +4970,85 @@ export class PageAuthorityStore {
           reason: `Table "${op.tableRow.tableId}" not found.`,
         };
       }
-      const proposalId = `prop_${randomUUID().slice(0, 12)}`;
       const rowId = op.tableRow.rowId?.trim() || `row_${randomUUID().slice(0, 10)}`;
+      const cleanedCells: Record<string, unknown> = {};
+      for (const [cid, val] of Object.entries(op.tableRow.cells ?? {})) {
+        cleanedCells[cid] = repairWrappedTableCellValue(val).value;
+      }
+
+      if (!forceProposal) {
+        const colById = new Map(tableBlock.table.columns.map((c) => [c.colId, c]));
+        const cells: Record<string, TableCell> = {};
+        for (const [cid, val] of Object.entries(cleanedCells)) {
+          const col = colById.get(cid);
+          if (col && !validateCellValueForType(val, col.type, col.options)) {
+            return {
+              key: op.key,
+              op: op.op,
+              status: "rejected",
+              reason: `Value for column "${col.name}" does not match type "${col.type}".`,
+            };
+          }
+          cells[cid] = {
+            value: val,
+            version: 1,
+            updatedAt: now,
+            updatedBy: actor.actorId,
+            humanTouched: isHumanActor,
+          };
+        }
+        if (!tableBlock.table.rows[rowId]) {
+          tableBlock.table.rows[rowId] = {
+            rowId,
+            cells,
+            createdAt: now,
+            createdBy: actor.actorId,
+            updatedAt: now,
+            updatedBy: actor.actorId,
+          };
+          if (op.tableRow.afterRowId === null) {
+            tableBlock.table.rowOrder.unshift(rowId);
+          } else if (typeof op.tableRow.afterRowId === "string") {
+            const idx = tableBlock.table.rowOrder.indexOf(op.tableRow.afterRowId);
+            if (idx >= 0) tableBlock.table.rowOrder.splice(idx + 1, 0, rowId);
+            else tableBlock.table.rowOrder.push(rowId);
+          } else {
+            tableBlock.table.rowOrder.push(rowId);
+          }
+          tableBlock.version += 1;
+          tableBlock.updatedAt = now;
+          tableBlock.updatedBy = actor.actorId;
+        }
+        liveMutationState.mutated = true;
+        liveMutationState.changedBlockIds.add(tableBlock.blockId);
+        const rev = this.appendRevision(page, {
+          kind: "agent_draft",
+          summary: op.rationale ?? `${actor.handle} added a table row`,
+          authors: [actor.handle],
+          reviewers: [],
+          createdBy: actor.actorId,
+        });
+        this.appendChange(page, {
+          kind: "agent_draft",
+          actorId: actor.actorId,
+          actorHandle: actor.handle,
+          blockId: tableBlock.blockId,
+          tableId: op.tableRow.tableId,
+          rowId,
+          revisionId: rev.revisionId,
+          summary: op.rationale ?? `${actor.handle} added a table row`,
+        });
+        return {
+          key: op.key,
+          op: op.op,
+          status: "delivered",
+          appliedLive: true,
+          blockIds: [tableBlock.blockId],
+          revisionId: rev.revisionId,
+        };
+      }
+
+      const proposalId = `prop_${randomUUID().slice(0, 12)}`;
       const proposal: PageProposal = {
         proposalId,
         pageId: page.pageId,
@@ -4441,7 +5063,7 @@ export class PageAuthorityStore {
         tableId: op.tableRow.tableId,
         proposedRow: {
           rowId,
-          cells: deepClone(op.tableRow.cells),
+          cells: cleanedCells,
           afterRowId: op.tableRow.afterRowId,
         },
         createdAt: now,
@@ -4453,6 +5075,7 @@ export class PageAuthorityStore {
         actorId: actor.actorId,
         actorHandle: actor.handle,
         blockId: tableBlock.blockId,
+        tableId: op.tableRow.tableId,
         proposalId,
         summary: `${actor.handle} proposed adding a table row`,
       });
@@ -4460,7 +5083,48 @@ export class PageAuthorityStore {
     }
 
     if (Array.isArray(op.draftBlocks) && op.draftBlocks.length > 0) {
-      const normalized = op.draftBlocks.map((b) => normalizeNewBlock(b, actor.actorId, now));
+      const normalized = op.draftBlocks.map((b) =>
+        normalizeNewBlock(b, actor.actorId, now, { humanTouched: isHumanActor }),
+      );
+      if (!forceProposal) {
+        if (op.afterBlockId === null) {
+          page.blocks.unshift(...normalized);
+        } else if (typeof op.afterBlockId === "string") {
+          const idx = page.blocks.findIndex((b) => b.blockId === op.afterBlockId);
+          if (idx >= 0) page.blocks.splice(idx + 1, 0, ...normalized);
+          else page.blocks.push(...normalized);
+        } else {
+          page.blocks.push(...normalized);
+        }
+        const blockIds = normalized.map((b) => b.blockId);
+        liveMutationState.mutated = true;
+        for (const bid of blockIds) liveMutationState.changedBlockIds.add(bid);
+
+        const rev = this.appendRevision(page, {
+          kind: "agent_draft",
+          summary: op.rationale ?? `${actor.handle} drafted ${normalized.length} block(s)`,
+          authors: [actor.handle],
+          reviewers: [],
+          createdBy: actor.actorId,
+        });
+        this.appendChange(page, {
+          kind: "agent_draft",
+          actorId: actor.actorId,
+          actorHandle: actor.handle,
+          ...(blockIds[0] ? { blockId: blockIds[0] } : {}),
+          revisionId: rev.revisionId,
+          summary: op.rationale ?? `${actor.handle} drafted ${normalized.length} block(s)`,
+        });
+        return {
+          key: op.key,
+          op: op.op,
+          status: "delivered",
+          appliedLive: true,
+          blockIds,
+          revisionId: rev.revisionId,
+        };
+      }
+
       const missingInsertionPoint =
         typeof op.afterBlockId === "string" &&
         !page.blocks.some((b) => b.blockId === op.afterBlockId);
@@ -4512,7 +5176,47 @@ export class PageAuthorityStore {
         reason: "propose_block requires block, draftBlocks, or tableRow.",
       };
     }
-    const normalizedBlock = normalizeNewBlock(op.block, actor.actorId, now);
+    const normalizedBlock = normalizeNewBlock(op.block, actor.actorId, now, {
+      humanTouched: isHumanActor,
+    });
+    if (!forceProposal) {
+      if (op.afterBlockId === null) {
+        page.blocks.unshift(normalizedBlock);
+      } else if (typeof op.afterBlockId === "string") {
+        const idx = page.blocks.findIndex((b) => b.blockId === op.afterBlockId);
+        if (idx >= 0) page.blocks.splice(idx + 1, 0, normalizedBlock);
+        else page.blocks.push(normalizedBlock);
+      } else {
+        page.blocks.push(normalizedBlock);
+      }
+      liveMutationState.mutated = true;
+      liveMutationState.changedBlockIds.add(normalizedBlock.blockId);
+
+      const rev = this.appendRevision(page, {
+        kind: "agent_draft",
+        summary: op.rationale ?? `${actor.handle} added a ${normalizedBlock.type} block`,
+        authors: [actor.handle],
+        reviewers: [],
+        createdBy: actor.actorId,
+      });
+      this.appendChange(page, {
+        kind: "agent_draft",
+        actorId: actor.actorId,
+        actorHandle: actor.handle,
+        blockId: normalizedBlock.blockId,
+        revisionId: rev.revisionId,
+        summary: op.rationale ?? `${actor.handle} added a ${normalizedBlock.type} block`,
+      });
+      return {
+        key: op.key,
+        op: op.op,
+        status: "delivered",
+        appliedLive: true,
+        blockIds: [normalizedBlock.blockId],
+        revisionId: rev.revisionId,
+      };
+    }
+
     const missingInsertionPoint =
       typeof op.afterBlockId === "string" &&
       !page.blocks.some((b) => b.blockId === op.afterBlockId);
@@ -4580,12 +5284,15 @@ export class PageAuthorityStore {
     }
 
     const blocks = deepClone(proposal.draftBlocks ?? []);
+    const isHumanActor = actor.kind === "human";
     if (op.blocks) {
       blocks.length = 0;
-      for (const b of op.blocks) blocks.push(normalizeNewBlock(b, actor.actorId, now));
+      for (const b of op.blocks) {
+        blocks.push(normalizeNewBlock(b, actor.actorId, now, { humanTouched: isHumanActor }));
+      }
     }
     if (op.appendBlock) {
-      blocks.push(normalizeNewBlock(op.appendBlock, actor.actorId, now));
+      blocks.push(normalizeNewBlock(op.appendBlock, actor.actorId, now, { humanTouched: isHumanActor }));
     }
     if (op.patchTableCell) {
       const tblBlock = blocks.find(
@@ -4630,10 +5337,11 @@ export class PageAuthorityStore {
         };
       }
       row.cells[op.patchTableCell.colId] = {
-        value: op.patchTableCell.value,
+        value: repairWrappedTableCellValue(op.patchTableCell.value).value,
         version: (curCell?.version ?? 0) + 1,
         updatedAt: now,
         updatedBy: actor.actorId,
+        humanTouched: isHumanActor,
       };
       row.updatedAt = now;
       row.updatedBy = actor.actorId;
@@ -4653,7 +5361,13 @@ export class PageAuthorityStore {
       const rowId = op.addTableRow.rowId?.trim() || `row_${randomUUID().slice(0, 10)}`;
       const cells: Record<string, TableCell> = {};
       for (const [cid, val] of Object.entries(op.addTableRow.cells)) {
-        cells[cid] = { value: val, version: 1, updatedAt: now, updatedBy: actor.actorId };
+        cells[cid] = {
+          value: repairWrappedTableCellValue(val).value,
+          version: 1,
+          updatedAt: now,
+          updatedBy: actor.actorId,
+          humanTouched: isHumanActor,
+        };
       }
       tblBlock.table.rows[rowId] = {
         rowId,
@@ -5122,6 +5836,7 @@ export class PageAuthorityStore {
             seq: draft.seq,
           };
         }
+        const wasBlockHumanTouched = isBlockHumanTouched(draft, blk);
         const replaced = liveText.replace(expected, proposal.proposedText ?? "");
         if (blk.type === "paragraph" || blk.type === "heading" || blk.type === "callout") {
           blk.text = replaced;
@@ -5135,6 +5850,8 @@ export class PageAuthorityStore {
         blk.version += 1;
         blk.updatedAt = now;
         blk.updatedBy = proposal.authorId;
+        // Preserve durable stewardship: never clear humanTouched on Keep, never flip agent-only to true!
+        blk.humanTouched = wasBlockHumanTouched;
         appliedAny = true;
 
         staleProposalIds = this.recheckPendingProposalsAgainstBlocks(
@@ -5147,7 +5864,20 @@ export class PageAuthorityStore {
         const insertAfter =
           params.insertAfterBlockId !== undefined ? params.insertAfterBlockId : proposal.afterBlockId;
         const blk = deepClone(proposal.proposedBlock);
+        repairBlockTableCells(blk);
         blk.updatedAt = now;
+        if (blk.humanTouched === undefined) {
+          blk.humanTouched = proposal.authorKind === "human";
+        }
+        if (blk.type === "table") {
+          for (const row of Object.values(blk.table.rows)) {
+            for (const cell of Object.values(row.cells)) {
+              if (cell.humanTouched === undefined) {
+                cell.humanTouched = proposal.authorKind === "human";
+              }
+            }
+          }
+        }
         if (insertAfter === null) {
           draft.blocks.unshift(blk);
         } else if (typeof insertAfter === "string") {
@@ -5176,6 +5906,21 @@ export class PageAuthorityStore {
         const insertAfter =
           params.insertAfterBlockId !== undefined ? params.insertAfterBlockId : proposal.afterBlockId;
         const clones = deepClone(proposal.draftBlocks);
+        for (const blk of clones) {
+          repairBlockTableCells(blk);
+          if (blk.humanTouched === undefined) {
+            blk.humanTouched = proposal.authorKind === "human";
+          }
+          if (blk.type === "table") {
+            for (const row of Object.values(blk.table.rows)) {
+              for (const cell of Object.values(row.cells)) {
+                if (cell.humanTouched === undefined) {
+                  cell.humanTouched = proposal.authorKind === "human";
+                }
+              }
+            }
+          }
+        }
         if (insertAfter === null) {
           draft.blocks.unshift(...clones);
         } else if (typeof insertAfter === "string") {
@@ -5205,7 +5950,13 @@ export class PageAuthorityStore {
         if (!tableBlock.table.rows[rid]) {
           const cells: Record<string, TableCell> = {};
           for (const [cid, val] of Object.entries(proposal.proposedRow.cells)) {
-            cells[cid] = { value: val, version: 1, updatedAt: now, updatedBy: proposal.authorId };
+            cells[cid] = {
+              value: repairWrappedTableCellValue(val).value,
+              version: 1,
+              updatedAt: now,
+              updatedBy: proposal.authorId,
+              humanTouched: proposal.authorKind === "human",
+            };
           }
           tableBlock.table.rows[rid] = {
             rowId: rid,
@@ -5281,11 +6032,14 @@ export class PageAuthorityStore {
             });
             continue;
           }
+          const wasCellHumanTouched = isTableCellHumanTouched(draft, tableBlock, item.rowId, item.colId);
           row.cells[item.colId] = {
-            value: item.proposedValue,
+            value: repairWrappedTableCellValue(item.proposedValue).value,
             version: (liveCell?.version ?? 0) + 1,
             updatedAt: now,
             updatedBy: proposal.authorId,
+            // Preserve human stewardship across Keep: never clear true, never flip false -> true!
+            humanTouched: wasCellHumanTouched,
           };
           row.updatedAt = now;
           row.updatedBy = proposal.authorId;
@@ -6042,8 +6796,8 @@ export class PageAuthorityStore {
       const restoredBlocks: PageBlock[] = targetRev.blockSnapshots.map((snap) => {
         const cur = currentById.get(snap.blockId);
         if (cur) {
-          const curNorm = { ...cur, version: 0, updatedAt: "", updatedBy: "" };
-          const snapNorm = { ...snap, version: 0, updatedAt: "", updatedBy: "" };
+          const curNorm = { ...cur, version: 0, updatedAt: "", updatedBy: "", humanTouched: undefined };
+          const snapNorm = { ...snap, version: 0, updatedAt: "", updatedBy: "", humanTouched: undefined };
           if (deepEqual(curNorm, snapNorm)) {
             return cur;
           }
@@ -6052,6 +6806,7 @@ export class PageAuthorityStore {
             version: cur.version + 1,
             updatedAt: now,
             updatedBy: actor.actorId,
+            ...(snap.humanTouched !== undefined ? { humanTouched: snap.humanTouched } : {}),
           };
         }
         return {
@@ -6059,6 +6814,7 @@ export class PageAuthorityStore {
           version: snap.version + 1,
           updatedAt: now,
           updatedBy: actor.actorId,
+          ...(snap.humanTouched !== undefined ? { humanTouched: snap.humanTouched } : {}),
         };
       });
 
@@ -6274,8 +7030,13 @@ export class PageAuthorityStore {
             const row = blk.table.rows[rowId];
             if (!row) continue;
             const cells = cols.map((c) => {
-              const v = row.cells[c.colId]?.value;
-              return v === undefined || v === null ? "" : String(v).replace(/\|/g, "\\|");
+              const rawV = row.cells[c.colId]?.value;
+              const v = repairWrappedTableCellValue(rawV).value;
+              if (v === undefined || v === null) return "";
+              if (Array.isArray(v)) {
+                return v.map((item) => String(item)).join(", ").replace(/\|/g, "\\|");
+              }
+              return String(v).replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
             });
             lines.push(`| ${cells.join(" | ")} |`);
           }
@@ -6371,6 +7132,7 @@ export class PageAuthorityStore {
         throw new PageAuthorityError("invalid_backup", `Invalid page entry "${keyPageId}" in backup bundle.`, 400);
       }
       const state = deepClone(entry.state);
+      const repaired = repairPageTableCells(state);
       const ydoc = new Y.Doc();
       const raw = Buffer.from(entry.yjsUpdateBase64 ?? "", "base64");
       if (raw.length > 0) {
@@ -6391,6 +7153,9 @@ export class PageAuthorityStore {
           }
           ydoc.getMap("meta").set("xmlFragmentInitialized", true);
         }, "authority-xml-migrate");
+      }
+      if (repaired || hasWrappedYjsTableCells(ydoc)) {
+        writeStateToYDoc(ydoc, state, "authority-repair", { syncProseFragment: false });
       }
       const yjsBytes = Y.encodeStateAsUpdate(ydoc);
       state.yjsStateBase64 = Buffer.from(yjsBytes).toString("base64");
@@ -6541,6 +7306,9 @@ export class PageAuthorityStore {
       actorHandle: string;
       summary: string;
       blockId?: string;
+      tableId?: string;
+      rowId?: string;
+      colId?: string;
       quotedText?: string;
       proposalId?: string;
       commentThreadId?: string;
@@ -6558,6 +7326,9 @@ export class PageAuthorityStore {
       actorHandle: input.actorHandle,
       summary: input.summary,
       ...(input.blockId ? { blockId: input.blockId } : {}),
+      ...(input.tableId ? { tableId: input.tableId } : {}),
+      ...(input.rowId ? { rowId: input.rowId } : {}),
+      ...(input.colId ? { colId: input.colId } : {}),
       ...(input.quotedText ? { quotedText: input.quotedText } : {}),
       ...(input.proposalId ? { proposalId: input.proposalId } : {}),
       ...(input.commentThreadId ? { commentThreadId: input.commentThreadId } : {}),
@@ -6700,8 +7471,8 @@ export class PageAuthorityStore {
       } else if (b && !a) {
         diff.push({ blockId: id, change: "removed", beforeText: extractBlockText(b) });
       } else if (b && a) {
-        const bNorm = { ...b, version: 0, updatedAt: "", updatedBy: "" };
-        const aNorm = { ...a, version: 0, updatedAt: "", updatedBy: "" };
+        const bNorm = { ...b, version: 0, updatedAt: "", updatedBy: "", humanTouched: undefined };
+        const aNorm = { ...a, version: 0, updatedAt: "", updatedBy: "", humanTouched: undefined };
         if (deepEqual(bNorm, aNorm)) {
           diff.push({ blockId: id, change: "unchanged" });
         } else {

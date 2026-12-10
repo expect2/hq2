@@ -366,9 +366,9 @@ async function runBrowserSuite(browserType, browserName) {
     const focusedAfterProse = await adaPage.evaluate(() => Boolean(document.activeElement?.closest(".ProseMirror")));
     assert(focusedAfterProse, `${browserName}: FOCUS STEAL detected in .ProseMirror on live proposal arrival!`);
 
-    // Also test non-focus-stealing while focused inside a table text input!
+    // Also test non-focus-stealing while focused inside a table text cell (<textarea>)!
     const firstCellInput = adaPage
-      .locator('.lp-table tbody tr:first-child input.lp-cell-input[type="text"]')
+      .locator('.lp-table tbody tr:first-child textarea.lp-cell-input, .lp-table tbody tr:first-child input.lp-cell-input[type="text"]')
       .first();
     await firstCellInput.click();
     const focusedInTableBefore = await adaPage.evaluate(() =>
@@ -438,7 +438,7 @@ async function runBrowserSuite(browserType, browserName) {
 
     // 5c. Ada pastes a 2-row rectangular TSV into row 2 of the table -> preview -> Apply -> Ben syncs -> version-safe Undo!
     const targetInput = adaPage
-      .locator('.lp-table tbody tr:nth-child(2) input.lp-cell-input[type="text"]')
+      .locator('.lp-table tbody tr:nth-child(2) textarea.lp-cell-input, .lp-table tbody tr:nth-child(2) input.lp-cell-input[type="text"]')
       .first();
     await targetInput.focus();
     await targetInput.evaluate((el) => {
@@ -487,6 +487,179 @@ async function runBrowserSuite(browserType, browserName) {
       fullPage: false,
     });
 
+    // -----------------------------------------------------------------------
+    // 6. Direct-to-canvas first agent draft + readable wrapped talk-table UX
+    //    (A87@2: zero blank canvas, zero [object Object], wrapped multi-line
+    //    textarea cells at 1280x840 and 420x820, keyboard Enter/Shift+Enter/Esc)
+    // -----------------------------------------------------------------------
+    const talkPage = await store.createPrivatePage(ADA, {
+      workspaceId: "ws-ux",
+      title: `Sample talk (${browserName})`,
+      initialBlocks: [],
+    });
+    const talkInv = await store.createInvite(ADA, talkPage.pageId, {
+      invitedUserId: BEN.actorId,
+      invitedHandle: BEN.handle,
+      role: "editor",
+    });
+    await store.redeemInvite(BEN, talkInv.token);
+    await store.admitAgent(ADA, talkPage.pageId, {
+      actorId: ATLAS.actorId,
+      handle: ATLAS.handle,
+      harness: "claude",
+      supportsIsolation: true,
+      isolatedSessionId: "sess-atlas",
+    });
+
+    await adaPage.goto(server.mintBrowserRedeemUrl(ADA, talkPage.pageId), { waitUntil: "domcontentloaded" });
+    await benPage.goto(server.mintBrowserRedeemUrl(BEN, talkPage.pageId), { waitUntil: "domcontentloaded" });
+    await waitForSynced(adaPage);
+    await waitForSynced(benPage);
+
+    const longCue =
+      "Read this sentence aloud. It wraps to a second line so a speaker can see the entire cue while reviewing the table without horizontal clipping.";
+    const talkDraftReceipt = await store.pageApply(
+      { ...ATLAS, isolatedPageId: talkPage.pageId },
+      {
+        pageId: talkPage.pageId,
+        opId: `ux-talk-draft-${browserName}`,
+        ops: [
+          {
+            key: "draft",
+            op: "propose_block",
+            draftBlocks: [
+              { type: "paragraph", blockId: "opening", text: "Opening remarks from Atlas." },
+              {
+                type: "table",
+                blockId: "talk-block",
+                table: {
+                  tableId: "talk-table",
+                  title: "Talk Run Sheet",
+                  columns: [
+                    { colId: "when", name: "Time", type: "text" },
+                    { colId: "show", name: "What to show", type: "text" },
+                    { colId: "say", name: "What to say", type: "text" },
+                  ],
+                  rowOrder: ["opening"],
+                  rows: {
+                    opening: {
+                      cells: {
+                        when: { value: "0:00–0:45" },
+                        show: { value: "Show the opening screen and the shared document side by side." },
+                        say: { value: longCue },
+                      },
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      },
+    );
+    assert(talkDraftReceipt.ok, `${browserName}: direct-to-canvas talk draft failed`);
+    assert(talkDraftReceipt.results[0]?.appliedLive === true, `${browserName}: talk draft should land directly live`);
+
+    // BOTH open browser tabs immediately see the paragraph + talk table WITHOUT clicking Accept or reloading!
+    await Promise.all([
+      adaPage.waitForSelector('[data-table-id="talk-table"] textarea.lp-cell-textarea', { timeout: 8_000 }),
+      benPage.waitForSelector('[data-table-id="talk-table"] textarea.lp-cell-textarea', { timeout: 8_000 }),
+    ]);
+
+    const talkChecks = [];
+    for (const vp of [
+      { name: "1280x840", width: 1280, height: 840 },
+      { name: "420x820", width: 420, height: 820 },
+    ]) {
+      await adaPage.setViewportSize({ width: vp.width, height: vp.height });
+      await adaPage.waitForTimeout(180);
+
+      const talkMetrics = await adaPage.evaluate(() => {
+        const textareas = Array.from(
+          document.querySelectorAll('[data-table-id="talk-table"] textarea.lp-cell-textarea'),
+        );
+        const values = textareas.map((el) => el.value);
+        const bodyText = document.body.innerText || "";
+        const timeEl = textareas[0];
+        const showEl = textareas[1];
+        const sayEl = textareas[2];
+        const timeTd = timeEl?.closest("td");
+        const sayTd = sayEl?.closest("td");
+        return {
+          textareaCount: textareas.length,
+          values,
+          hasObjectString:
+            bodyText.includes("[object Object]") || values.some((v) => v.includes("[object Object]")),
+          overflowPx: document.documentElement.scrollWidth - window.innerWidth,
+          timeCellW: timeTd ? Math.round(timeTd.getBoundingClientRect().width) : 0,
+          sayCellW: sayTd ? Math.round(sayTd.getBoundingClientRect().width) : 0,
+          showClientH: showEl ? Math.round(showEl.clientHeight) : 0,
+          sayClientH: sayEl ? Math.round(sayEl.clientHeight) : 0,
+          sayScrollH: sayEl ? Math.round(sayEl.scrollHeight) : 0,
+          sayScrollW: sayEl ? Math.round(sayEl.scrollWidth) : 0,
+          sayClientW: sayEl ? Math.round(sayEl.clientWidth) : 0,
+        };
+      });
+
+      assert(
+        talkMetrics.textareaCount === 3,
+        `${browserName}@${vp.name}: expected 3 wrapped textarea cells, got ${talkMetrics.textareaCount}`,
+      );
+      assert(
+        !talkMetrics.hasObjectString,
+        `${browserName}@${vp.name}: found [object Object] in rendered talk table!`,
+      );
+      assert(
+        talkMetrics.values[0] === "0:00–0:45" && talkMetrics.values[2] === longCue,
+        `${browserName}@${vp.name}: unexpected rendered cell values: ${JSON.stringify(talkMetrics.values)}`,
+      );
+      assert(
+        talkMetrics.overflowPx <= 0,
+        `${browserName}@${vp.name}: talk table caused shell horizontal overflow (${talkMetrics.overflowPx}px)`,
+      );
+      assert(
+        talkMetrics.timeCellW < talkMetrics.sayCellW,
+        `${browserName}@${vp.name}: compact Time column (${talkMetrics.timeCellW}px) should be narrower than prose What to say column (${talkMetrics.sayCellW}px)`,
+      );
+      assert(
+        talkMetrics.sayClientH > 32,
+        `${browserName}@${vp.name}: speaking cue textarea should wrap across multiple lines (clientHeight=${talkMetrics.sayClientH}px)`,
+      );
+      assert(
+        talkMetrics.sayScrollH <= talkMetrics.sayClientH + 4,
+        `${browserName}@${vp.name}: speaking cue textarea is vertically clipped (scrollH=${talkMetrics.sayScrollH} > clientH=${talkMetrics.sayClientH})`,
+      );
+      assert(
+        talkMetrics.sayScrollW <= talkMetrics.sayClientW + 2,
+        `${browserName}@${vp.name}: speaking cue textarea is horizontally clipped (scrollW=${talkMetrics.sayScrollW} > clientW=${talkMetrics.sayClientW})`,
+      );
+      talkChecks.push({ viewport: vp.name, ...talkMetrics });
+    }
+
+    // Verify keyboard editing on wrapped textarea: Escape reverts, dirty hook accurate, Enter commits to Ben!
+    await adaPage.setViewportSize({ width: 1280, height: 840 });
+    await adaPage.waitForTimeout(100);
+    const sayArea = adaPage.locator('[data-table-id="talk-table"] textarea.lp-cell-textarea').nth(2);
+    await sayArea.click();
+    await sayArea.fill("Temporary edit to revert");
+    const dirtyDuringTextarea = await adaPage.evaluate(() => window.__hq2Dirty?.());
+    assert(dirtyDuringTextarea === true, `${browserName}: expected __hq2Dirty() === true while editing textarea cell`);
+    await adaPage.keyboard.press("Escape");
+    const dirtyAfterEsc = await adaPage.evaluate(() => window.__hq2Dirty?.());
+    assert(dirtyAfterEsc === false, `${browserName}: expected __hq2Dirty() === false after Escape revert`);
+    const revertedVal = await sayArea.inputValue();
+    assert(revertedVal === longCue, `${browserName}: Escape failed to revert textarea cell`);
+
+    await sayArea.fill("Ada updated cue via Enter.");
+    await adaPage.keyboard.press("Enter");
+    await benPage.waitForFunction(
+      () => {
+        const el = document.querySelectorAll('[data-table-id="talk-table"] textarea.lp-cell-textarea')[2];
+        return el && el.value === "Ada updated cue via Enter.";
+      },
+      { timeout: 8_000 },
+    );
+
     assert(consoleErrors.length === 0, `${browserName}: console errors: ${consoleErrors.join(" | ")}`);
     assert(pageErrors.length === 0, `${browserName}: page errors: ${pageErrors.join(" | ")}`);
 
@@ -501,6 +674,8 @@ async function runBrowserSuite(browserType, browserName) {
       inlineCalloutOrderMatch: true,
       spreadsheetPasteAndUndoVerified: true,
       proposalAcceptConverged: true,
+      directCanvasTalkTableVerified: true,
+      talkChecks,
       consoleErrors: 0,
       pageErrors: 0,
     };

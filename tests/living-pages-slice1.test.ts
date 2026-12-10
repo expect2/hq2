@@ -209,8 +209,9 @@ describe("Living Pages Slice 1 (A57@10)", () => {
     expect(pages[0]!.pageId).toBe(preview1.pageId);
 
     const full = store.pageRead(MEIR, { pageId: preview1.pageId });
-    expect(full.blocks).toHaveLength(2);
-    expect(full.proposals).toHaveLength(1);
+    expect(full.blocks).toHaveLength(3);
+    expect(full.blocks.some((b) => b.type === "diagram")).toBe(true);
+    expect(full.proposals).toHaveLength(0);
     expect([MEIR.actorId, DANA.actorId]).toContain(full.ownerId);
 
     // Ownership Case 2: human-requested agent-first -> requesting human editor owns it
@@ -803,11 +804,13 @@ describe("Living Pages Slice 1 (A57@10)", () => {
     expect(cliReceipt.pageId).toBe(mcpReceipt.pageId);
     expect(cliReceipt.results).toEqual(mcpReceipt.results);
 
-    // Page has exactly ONE draft with the original author
+    // Page has exactly ONE live-landed draft block with the original author (deduplicated across MCP -> CLI retry)
     const pageAfterParity = daemon.pageStore.pageRead(MEIR, { pageId: mcpReceipt.pageId });
-    expect(pageAfterParity.proposals).toHaveLength(1);
-    expect(pageAfterParity.proposals![0]!.authorId).toBe(claudeSess.boardProfile);
-    expect(pageAfterParity.proposals![0]!.draftBlocks![0]!.type).toBe("paragraph");
+    expect(pageAfterParity.blocks).toHaveLength(1);
+    expect(pageAfterParity.blocks[0]!.updatedBy).toBe(claudeSess.boardProfile);
+    expect(pageAfterParity.blocks[0]!.type).toBe("paragraph");
+    expect((pageAfterParity.blocks[0] as { text: string }).text).toBe(multilineDraft);
+    expect(pageAfterParity.proposals).toHaveLength(0);
 
     // 3. Revoke Claude's admission -> BOTH MCP and CLI refuse the next operation
     await daemon.pageStore.removeMember(MEIR, mcpReceipt.pageId, claudeSess.boardProfile!);
@@ -1351,8 +1354,8 @@ describe("Living Pages Slice 1 (A57@10)", () => {
     const roomHead = (await fetch(`${bound.url}/api/pages/${receipt.pageId}`, { headers }).then((r) =>
       r.json(),
     )) as PageReadResult;
-    expect(roomHead.proposals).toHaveLength(1);
-    expect(roomHead.proposals![0]!.authorId).toBe(writer.boardProfile);
+    expect(roomHead.blocks).toHaveLength(1);
+    expect(roomHead.blocks[0]!.updatedBy).toBe(writer.boardProfile);
 
     const renameResp = await fetch(`${bound.url}/api/pages/${receipt.pageId}/mutate`, {
       method: "POST",
@@ -1366,7 +1369,7 @@ describe("Living Pages Slice 1 (A57@10)", () => {
       { pageId: receipt.pageId },
     );
     expect(reloaded.title).toBe("Renamed by operator");
-    expect(reloaded.proposals).toHaveLength(1);
+    expect(reloaded.blocks).toHaveLength(1);
   });
 
   it("A66@1 regressions: cell-level Yjs offline table edits survive either delivery order, single-value cell conflicts surface, failed disk writes stay uncommitted, and refused first contribution never materializes thread", async () => {
@@ -1498,11 +1501,11 @@ describe("Living Pages Slice 1 (A57@10)", () => {
       if (existsSync(storagePath)) unlinkSync(storagePath);
       renameSync(preservedPath, storagePath);
     }
-    expect(store.pageRead(MEIR, { pageId }).proposals).toHaveLength(0);
+    expect(store.pageRead(MEIR, { pageId }).blocks).toHaveLength(1);
     const retry = await store.pageApply(NEON, diskReq);
     expect(retry.ok).toBe(true);
     expect(retry.deduplicated).toBe(false);
-    expect(new PageAuthorityStore({ dataDir: dir }).pageRead(MEIR, { pageId }).proposals).toHaveLength(1);
+    expect(new PageAuthorityStore({ dataDir: dir }).pageRead(MEIR, { pageId }).blocks).toHaveLength(2);
   });
 
   it("Security hardening (A66@1 + Hydrogen _126): Claude MCP never grants blanket wildcard or artifact_publish auto-allow, narrows Bash(hq2 page *), and CLI blocks operator subcommands inside agent sessions", async () => {
@@ -2304,7 +2307,7 @@ describe("Living Pages Slice 1 (A57@10)", () => {
       ops: [{ key: "n", op: "propose_block", block: { type: "paragraph", text: "Wait for restore" } }],
     })) as PageApplyReceipt;
     expect(postRestoreAck.ok).toBe(true);
-    expect(new PageAuthorityStore({ dataDir: roDir }).pageRead(ADA, { pageId: roPage.pageId }).proposals).toHaveLength(1);
+    expect(new PageAuthorityStore({ dataDir: roDir }).pageRead(ADA, { pageId: roPage.pageId }).blocks).toHaveLength(1);
 
     // 3. FAILED_RESTORE: EISDIR at index.json leaves original pages & assets 100% intact and readable
     const incomingDir = makeTempDir("hq2-a66v4-incoming-");

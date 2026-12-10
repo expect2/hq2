@@ -457,12 +457,72 @@ html, body {
   border-bottom: 1px solid var(--lp-border);
   border-right: 1px solid var(--lp-border);
   text-align: left;
-  vertical-align: middle;
+  vertical-align: top;
 }
 
 .lp-table th:last-child,
 .lp-table td:last-child {
   border-right: none;
+}
+
+.lp-table th[data-col-density="select"],
+.lp-table td[data-col-density="select"] {
+  width: 32px;
+  min-width: 32px;
+  text-align: center;
+  padding-left: 6px;
+  padding-right: 6px;
+}
+
+.lp-table th[data-col-density="actions"],
+.lp-table td[data-col-density="actions"] {
+  width: 40px;
+  min-width: 40px;
+  text-align: center;
+  padding-left: 4px;
+  padding-right: 4px;
+}
+
+.lp-table th[data-col-density="checkbox"],
+.lp-table td[data-col-density="checkbox"] {
+  width: 1%;
+  min-width: 64px;
+  text-align: center;
+}
+
+.lp-table th[data-col-density="number"],
+.lp-table td[data-col-density="number"] {
+  width: 1%;
+  min-width: 80px;
+}
+
+.lp-table th[data-col-density="status"],
+.lp-table td[data-col-density="status"] {
+  width: 1%;
+  min-width: 112px;
+}
+
+.lp-table th[data-col-density="participant"],
+.lp-table td[data-col-density="participant"] {
+  width: 1%;
+  min-width: 96px;
+}
+
+.lp-table th[data-col-density="compact"],
+.lp-table td[data-col-density="compact"] {
+  width: 1%;
+  min-width: 88px;
+  max-width: 136px;
+}
+
+.lp-table th[data-col-density="link"],
+.lp-table td[data-col-density="link"] {
+  min-width: 150px;
+}
+
+.lp-table th[data-col-density="prose"],
+.lp-table td[data-col-density="prose"] {
+  min-width: 210px;
 }
 
 .lp-table th {
@@ -493,22 +553,38 @@ html, body {
 
 .lp-cell-input {
   width: 100%;
-  min-width: 136px;
+  min-width: 84px;
   background: transparent;
   border: 1px solid transparent;
   color: var(--lp-ink);
   font-family: inherit;
   font-size: 13px;
+  line-height: 1.45;
   padding: 2px 4px;
   border-radius: 4px;
 }
 
+textarea.lp-cell-input.lp-cell-textarea {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 24px;
+  margin: 0;
+  resize: none;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  line-height: 1.45;
+  padding: 2px 4px;
+}
+
 input[type="number"].lp-cell-input {
-  min-width: 76px;
+  min-width: 72px;
 }
 
 select.lp-cell-input {
-  min-width: 112px;
+  min-width: 104px;
 }
 
 .lp-cell-input:focus {
@@ -699,6 +775,10 @@ select.lp-cell-input {
   }
   .lp-table-filter {
     max-width: 100%;
+  }
+  .lp-table th[data-col-density="prose"],
+  .lp-table td[data-col-density="prose"] {
+    min-width: 175px;
   }
 }
 
