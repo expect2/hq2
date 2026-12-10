@@ -38,6 +38,64 @@ interface CellCommitMeta {
   baseUpdatedBy?: string;
 }
 
+type ColumnDensity =
+  | "select"
+  | "actions"
+  | "checkbox"
+  | "number"
+  | "status"
+  | "participant"
+  | "link"
+  | "compact"
+  | "prose";
+
+function unwrapDisplayValue(raw: unknown): unknown {
+  let cur = raw;
+  let depth = 0;
+  while (
+    depth < 8 &&
+    cur &&
+    typeof cur === "object" &&
+    !Array.isArray(cur) &&
+    Object.prototype.hasOwnProperty.call(cur, "value")
+  ) {
+    cur = (cur as { value: unknown }).value;
+    depth += 1;
+  }
+  return cur;
+}
+
+function formatCellDisplayString(raw: unknown, colType: TableColumn["type"]): string {
+  const value = unwrapDisplayValue(raw);
+  if (colType === "number") {
+    return typeof value === "number" ? String(value) : "";
+  }
+  if (value === null || value === undefined) return "";
+  if (Array.isArray(value)) return value.map((item) => String(item)).join(", ");
+  return String(value);
+}
+
+function computeColumnDensity(col: TableColumn, rows: Record<string, TableRow>): ColumnDensity {
+  if (col.type === "checkbox") return "checkbox";
+  if (col.type === "number") return "number";
+  if (col.type === "status") return "status";
+  if (col.type === "participant") return "participant";
+  if (col.type === "link") return "link";
+  let maxLen = 0;
+  let hasAnyValue = false;
+  for (const row of Object.values(rows)) {
+    const s = formatCellDisplayString(row.cells[col.colId]?.value, col.type).trim();
+    if (s.length > 0) {
+      hasAnyValue = true;
+      if (s.length > maxLen) maxLen = s.length;
+    }
+  }
+  if (hasAnyValue && maxLen <= 16 && col.name.trim().length <= 12) {
+    return "compact";
+  }
+  return "prose";
+}
+
 interface EditableCellInputProps {
   tableId: string;
   col: TableColumn;
@@ -52,14 +110,15 @@ interface EditableCellInputProps {
 }
 
 /**
- * Stable focus-preserving table cell input:
+ * Stable focus-preserving table cell control:
+ * - Uses an auto-growing wrapped `<textarea>` for `text` columns so multi-sentence speaking cues
+ *   wrap cleanly across lines with zero horizontal clipping.
  * - Never unmounts on unrelated room events.
  * - Tracks explicit `isDirtyRef` (only set inside `onChange`), so blurring an untouched cell sends
  *   ZERO writes and remote edits appear immediately while untouched.
- * - Captures `baseVersion` / `baseUpdatedBy` at edit start so concurrent edits preserve 3-way
- *   conflicts at the authority instead of overwriting teammates' saved edits.
- * - Reports active uncommitted drafts synchronously via `onCellDraftDirtyChange` so
- *   `window.__hq2Dirty()` and the macOS viewer guard protect in-progress typing.
+ * - Preserves `Enter` to commit (`Shift+Enter` for newline in text cells), `Escape` to revert,
+ *   `blur` to commit, `Tab` navigation, causal `baseVersion`/`baseUpdatedBy` conflict tracking,
+ *   `window.__hq2Dirty()`, and `useLayoutEffect([rowPosition])` focus/selection restoration.
  */
 function EditableCellInput({
   tableId,
@@ -73,22 +132,17 @@ function EditableCellInput({
   onPaste,
   onCellDraftDirtyChange,
 }: EditableCellInputProps): React.ReactElement {
+  const isTextArea = col.type === "text";
   const value = cell?.value;
   const cellVersion = cell?.version ?? 0;
   const cellUpdatedBy = cell?.updatedBy;
   const cellKey = `${tableId}:${rowId}:${col.colId}`;
 
-  const stringVal =
-    col.type === "number"
-      ? typeof value === "number"
-        ? String(value)
-        : ""
-      : value === null || value === undefined
-        ? ""
-        : String(value);
+  const stringVal = formatCellDisplayString(value, col.type);
 
   const [draft, setDraft] = useState(stringVal);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const isFocusedRef = useRef(false);
   const selectionRef = useRef<{ start: number | null; end: number | null }>({ start: null, end: null });
   const isDirtyRef = useRef(false);
@@ -96,6 +150,12 @@ function EditableCellInput({
   const baseUpdatedByRef = useRef<string | undefined>(cellUpdatedBy);
   const dirtyCallbackRef = useRef(onCellDraftDirtyChange);
   dirtyCallbackRef.current = onCellDraftDirtyChange;
+
+  const syncTextareaHeight = useCallback((el: HTMLTextAreaElement | null) => {
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.max(el.scrollHeight, 24)}px`;
+  }, []);
 
   // Keep draft and causal base synced with incoming room updates ONLY while the user hasn't typed.
   useEffect(() => {
@@ -106,20 +166,43 @@ function EditableCellInput({
     }
   }, [cellUpdatedBy, cellVersion, stringVal]);
 
+  // Auto-grow wrapped textareas whenever content changes or the cell width resizes.
+  useLayoutEffect(() => {
+    if (!isTextArea) return;
+    syncTextareaHeight(textareaRef.current);
+  }, [draft, isTextArea, syncTextareaHeight]);
+
+  useEffect(() => {
+    if (!isTextArea) return;
+    const el = textareaRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let lastWidth = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      const nextWidth = el.clientWidth;
+      if (nextWidth !== lastWidth) {
+        lastWidth = nextWidth;
+        syncTextareaHeight(el);
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [isTextArea, syncTextareaHeight]);
+
   // If a peer's shared row reorder moves this <tr> in the DOM via insertBefore, browsers can drop
   // focus on the moved descendant. Re-attach focus + cursor selection synchronously after commit.
   useLayoutEffect(() => {
-    if (isFocusedRef.current && inputRef.current && document.activeElement !== inputRef.current) {
-      inputRef.current.focus({ preventScroll: true });
+    const el = isTextArea ? textareaRef.current : inputRef.current;
+    if (isFocusedRef.current && el && document.activeElement !== el) {
+      el.focus({ preventScroll: true });
       if (col.type !== "number" && selectionRef.current.start !== null && selectionRef.current.end !== null) {
         try {
-          inputRef.current.setSelectionRange(selectionRef.current.start, selectionRef.current.end);
+          el.setSelectionRange(selectionRef.current.start, selectionRef.current.end);
         } catch {
           // Ignore selection restoration errors on unsupported input types.
         }
       }
     }
-  }, [col.type, rowPosition]);
+  }, [col.type, isTextArea, rowPosition]);
 
   // Ensure unmounting an edited cell clears its dirty registration.
   useEffect(() => {
@@ -131,66 +214,109 @@ function EditableCellInput({
     };
   }, [cellKey]);
 
+  const commitValue = useCallback(
+    (rawVal: string) => {
+      if (!isDirtyRef.current) return;
+      const commitMeta: CellCommitMeta = {
+        baseVersion: baseVersionRef.current,
+        baseUpdatedBy: baseUpdatedByRef.current,
+      };
+      if (col.type === "number") {
+        const next = rawVal.trim() === "" ? null : Number(rawVal);
+        if (next === null || Number.isFinite(next)) {
+          onCommit(rowId, col, next, commitMeta);
+        }
+      } else {
+        onCommit(rowId, col, rawVal, commitMeta);
+      }
+      isDirtyRef.current = false;
+      dirtyCallbackRef.current?.(cellKey, false);
+    },
+    [cellKey, col, onCommit, rowId],
+  );
+
+  const handleFocus = () => {
+    isFocusedRef.current = true;
+    if (!isDirtyRef.current) {
+      baseVersionRef.current = cellVersion;
+      baseUpdatedByRef.current = cellUpdatedBy;
+    }
+  };
+
+  const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    if (!isDirtyRef.current) {
+      isDirtyRef.current = true;
+      dirtyCallbackRef.current?.(cellKey, true);
+    }
+    if (col.type !== "number") {
+      selectionRef.current = { start: e.target.selectionStart, end: e.target.selectionEnd };
+    }
+    setDraft(e.target.value);
+  };
+
+  const handleSelect = (e: React.SyntheticEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    if (col.type !== "number") {
+      const el = e.currentTarget;
+      selectionRef.current = { start: el.selectionStart, end: el.selectionEnd };
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    if (e.key === "Escape" && isDirtyRef.current) {
+      e.preventDefault();
+      e.stopPropagation();
+      isDirtyRef.current = false;
+      dirtyCallbackRef.current?.(cellKey, false);
+      setDraft(stringVal);
+      baseVersionRef.current = cellVersion;
+      baseUpdatedByRef.current = cellUpdatedBy;
+      return;
+    }
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      commitValue(e.currentTarget.value);
+      e.currentTarget.blur();
+    }
+  };
+
+  const handleBlur = (e: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    isFocusedRef.current = false;
+    commitValue(e.target.value);
+  };
+
+  if (isTextArea) {
+    return (
+      <textarea
+        ref={textareaRef}
+        rows={1}
+        className="lp-cell-input lp-cell-textarea"
+        aria-label={`${col.name} (${rowId})`}
+        value={draft}
+        disabled={!canEdit}
+        onFocus={handleFocus}
+        onChange={handleChange}
+        onSelect={handleSelect}
+        onKeyDown={handleKeyDown}
+        onPaste={(e) => onPaste(e, rowId, colIdx)}
+        onBlur={handleBlur}
+      />
+    );
+  }
+
   return (
     <input
       ref={inputRef}
       type={col.type === "number" ? "number" : col.type === "link" ? "url" : "text"}
       className="lp-cell-input"
+      aria-label={`${col.name} (${rowId})`}
       value={draft}
       disabled={!canEdit}
-      onFocus={() => {
-        isFocusedRef.current = true;
-        if (!isDirtyRef.current) {
-          baseVersionRef.current = cellVersion;
-          baseUpdatedByRef.current = cellUpdatedBy;
-        }
-      }}
-      onChange={(e) => {
-        if (!isDirtyRef.current) {
-          isDirtyRef.current = true;
-          dirtyCallbackRef.current?.(cellKey, true);
-        }
-        if (col.type !== "number") {
-          selectionRef.current = { start: e.target.selectionStart, end: e.target.selectionEnd };
-        }
-        setDraft(e.target.value);
-      }}
-      onSelect={(e) => {
-        if (col.type !== "number") {
-          const el = e.currentTarget;
-          selectionRef.current = { start: el.selectionStart, end: el.selectionEnd };
-        }
-      }}
-      onKeyDown={(e) => {
-        if (e.key === "Escape" && isDirtyRef.current) {
-          e.preventDefault();
-          e.stopPropagation();
-          isDirtyRef.current = false;
-          dirtyCallbackRef.current?.(cellKey, false);
-          setDraft(stringVal);
-          baseVersionRef.current = cellVersion;
-          baseUpdatedByRef.current = cellUpdatedBy;
-        }
-      }}
+      onFocus={handleFocus}
+      onChange={handleChange}
+      onSelect={handleSelect}
+      onKeyDown={handleKeyDown}
       onPaste={(e) => onPaste(e, rowId, colIdx)}
-      onBlur={(e) => {
-        isFocusedRef.current = false;
-        if (!isDirtyRef.current) return;
-        const commitMeta: CellCommitMeta = {
-          baseVersion: baseVersionRef.current,
-          baseUpdatedBy: baseUpdatedByRef.current,
-        };
-        if (col.type === "number") {
-          const next = e.target.value.trim() === "" ? null : Number(e.target.value);
-          if (next === null || Number.isFinite(next)) {
-            onCommit(rowId, col, next, commitMeta);
-          }
-        } else {
-          onCommit(rowId, col, e.target.value, commitMeta);
-        }
-        isDirtyRef.current = false;
-        dirtyCallbackRef.current?.(cellKey, false);
-      }}
+      onBlur={handleBlur}
     />
   );
 }
@@ -537,10 +663,12 @@ export function TableBlockView({
     [table.columns],
   );
   const colIndexById = useMemo(() => {
-    const map = new Map<string, { col: TableColumn; colIdx: number }>();
-    table.columns.forEach((col, colIdx) => map.set(col.colId, { col, colIdx }));
+    const map = new Map<string, { col: TableColumn; colIdx: number; density: ColumnDensity }>();
+    table.columns.forEach((col, colIdx) =>
+      map.set(col.colId, { col, colIdx, density: computeColumnDensity(col, table.rows) }),
+    );
     return map;
-  }, [table.columns]);
+  }, [table.columns, table.rows]);
 
   // Keep TanStack ColumnDefs purely declarative (zero inline component identities!) so React never
   // unmounts focused table cell inputs when unrelated proposals/comments/edits arrive via WebSocket.
@@ -665,7 +793,7 @@ export function TableBlockView({
                   const colId = header.column.id;
                   if (colId === "__select") {
                     return (
-                      <th key={header.id}>
+                      <th key={header.id} data-col-density="select">
                         <input
                           type="checkbox"
                           aria-label="Select all rows"
@@ -679,18 +807,23 @@ export function TableBlockView({
                   }
                   if (colId === "__actions") {
                     return (
-                      <th key={header.id}>
+                      <th key={header.id} data-col-density="actions">
                         <span className="lp-muted">Row</span>
                       </th>
                     );
                   }
                   const entry = colIndexById.get(colId);
                   if (!entry) return <th key={header.id} />;
-                  const { col } = entry;
+                  const { col, density } = entry;
                   const isSorted = sortBy?.colId === col.colId;
                   const arrow = isSorted ? (sortBy.desc ? " ↓" : " ↑") : "";
                   return (
-                    <th key={header.id}>
+                    <th
+                      key={header.id}
+                      data-col-type={col.type}
+                      data-col-density={density}
+                      style={typeof col.width === "number" ? { width: `${col.width}px` } : undefined}
+                    >
                       <button
                         type="button"
                         className="lp-sort-btn"
@@ -725,7 +858,7 @@ export function TableBlockView({
                   const cellDomKey = `${row.original.rowId}:${colId}`;
                   if (colId === "__select") {
                     return (
-                      <td key={cellDomKey}>
+                      <td key={cellDomKey} data-col-density="select">
                         <input
                           type="checkbox"
                           aria-label={`Select row ${row.original.rowId}`}
@@ -737,7 +870,7 @@ export function TableBlockView({
                   }
                   if (colId === "__actions") {
                     return (
-                      <td key={cellDomKey}>
+                      <td key={cellDomKey} data-col-density="actions">
                         <button
                           type="button"
                           className="lp-btn lp-btn--ghost"
@@ -752,7 +885,11 @@ export function TableBlockView({
                   const entry = colIndexById.get(colId);
                   if (!entry) return <td key={cellDomKey} />;
                   return (
-                    <td key={cellDomKey}>
+                    <td
+                      key={cellDomKey}
+                      data-col-type={entry.col.type}
+                      data-col-density={entry.density}
+                    >
                       <TableDataCellView
                         tableId={table.tableId}
                         col={entry.col}

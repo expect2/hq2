@@ -135,6 +135,8 @@ export interface TableCell {
   version: number;
   updatedAt: string;
   updatedBy: string;
+  /** Durable stewardship flag: true once an authenticated human creates or edits this cell. */
+  humanTouched?: boolean;
   /**
    * Preserved when simultaneous incompatible offline edits hit a single-value cell
    * (`status`, `checkbox`, `number`, `link`, `participant`) so an editor can resolve them.
@@ -165,6 +167,8 @@ export interface BaseBlock {
   version: number;
   updatedAt: string;
   updatedBy: string;
+  /** Durable stewardship flag: true once an authenticated human creates or edits this block. */
+  humanTouched?: boolean;
 }
 
 export interface ParagraphBlock extends BaseBlock {
@@ -471,7 +475,9 @@ export type RevisionKind =
   | "interval"
   | "acceptance"
   | "milestone"
-  | "restore";
+  | "restore"
+  | "agent_draft"
+  | "agent_edit";
 
 export interface PageRevision {
   revisionId: string;
@@ -492,6 +498,8 @@ export interface PageRevision {
 export type PageChangeKind =
   | "page_created"
   | "human_edit"
+  | "agent_draft"
+  | "agent_edit"
   | "proposal_created"
   | "draft_updated"
   | "proposal_kept"
@@ -516,6 +524,9 @@ export interface PageChangeEvent {
   actorHandle: string;
   summary: string;
   blockId?: string;
+  tableId?: string;
+  rowId?: string;
+  colId?: string;
   quotedText?: string;
   proposalId?: string;
   commentThreadId?: string;
@@ -666,6 +677,8 @@ export interface PageApplyOpBase {
 
 export interface ProposeEditOp extends PageApplyOpBase {
   op: "propose_edit";
+  /** When true, always stage for human review even on non-human-touched scope. Defaults to false. */
+  forceProposal?: boolean;
   /** For wording_suggestion on a text block */
   blockId?: string;
   anchor?: string;
@@ -689,6 +702,8 @@ export interface ProposeEditOp extends PageApplyOpBase {
 
 export interface ProposeBlockOp extends PageApplyOpBase {
   op: "propose_block";
+  /** When true, always stage for human review instead of landing directly on the live canvas. Defaults to false. */
+  forceProposal?: boolean;
   afterBlockId?: string | null;
   block?: PageBlockInput;
   /** Or propose adding a complete row to an existing table */
@@ -791,6 +806,10 @@ export interface PageApplyItemResult {
   reason?: string;
   proposalId?: string;
   draftVersion?: number;
+  /** True when the operation (or part of a mixed table_cells batch) landed directly on the live canvas. */
+  appliedLive?: boolean;
+  blockIds?: string[];
+  revisionId?: string;
   commentThreadId?: string;
   commentId?: string;
   askId?: string;
@@ -800,6 +819,7 @@ export interface PageApplyItemResult {
     rowId: string;
     colId: string;
     status: "delivered" | "stale_target" | "missing_target";
+    disposition?: "applied_live" | "proposed";
     reason?: string;
     currentValue?: unknown;
   }>;
@@ -866,6 +886,7 @@ export interface PageDecisionResult {
     | "already_decided"
     | "stale_target"
     | "missing_target"
+    | "conflict"
     | "partial";
   proposalId: string;
   decisionOpId: string;
