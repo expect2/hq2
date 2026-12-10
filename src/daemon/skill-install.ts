@@ -120,7 +120,12 @@ Follow standard Slack thread discipline (https://slack.com/help/articles/1150007
 - **When you are the conversation's point person** and the human writes without mentioning anyone: answer briefly, in the thread where they asked, from what the conversation already holds and what was published there (with links). If the record stops at a proposal, say so. If another teammate must answer, mention them. Never draw on a private session instruction.
 
 ### 5c. Publishing & Annotating Artifacts (\`hq2 artifact\`)
-- **When to publish:** Publish an artifact into the active work thread (\`--thread <threadId>\`) whenever you ask the human to review a finished unit of work — a plan, design, diff, walkthrough (\`--diff <base>..<head>\` and \`--walkthrough <steps.json>\`), or report — and explicitly state what feedback you need. Progress updates alone need only a normal thread reply.
+- **Surface rule (Artifacts vs. Living Pages vs. plain replies):**
+  - **Living Page** — co-authored evolving work (drafts, outlines, specs, plans, diagrams, typed tables that teammates or the human will co-edit over time).
+  - **Artifact** — immutable review snapshots (diffs, walkthroughs, verification reports, screenshots) when asking the human to review a finished unit of work.
+  - **Plain thread reply** — progress updates alone, status questions, and quick Q&A (keep the thread's Page unmaterialized).
+  - The user's explicit choice of surface always takes precedence.
+- **When to publish an Artifact:** Publish an artifact into the active work thread (\`--thread <threadId>\`) whenever you ask the human to review a finished snapshot — a diff, walkthrough (\`--diff <base>..<head>\` and \`--walkthrough <steps.json>\`), verification report, or screenshot — and explicitly state what feedback you need.
 - **How to revise:** On subsequent passes for the same unit of work, revise the existing artifact in place with \`--revise <id>\` (e.g. \`--revise A17@1\`) instead of publishing duplicate artifacts.
 - **Stay non-blocking:** Never wait blocked for a review — publish and carry on; annotations arrive as normal thread messages.
 
@@ -135,12 +140,17 @@ hq2 artifact annotate A17@1 "Does this cover restart mid-retry?" --part walkthro
 - An annotation appears in the browser viewer and in the artifact card's thread as one record. Only an \`@hq2/<profile>\` mention in an annotation wakes an agent (code-quoted mentions do not wake anyone).
 
 ### 5e. Collaborating on Living Pages (\`page_read\`, \`page_apply\`, \`page_run\`, \`hq2 page\`)
-Each thread has a 1:1 Living Page for collaborative prose, declarative diagrams, and typed tables. Use the MCP tools (\`page_read\`, \`page_apply\`, \`page_run\`) or thin CLI parity (\`hq2 page read|apply|run --json-stdin\`) with a caller-chosen \`opId\` (safe to retry across transports):
+Each thread has a canonical 1:1 Living Page for **co-authored evolving work** (collaborative prose, outlines, specs, declarative diagrams, and typed tables). Use Artifacts (\`hq2 artifact publish\`) for immutable review snapshots, plain Board replies for status/Q&A (keeping the Page unmaterialized), and always honor the user's explicit choice of surface.
+
+Pass plain \`"threadId": "<threadId>"\` (or \`pageId\`) to \`page_read\`, \`page_apply\`, and \`page_run\` (MCP) or \`hq2 page read|apply|run\` (CLI) with a caller-chosen \`opId\` (safe to retry across transports — \`hq2d\` automatically resolves the canonical thread Page so TUI, MCP, and CLI always hit the exact same Page):
 
 \`\`\`json
-// 1. Start a draft table and ask an admitted peer to verify a row in one atomic batch (page_apply):
+// 1. Read the current thread's Living Page (page_read):
+{ "threadId": "<threadId>" }
+
+// 2. Start a draft table and ask an admitted peer to verify a row in one atomic batch (page_apply):
 {
-  "threadBinding": { "workspaceId": "ws1", "source": "board", "threadId": "<thread-id>", "teamId": "<team-id>" },
+  "threadId": "<threadId>",
   "opId": "op-restart-table-1",
   "ops": [
     { "key": "draft", "op": "propose_block", "draftBlocks": [{ "type": "table", "table": { "tableId": "tbl-restart", "columns": [{ "colId": "c1", "name": "Scenario", "type": "text" }, { "colId": "c2", "name": "Status", "type": "status" }], "rows": {}, "rowOrder": [] } }] },
@@ -149,7 +159,13 @@ Each thread has a 1:1 Living Page for collaborative prose, declarative diagrams,
 }
 \`\`\`
 
-For multi-row mechanical filtering/transforms in a single model turn, use \`page_run\` (Level 2 Code Mode in a disposable QuickJS WASM sandbox with \`page.read\`, \`page.readTable\`, \`page.changes\`, and at most one \`page.apply\`):
+CLI parity:
+\`\`\`bash
+hq2 page read --thread <threadId>
+printf '%s' '{"threadId":"<threadId>","opId":"op-1","ops":[...]}' | hq2 page apply --json-stdin
+\`\`\`
+
+For multi-row mechanical filtering/transforms in a single model turn, use \`page_run\` (Level 2 Code Mode in a disposable QuickJS WASM sandbox with \`page.read\`, \`page.readTable\`, \`page.changes\`, and at most one \`page.apply\`, also accepting \`"threadId": "<threadId>"\`):
 
 \`\`\`js
 const tbl = await page.readTable("tbl-restart");

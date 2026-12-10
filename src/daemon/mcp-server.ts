@@ -259,11 +259,17 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
   {
     name: "page_read",
-    description: "Read a Living Page (blocks, tables, durable IDs, versions, proposals, comments, asks, or changes).",
+    description:
+      "Read a Living Page (blocks, tables, durable IDs, versions, proposals, comments, asks, or changes). Pass pageId, plain threadId, or omit both when you have a single unambiguous active thread.",
     inputSchema: {
       type: "object",
       properties: {
         pageId: { type: "string", description: "Target Living Page ID." },
+        threadId: {
+          type: "string",
+          description:
+            "Originating Board/local thread ID to resolve its canonical 1:1 Living Page (preferred over threadBinding).",
+        },
         threadBinding: {
           type: "object",
           properties: {
@@ -274,7 +280,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
             threadTitle: { type: "string" },
           },
           required: ["workspaceId", "source", "threadId"],
-          description: "Resolve a thread's 1:1 Living Page without requiring pageId.",
+          description: "Optional explicit thread binding (prefer plain threadId when available).",
         },
         blockIds: { type: "array", items: { type: "string" } },
         tableId: { type: "string" },
@@ -290,11 +296,17 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
   {
     name: "page_apply",
-    description: "Submit a bounded atomic batch of Living Page ops (propose_edit, propose_block, update_draft, comment, ask_peer) under one opId.",
+    description:
+      "Submit a bounded atomic batch of Living Page ops (propose_edit, propose_block, update_draft, comment, ask_peer) under one opId. Pass pageId, plain threadId, or omit both when you have a single unambiguous active thread.",
     inputSchema: {
       type: "object",
       properties: {
         pageId: { type: "string", description: "Target Living Page ID." },
+        threadId: {
+          type: "string",
+          description:
+            "Originating Board/local thread ID to resolve its canonical 1:1 Living Page (preferred over threadBinding).",
+        },
         threadBinding: {
           type: "object",
           properties: {
@@ -307,7 +319,12 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
           required: ["workspaceId", "source", "threadId"],
         },
         opId: { type: "string", description: "Caller-chosen idempotency key for this batch." },
-        ops: { type: "array", items: { type: "object" }, description: "Ordered list of typed write ops." },
+        ops: {
+          type: "array",
+          items: { type: "object" },
+          description:
+            "Ordered list of typed write ops; each op needs `{ key, op, ... }` where `op` is `propose_block` (`block` or `draftBlocks`), `propose_edit` (`blockId`+`expectedVersion`+`text`, or `tableId`+`cells`), `update_draft` (`proposalId`, `expectedDraftVersion`, `blocks` or `appendBlock`), `comment`, or `ask_peer`. Supported block `type` values: `paragraph` (`{ type:'paragraph', text }`), `heading` (`{ type:'heading', level:1|2|3, text }`), `list` (`{ type:'list', items:string[] }`), `callout` (`{ type:'callout', tone, text }`), `code` (`{ type:'code', language, code }`), `diagram` (`{ type:'diagram', format, source }`), `table` (`{ type:'table', table }`).",
+        },
         requesterId: { type: "string", description: "Optional human requester actorId." },
       },
       required: ["opId", "ops"],
@@ -316,11 +333,17 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
   {
     name: "page_run",
-    description: "Run JS against a Living Page in a sandboxed QuickJS WASM isolate (page.read/readTable/changes + at most one page.apply).",
+    description:
+      "Run JS against a Living Page in a sandboxed QuickJS WASM isolate (page.read/readTable/changes + at most one page.apply). Pass pageId, plain threadId, or omit both when you have a single unambiguous active thread.",
     inputSchema: {
       type: "object",
       properties: {
         pageId: { type: "string", description: "Target Living Page ID." },
+        threadId: {
+          type: "string",
+          description:
+            "Originating Board/local thread ID to resolve its canonical 1:1 Living Page (preferred over threadBinding).",
+        },
         threadBinding: {
           type: "object",
           properties: {
@@ -997,7 +1020,14 @@ export class Hq2McpServer {
         if (!this.host.pageRead) {
           throw new Error("Living Pages service is not configured on this daemon.");
         }
-        const res = await this.host.pageRead(session, args as unknown as PageReadRequest);
+        const readReq: PageReadRequest = {
+          ...(args as unknown as PageReadRequest),
+          ...(typeof args.pageId === "string" && args.pageId.trim() ? { pageId: args.pageId.trim() } : {}),
+          ...(typeof args.threadId === "string" && args.threadId.trim()
+            ? { threadId: args.threadId.trim() }
+            : {}),
+        };
+        const res = await this.host.pageRead(session, readReq);
         return { text: JSON.stringify(res, null, 2) };
       }
 
@@ -1012,6 +1042,9 @@ export class Hq2McpServer {
         }
         const res = await this.host.pageApply(session, {
           ...(typeof args.pageId === "string" && args.pageId.trim() ? { pageId: args.pageId.trim() } : {}),
+          ...(typeof args.threadId === "string" && args.threadId.trim()
+            ? { threadId: args.threadId.trim() }
+            : {}),
           ...(args.threadBinding && typeof args.threadBinding === "object"
             ? { threadBinding: args.threadBinding as PageApplyRequest["threadBinding"] }
             : {}),
@@ -1034,6 +1067,9 @@ export class Hq2McpServer {
         if (!code.trim()) throw new Error("page_run requires non-empty `code`.");
         const res = await this.host.pageRun(session, {
           ...(typeof args.pageId === "string" && args.pageId.trim() ? { pageId: args.pageId.trim() } : {}),
+          ...(typeof args.threadId === "string" && args.threadId.trim()
+            ? { threadId: args.threadId.trim() }
+            : {}),
           ...(args.threadBinding && typeof args.threadBinding === "object"
             ? { threadBinding: args.threadBinding as PageRunRequest["threadBinding"] }
             : {}),

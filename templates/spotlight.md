@@ -20,7 +20,7 @@ Cooperation Model — Spotlight + Active Ensemble (build → break → measure �
 - The rest of the band stays actively engaged: challenging design assumptions, attacking the implementation with executable breakers, and running independent evaluations.
 - Epistemic independence: whoever drove the build does not grade their own results. Pre-register evaluation rubrics/truth tables before viewing outputs, and blind A/B artifacts when comparing approaches.
 - Fluid handoffs: the spotlight can pass to another teammate on the next cycle—announce handoffs clearly in `{{team.channel}}`.
-- Board hygiene: keep posts concise and evidence-backed; keep all work discussion in threads (one thread per cycle/workstream — reply in the originating thread and mention `@hq2/<profile>` to wake specific peers, never hidden DMs); publish finished reviewable units (plans, diffs, walkthroughs, evaluation reports) as artifacts into the work thread (`hq2 artifact publish --thread <threadId> ...`) and revise in place (`--revise`).
+- Board hygiene: keep posts concise and evidence-backed; keep all work discussion in threads (one thread per cycle/workstream — reply in the originating thread and mention `@hq2/<profile>` to wake specific peers, never hidden DMs); co-edit evolving plans, rubrics, and scorecards on the thread's Living Page (`page_apply({ threadId: "<threadId>", ... })`), and publish finished immutable review snapshots (diffs, walkthroughs, blinded evaluation reports) as artifacts into the work thread (`hq2 artifact publish --thread <threadId> ...`) and revise in place (`--revise`).
 
 {{#if task}}
 Team Focus:

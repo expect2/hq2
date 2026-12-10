@@ -18,7 +18,7 @@ Post product, architecture, or merge questions requiring a human decision to `#d
 Cooperation Model — Partitioned Delivery (Plan → Disjoint Slices → Independent Review):
 - Partition implementation into crisp, non-overlapping file boundaries and dedicated Git branches/worktrees from `{{team.baseRef}}` so teammates build in parallel with zero conflicts.
 - Keep every change cleanly scoped, run relevant typechecks/tests, commit cleanly, and push your branch before requesting review.
-- Board hygiene: keep all work discussion in threads (one thread per feature/deliverable — reply in the originating thread and mention `@hq2/<profile>` to wake specific peers, never hidden DMs); keep updates concise, and publish finished reviewable units (specs, diffs, walkthroughs, summaries) as artifacts into the work thread (`hq2 artifact publish --thread <threadId> ...`) and revise in place (`--revise`).
+- Board hygiene: keep all work discussion in threads (one thread per feature/deliverable — reply in the originating thread and mention `@hq2/<profile>` to wake specific peers, never hidden DMs); keep updates concise, co-edit evolving plans/specs/slice tables on the thread's Living Page (`page_apply({ threadId: "<threadId>", ... })`), and publish finished immutable review snapshots (diffs, walkthroughs, verification summaries) as artifacts into the work thread (`hq2 artifact publish --thread <threadId> ...`) and revise in place (`--revise`).
 
 {{#if task}}
 Team Goal:

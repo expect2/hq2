@@ -18,6 +18,7 @@ import * as Y from "yjs";
 import { getHq2Paths } from "../shared/paths.js";
 import {
   type AllowedImageMimeType,
+  type FirstDraftNotice,
   type PageActor,
   type PageApplyItemResult,
   type PageApplyOp,
@@ -1897,6 +1898,164 @@ export class PageAuthorityStore {
   // Lazy 1:1 Thread Binding & Page Creation
   // -------------------------------------------------------------------------
 
+  /**
+   * Looks up an existing bound Page for `(workspaceId, threadId)`:
+   * 1. Checks exact `threadBindingKey(binding)` first.
+   * 2. Falls back to scanning `this.threadBindings` / `this.pages` for any binding matching
+   *    the same `(workspaceId, threadId)` regardless of `source` (e.g. `"board"` vs `"hq/team-a"`),
+   *    ensuring TUI, MCP, and CLI always land on the exact same `pageId`.
+   */
+  findExistingThreadPage(
+    binding: ThreadBinding,
+  ): { pageId: string; threadBinding: ThreadBinding } | null {
+    this.refreshFromDiskIfChanged();
+    const exactKey = threadBindingKey(binding);
+    const exactId = this.threadBindings.get(exactKey);
+    if (exactId) {
+      this.refreshFromDiskIfChanged(exactId);
+      const page = this.pages.get(exactId);
+      return {
+        pageId: exactId,
+        threadBinding: deepClone(page?.threadBinding ?? binding),
+      };
+    }
+    return this.findThreadPageBinding(binding.workspaceId, binding.threadId);
+  }
+
+  /**
+   * Returns the canonical bound Page ID and `ThreadBinding` if a Page is already bound to
+   * `(workspaceId, threadId)`, regardless of `source`.
+   */
+  findThreadPageBinding(
+    workspaceId: string,
+    threadId: string,
+  ): { pageId: string; threadBinding: ThreadBinding } | null {
+    this.refreshFromDiskIfChanged();
+    const ws = workspaceId.trim();
+    const tid = threadId.trim();
+    if (!ws || !tid) return null;
+    const prefix = `${ws}::`;
+    const suffix = `::${tid}`;
+    for (const [k, pageId] of this.threadBindings.entries()) {
+      if (!k.startsWith(prefix) || !k.endsWith(suffix)) continue;
+      if (k.length < prefix.length + suffix.length) continue;
+      this.refreshFromDiskIfChanged(pageId);
+      const page = this.pages.get(pageId);
+      if (
+        page?.threadBinding &&
+        page.threadBinding.workspaceId === ws &&
+        page.threadBinding.threadId === tid
+      ) {
+        return { pageId, threadBinding: deepClone(page.threadBinding) };
+      }
+      const source = k.slice(prefix.length, k.length - suffix.length);
+      return {
+        pageId,
+        threadBinding: {
+          workspaceId: ws,
+          source,
+          threadId: tid,
+        },
+      };
+    }
+    for (const page of this.pages.values()) {
+      if (page.threadBinding?.workspaceId === ws && page.threadBinding?.threadId === tid) {
+        return { pageId: page.pageId, threadBinding: deepClone(page.threadBinding) };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Resolves an existing bound Page by plain `threadId` (with optional `workspaceId`) strictly
+   * enforcing actor admission. Used by authenticated remote HTTP/CLI `--thread` calls.
+   */
+  findAccessibleThreadPageByThreadId(
+    actor: PageActor,
+    threadId: string,
+    workspaceId?: string,
+  ): { pageId: string; threadBinding: ThreadBinding } {
+    this.assertNotWorkHelper(actor);
+    this.refreshFromDiskIfChanged();
+    const tid = threadId.trim();
+    const ws = workspaceId?.trim() || undefined;
+    if (!tid) {
+      throw new PageAuthorityError("invalid_request", "threadId is required.", 400);
+    }
+
+    const allMatches: PageDocumentState[] = [];
+    for (const page of this.pages.values()) {
+      if (!page.threadBinding || page.threadBinding.threadId !== tid) continue;
+      if (ws && page.workspaceId !== ws) continue;
+      allMatches.push(page);
+    }
+
+    const accessible = allMatches.filter((page) => {
+      try {
+        this.assertAccess(actor, page, "read");
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (accessible.length === 1) {
+      const page = accessible[0]!;
+      return { pageId: page.pageId, threadBinding: deepClone(page.threadBinding!) };
+    }
+    if (accessible.length > 1) {
+      const workspaces = [...new Set(accessible.map((p) => p.workspaceId))];
+      throw new PageAuthorityError(
+        "ambiguous_thread",
+        `Ambiguous thread "${tid}": bound in multiple workspaces (${workspaces.join(", ")}). Pass an explicit pageId or workspaceId.`,
+        400,
+      );
+    }
+    if (allMatches.length > 0) {
+      throw new PageAuthorityError("forbidden", "You do not have access to this thread's Living Page.", 403);
+    }
+    throw new PageAuthorityError(
+      "page_not_found",
+      `No Living Page is bound to thread "${tid}". Pass an explicit pageId or threadBinding.`,
+      404,
+    );
+  }
+
+  /** Lists all pages with a durable pending first-draft thread pointer notice. */
+  listPendingFirstDraftNotices(): FirstDraftNotice[] {
+    this.refreshFromDiskIfChanged();
+    const out: FirstDraftNotice[] = [];
+    for (const page of this.pages.values()) {
+      if (page.firstDraftNotice?.status === "pending") {
+        out.push(deepClone(page.firstDraftNotice));
+      }
+    }
+    return out.sort((a, b) => a.triggeredAt.localeCompare(b.triggeredAt));
+  }
+
+  /** Marks a page's first-draft thread pointer notice as durably posted (idempotent). */
+  async markFirstDraftNoticePosted(
+    pageId: string,
+    messageId?: string,
+  ): Promise<FirstDraftNotice | null> {
+    return this.withPageLock(pageId, () => {
+      this.refreshFromDiskIfChanged(pageId);
+      const page = this.pages.get(pageId);
+      if (!page || !page.firstDraftNotice) return null;
+      if (page.firstDraftNotice.status === "posted") {
+        return deepClone(page.firstDraftNotice);
+      }
+      const draft = deepClone(page);
+      draft.firstDraftNotice = {
+        ...draft.firstDraftNotice!,
+        status: "posted",
+        postedAt: this.nowIso(),
+        ...(messageId ? { messageId } : {}),
+      };
+      this.commitPageTransaction(draft, cloneYDoc(this.ensureYDoc(draft.pageId, page)));
+      return deepClone(draft.firstDraftNotice);
+    });
+  }
+
   private buildThreadAudiencePreview(binding: ThreadBinding): PageMember[] {
     const members: PageMember[] = [];
     const standing = binding.teamId ? this.standingAdmissions.get(binding.teamId) : undefined;
@@ -1972,8 +2131,8 @@ export class PageAuthorityStore {
   resolveThreadPage(actor: PageActor, binding: ThreadBinding): ThreadPageResolution {
     this.assertNotWorkHelper(actor);
     this.refreshFromDiskIfChanged();
-    const key = threadBindingKey(binding);
-    const existingId = this.threadBindings.get(key) ?? deterministicThreadPageId(binding);
+    const found = this.findExistingThreadPage(binding);
+    const existingId = found?.pageId ?? deterministicThreadPageId(binding);
     const existing = this.pages.get(existingId);
 
     if (existing) {
@@ -2039,10 +2198,12 @@ export class PageAuthorityStore {
     binding: ThreadBinding,
   ): Promise<ThreadPageResolution> {
     this.assertNotWorkHelper(actor);
-    const key = threadBindingKey(binding);
-    const pageId = this.threadBindings.get(key) ?? deterministicThreadPageId(binding);
-    await this.withPageLock(pageId, () => {
-      this.refreshFromDiskIfChanged();
+    const foundBefore = this.findExistingThreadPage(binding);
+    const lockId = foundBefore?.pageId ?? deterministicThreadPageId(binding);
+    await this.withPageLock(lockId, () => {
+      this.refreshFromDiskIfChanged(lockId);
+      const foundAfter = this.findExistingThreadPage(binding);
+      const pageId = foundAfter?.pageId ?? lockId;
       if (this.pages.has(pageId)) {
         const existing = this.pages.get(pageId)!;
         this.assertAccess(actor, existing, "read");
@@ -2071,8 +2232,8 @@ export class PageAuthorityStore {
     binding: ThreadBinding,
     options?: { requesterId?: string },
   ): { draft: PageDocumentState; draftYDoc: Y.Doc } {
-    const key = threadBindingKey(binding);
-    const pageId = this.threadBindings.get(key) ?? deterministicThreadPageId(binding);
+    const found = this.findExistingThreadPage(binding);
+    const pageId = found?.pageId ?? deterministicThreadPageId(binding);
     const callerRole = this.checkUnmaterializedThreadAccess(actor, binding);
     if (callerRole === "viewer") {
       throw new PageAuthorityError("forbidden", "Viewers cannot materialize or write to a page.", 403);
@@ -2755,9 +2916,8 @@ export class PageAuthorityStore {
     if (req.pageId) {
       page = this.pages.get(req.pageId);
     } else if (req.threadBinding) {
-      const boundId =
-        this.threadBindings.get(threadBindingKey(req.threadBinding)) ??
-        deterministicThreadPageId(req.threadBinding);
+      const found = this.findExistingThreadPage(req.threadBinding);
+      const boundId = found?.pageId ?? deterministicThreadPageId(req.threadBinding);
       this.refreshFromDiskIfChanged(boundId);
       page = this.pages.get(boundId);
       if (!page) {
@@ -2888,15 +3048,26 @@ export class PageAuthorityStore {
     committedUpdate: Uint8Array;
     deduplicated?: boolean;
   }> {
+    const foundBeforeLock =
+      !params.pageId && params.threadBinding
+        ? this.findExistingThreadPage(params.threadBinding)
+        : null;
     const lockId =
       params.pageId ??
+      foundBeforeLock?.pageId ??
       (params.threadBinding ? deterministicThreadPageId(params.threadBinding) : "");
     if (!lockId) {
       throw new PageAuthorityError("invalid_request", "pageId or threadBinding is required.", 400);
     }
 
     return this.withPageLock(lockId, () => {
-      const existing = this.pages.get(lockId);
+      this.refreshFromDiskIfChanged(lockId);
+      const foundAfterLock =
+        !params.pageId && params.threadBinding
+          ? this.findExistingThreadPage(params.threadBinding)
+          : null;
+      const effectivePageId = params.pageId ?? foundAfterLock?.pageId ?? lockId;
+      const existing = this.pages.get(effectivePageId);
       let isNewBinding = false;
       let draft: PageDocumentState;
       let baseDoc: Y.Doc;
@@ -3169,15 +3340,26 @@ export class PageAuthorityStore {
       deleteBlockIds?: string[];
     },
   ): Promise<{ pageId: string; seq: number; docGeneration: number; blocks: PageBlock[]; deduplicated?: boolean }> {
+    const foundBeforeLock =
+      !params.pageId && params.threadBinding
+        ? this.findExistingThreadPage(params.threadBinding)
+        : null;
     const lockId =
       params.pageId ??
+      foundBeforeLock?.pageId ??
       (params.threadBinding ? deterministicThreadPageId(params.threadBinding) : "");
     if (!lockId) {
       throw new PageAuthorityError("invalid_request", "pageId or threadBinding is required.", 400);
     }
 
     return this.withPageLock(lockId, () => {
-      const existing = this.pages.get(lockId);
+      this.refreshFromDiskIfChanged(lockId);
+      const foundAfterLock =
+        !params.pageId && params.threadBinding
+          ? this.findExistingThreadPage(params.threadBinding)
+          : null;
+      const effectivePageId = params.pageId ?? foundAfterLock?.pageId ?? lockId;
+      const existing = this.pages.get(effectivePageId);
       let isNewBinding = false;
       let draft: PageDocumentState;
       let draftDoc: Y.Doc;
@@ -3878,8 +4060,12 @@ export class PageAuthorityStore {
       );
     }
 
+    const foundBeforeLock =
+      !req.pageId && req.threadBinding ? this.findExistingThreadPage(req.threadBinding) : null;
     const lockId =
-      req.pageId ?? (req.threadBinding ? deterministicThreadPageId(req.threadBinding) : "");
+      req.pageId ??
+      foundBeforeLock?.pageId ??
+      (req.threadBinding ? deterministicThreadPageId(req.threadBinding) : "");
     if (!lockId) {
       throw new PageAuthorityError("invalid_request", "pageId or threadBinding is required.", 400);
     }
@@ -3921,7 +4107,11 @@ export class PageAuthorityStore {
     }
 
     return this.withPageLock(lockId, () => {
-      const existing = this.pages.get(lockId);
+      this.refreshFromDiskIfChanged(lockId);
+      const foundAfterLock =
+        !req.pageId && req.threadBinding ? this.findExistingThreadPage(req.threadBinding) : null;
+      const effectivePageId = req.pageId ?? foundAfterLock?.pageId ?? lockId;
+      const existing = this.pages.get(effectivePageId);
       let isNewBinding = false;
       let draft: PageDocumentState;
       let draftDoc: Y.Doc;
@@ -3969,6 +4159,7 @@ export class PageAuthorityStore {
         }
         const saved = deepClone(existingReceipt.response as PageApplyReceipt);
         saved.deduplicated = true;
+        saved.firstDraftNoticePending = draft.firstDraftNotice?.status === "pending";
         this.opLog("page_apply.replay", "deduplicated", {
           pageId: draft.pageId,
           actorId: actor.actorId,
@@ -4106,6 +4297,27 @@ export class PageAuthorityStore {
       }
 
       draft.updatedAt = now;
+      const hasAcceptedDraftContribution = results.some(
+        (r) =>
+          (r.op === "propose_block" || r.op === "propose_edit" || r.op === "update_draft") &&
+          r.status === "delivered",
+      );
+      let triggeredFirstDraftNotice = false;
+      if (hasAcceptedDraftContribution && draft.threadBinding && !draft.firstDraftNotice) {
+        draft.firstDraftNotice = {
+          status: "pending",
+          pageId: draft.pageId,
+          threadId: draft.threadBinding.threadId,
+          channel: draft.threadBinding.source,
+          ...(draft.threadBinding.teamId ? { teamId: draft.threadBinding.teamId } : {}),
+          title: draft.title,
+          authorId: actor.actorId,
+          authorHandle: actor.handle,
+          triggeredAt: now,
+        };
+        triggeredFirstDraftNotice = true;
+      }
+
       const receipt: PageApplyReceipt = {
         ok: results.every((r) => r.status === "delivered"),
         pageId: draft.pageId,
@@ -4114,6 +4326,8 @@ export class PageAuthorityStore {
         seq: draft.seq,
         docGeneration: draft.docGeneration,
         deduplicated: false,
+        materialized: isNewBinding,
+        firstDraftNoticePending: triggeredFirstDraftNotice,
         results,
         dispatchIntents,
       };
@@ -6730,12 +6944,14 @@ export class PageAuthorityStore {
   ): { pageId: string; materialized: boolean } {
     this.assertNotWorkHelper(actor);
     this.refreshFromDiskIfChanged(params.pageId);
+    const found =
+      !params.pageId && params.threadBinding
+        ? this.findExistingThreadPage(params.threadBinding)
+        : null;
     const pageId =
       params.pageId ??
-      (params.threadBinding
-        ? (this.threadBindings.get(threadBindingKey(params.threadBinding)) ??
-          deterministicThreadPageId(params.threadBinding))
-        : "");
+      found?.pageId ??
+      (params.threadBinding ? deterministicThreadPageId(params.threadBinding) : "");
     if (!pageId) {
       throw new PageAuthorityError("invalid_request", "pageId or threadBinding is required.", 400);
     }

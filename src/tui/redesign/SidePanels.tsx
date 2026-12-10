@@ -971,8 +971,12 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
                         );
                       })}
                     </box>
+                  ) : pendingProposals > 0 ? (
+                    <text fg={T.dim}>
+                      Draft proposals ready — open draft to review &amp; co-edit.
+                    </text>
                   ) : (
-                    <text fg={T.muted}>Empty page — open in viewer to start writing.</text>
+                    <text fg={T.muted}>Empty page — open draft to start writing.</text>
                   )}
                   <box flexDirection="row" gap={2} paddingTop={1}>
                     <text
@@ -980,12 +984,20 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
                       fg={T.paper}
                       onMouseDown={() => props.onOpenThreadPage?.(res.pageId)}
                     >
-                      <b> Open in viewer ↗ </b>
+                      <b> Open draft ↗ </b>
                     </text>
                     <text fg={T.muted} onMouseDown={() => props.onSelectTab?.("chat")}>
                       Back to chat
                     </text>
                   </box>
+                  <text>
+                    <span fg={T.ink}>↵</span>
+                    <span fg={T.muted}> open draft  </span>
+                    <span fg={T.ink}>p</span>
+                    <span fg={T.muted}> open  </span>
+                    <span fg={T.ink}>c</span>
+                    <span fg={T.muted}> chat</span>
+                  </text>
                 </box>
               )}
             </box>
