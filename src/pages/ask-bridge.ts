@@ -278,36 +278,16 @@ export class PageAskBridge {
         code === "forbidden";
       if (!isTerminalClaimReject) {
         this.seenAttempts.delete(attemptKey);
-        if (!this.disposed && retryCount < CLAIM_RETRY_BACKOFFS_MS.length) {
-          if (!this.claimRetryTimers.has(attemptKey)) {
-            const delayMs = CLAIM_RETRY_BACKOFFS_MS[retryCount]!;
-            const timer = setTimeout(() => {
-              this.claimRetryTimers.delete(attemptKey);
-              if (this.disposed) return;
-              void this.dispatchSingleIntent(intent, retryCount + 1).catch(() => {});
-            }, delayMs);
-            timer.unref?.();
-            this.claimRetryTimers.set(attemptKey, timer);
-          }
-        } else if (!this.disposed) {
-          // Retries exhausted: if the authority actually committed our claim before the reply dropped,
-          // surface an explicit retryable failure instead of leaving the task silently stuck in `claimed`.
-          const latest = this.deps.getTaskState
-            ? await this.deps.getTaskState(intent.pageId, intent.taskId).catch(() => null)
-            : null;
-          if (
-            latest &&
-            latest.status === "claimed" &&
-            latest.attemptId === intent.attemptId &&
-            latest.claimedBy === this.claimOwnerId
-          ) {
-            await this.safeMarkFailed(
-              intent.pageId,
-              intent.taskId,
-              intent.attemptId,
-              "Lost claim confirmation before agent wake; retry Ask.",
-            );
-          }
+        if (!this.disposed && !this.claimRetryTimers.has(attemptKey)) {
+          const idx = Math.min(retryCount, CLAIM_RETRY_BACKOFFS_MS.length - 1);
+          const delayMs = CLAIM_RETRY_BACKOFFS_MS[idx]!;
+          const timer = setTimeout(() => {
+            this.claimRetryTimers.delete(attemptKey);
+            if (this.disposed) return;
+            void this.dispatchSingleIntent(intent, retryCount + 1).catch(() => {});
+          }, delayMs);
+          timer.unref?.();
+          this.claimRetryTimers.set(attemptKey, timer);
         }
       }
       this.deps.log?.(

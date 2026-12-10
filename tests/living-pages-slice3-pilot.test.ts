@@ -2210,5 +2210,84 @@ describe("Living Pages Slice 3 — E2E Two-Human / Two-Harness Pilot Gates", () 
 
     await runMode("refuse-before-claim");
     await runMode("lose-claim-reply");
-  });
+
+    // 3. A85@3 regression: 6 consecutive 503 refusals on a healthy SSE stream still recover on the 7th attempt
+    //    at capped backoff without giving up after the 5th retry.
+    {
+      const mHome = mkdtempSync(join(tmpdir(), "hq2-a85-v3-six-"));
+      tempDirs.push(mHome);
+      const mStore = new PageAuthorityStore({ dataDir: join(mHome, "pages") });
+      const mServer = new PageAuthorityServer({ store: mStore });
+      const mDaemon = new Hq2Daemon({
+        hq2Home: mHome,
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 250,
+      });
+      let claims = 0;
+      let wakes = 0;
+      const origClaim = mStore.claimTask.bind(mStore);
+      mStore.claimTask = (...args) => {
+        claims += 1;
+        if (claims <= 6) {
+          throw new PageAuthorityError("authority_busy", "Temporary authority refusal", 503);
+        }
+        return origClaim(...args);
+      };
+      try {
+        const { url } = await mServer.start();
+        const mPage = await mStore.createPrivatePage(ada, { workspaceId: "w", title: "six-503" });
+        await mStore.admitAgent(ada, mPage.pageId, {
+          actorId: "agent:review",
+          handle: "review",
+          harness: "claude",
+          supportsIsolation: true,
+          isolatedSessionId: "sess-review",
+        });
+        (mDaemon as unknown as { state: { sessions: unknown[] } }).state.sessions.push({
+          id: "sess-review",
+          name: "review",
+          boardProfile: "review",
+          host: "local",
+          kind: "agent",
+          harness: "claude",
+          settings: {},
+          cwd: mHome,
+          desiredState: "running",
+          status: "completed",
+          runtimeMode: "protocol",
+          attachedClients: 0,
+          queuedWakeups: [],
+        });
+        (mDaemon as unknown as { sendInputToSession: () => Promise<unknown> }).sendInputToSession = async () => {
+          wakes += 1;
+          return { delivered: true, steered: false, queued: false };
+        };
+        await mDaemon.start({ listenSocket: false });
+        const redeemUrl = mServer.mintBrowserRedeemUrl(ada, mPage.pageId)!;
+        const auth = await fetch(redeemUrl, { redirect: "manual" });
+        const cookie = auth.headers.get("set-cookie")!.split(";")[0]!;
+        const askRes = await fetch(`${url}/api/pages/${mPage.pageId}/asks`, {
+          method: "POST",
+          headers: { Origin: url, Cookie: cookie, "content-type": "application/json" },
+          body: JSON.stringify({ recipientIds: ["agent:review"], instruction: "Six 503 recovery." }),
+        });
+        expect(askRes.status).toBe(201);
+        const receipt = (await askRes.json()) as { dispatchIntents: Array<{ taskId: string }> };
+        const taskId = receipt.dispatchIntents[0]!.taskId;
+
+        const deadline = Date.now() + 12_000;
+        while (wakes < 1 && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        expect(claims).toBe(7);
+        expect(wakes).toBe(1);
+        expect(mStore.getTaskState(mPage.pageId, taskId)?.status).toBe("claimed");
+      } finally {
+        await mDaemon.shutdown({ stopSessions: false });
+        await mServer.close();
+      }
+    }
+  }, 20_000);
 });
