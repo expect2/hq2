@@ -168,6 +168,18 @@ import {
 } from "./board-merge.js";
 import { classifySingleActionApproval } from "./approval-scope.js";
 import {
+  BOARD_MAX_MESSAGE_CHARS,
+  ROOT_BRIEF_PREVIEW_CHARS,
+  chunkBoardMessage,
+  formatHelperRootThreadMessages,
+} from "./board-message-chunking.js";
+export {
+  BOARD_MAX_MESSAGE_CHARS,
+  ROOT_BRIEF_PREVIEW_CHARS,
+  chunkBoardMessage,
+  formatHelperRootThreadMessages,
+};
+import {
   BoardRouter,
   buildThreadSummaries,
   formatInlineWakeupMessages,
@@ -10789,13 +10801,7 @@ export class Hq2Daemon {
     issueThreadId?: string;
   }): Promise<{ helperChannel: string; helperThreadId: string }> {
     const helperChannel = helperChannelForTeam(params.team);
-    const issueSuffix = params.issueThreadId ? ` · Issue: ${params.issueThreadId}` : "";
-    const rootText = [
-      `Helper ${params.workId}: ${params.title}`,
-      `Started by: ${params.startedBy} · Branch: ${params.branch}${issueSuffix}`,
-      "",
-      params.brief,
-    ].join("\n");
+    const { fullRootText, rootText, continuationReplies } = formatHelperRootThreadMessages(params);
     const labels: Record<string, string> = {
       work: params.workId,
       kind: "helper",
@@ -10851,11 +10857,36 @@ export class Hq2Daemon {
       }
     }
 
+    if (helperThreadId && continuationReplies.length > 0) {
+      for (let i = 0; i < continuationReplies.length; i++) {
+        try {
+          const reply = await this.boardRouter.replyToThread({
+            threadId: helperThreadId,
+            text: continuationReplies[i]!,
+            asProfile: "hq2",
+            labels: { work: params.workId, kind: "helper_brief" },
+          });
+          if (reply) {
+            this.broadcast({
+              type: "board.activity",
+              channel: reply.channel || helperChannel,
+              threadId: helperThreadId,
+            });
+          }
+        } catch (err) {
+          this.log(
+            "warn",
+            `Failed to post helper brief continuation ${i + 1}/${continuationReplies.length} to thread ${helperThreadId}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    }
+
     if (!helperThreadId) {
       const localConvId = `team:${params.team.id}:helpers`;
       const localMsg = this.workspaceStore.appendLocalMessage(localConvId, {
         channel: helperChannel,
-        text: rootText,
+        text: fullRootText,
         labels,
         by: { profile: "hq2", name: "hq2" },
       });
@@ -10897,22 +10928,24 @@ export class Hq2Daemon {
       return localMsg;
     }
     if (!this.boardRouter.getResolvedTarget().configured) return null;
+
+    const chunks = chunkBoardMessage(text);
+    let firstMsg: BoardMessage | null = null;
     try {
-      const msg = await this.boardRouter.replyToThread({
+      firstMsg = await this.boardRouter.replyToThread({
         threadId: helperThreadId,
-        text,
+        text: chunks[0]!,
         asProfile,
         idempotencyKey: options?.idempotencyKey,
         labels: options?.labels,
       });
-      if (msg) {
+      if (firstMsg) {
         this.broadcast({
           type: "board.activity",
-          channel: msg.channel || workSession.work?.helperChannel || "",
+          channel: firstMsg.channel || workSession.work?.helperChannel || "",
           threadId: helperThreadId,
         });
       }
-      return msg;
     } catch (err) {
       this.log(
         "warn",
@@ -10920,6 +10953,53 @@ export class Hq2Daemon {
       );
       return null;
     }
+
+    if (!firstMsg || chunks.length <= 1) {
+      return firstMsg;
+    }
+
+    let recordedAny = false;
+    if (workSession.work && firstMsg.id) {
+      this.recordAcceptedBoardMessageId(workSession.work, firstMsg.id);
+      recordedAny = true;
+    }
+
+    for (let i = 1; i < chunks.length; i++) {
+      const partNum = i + 1;
+      try {
+        const reply = await this.boardRouter.replyToThread({
+          threadId: helperThreadId,
+          text: chunks[i]!,
+          asProfile: "hq2",
+          idempotencyKey: options?.idempotencyKey
+            ? `${options.idempotencyKey}:part${partNum}`
+            : undefined,
+          labels: options?.labels,
+        });
+        if (reply) {
+          this.broadcast({
+            type: "board.activity",
+            channel: reply.channel || workSession.work?.helperChannel || "",
+            threadId: helperThreadId,
+          });
+          if (workSession.work && reply.id) {
+            this.recordAcceptedBoardMessageId(workSession.work, reply.id);
+            recordedAny = true;
+          }
+        }
+      } catch (err) {
+        this.log(
+          "warn",
+          `Failed to post reply chunk ${partNum}/${chunks.length} to helper thread ${helperThreadId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    if (recordedAny) {
+      this.saveState();
+    }
+
+    return firstMsg;
   }
 
   private async postIssueThreadNote(
@@ -10947,18 +11027,20 @@ export class Hq2Daemon {
       return localMsg;
     }
     if (!this.boardRouter.getResolvedTarget().configured) return null;
+
+    const chunks = chunkBoardMessage(text);
+    let firstMsg: BoardMessage | null = null;
     try {
-      const msg = await this.boardRouter.replyToThread({
+      firstMsg = await this.boardRouter.replyToThread({
         threadId: issueThreadId,
-        text,
+        text: chunks[0]!,
         asProfile: "hq2",
         idempotencyKey: options?.idempotencyKey,
         labels: options?.labels,
       });
-      if (msg) {
-        this.broadcast({ type: "board.activity", channel: msg.channel, threadId: issueThreadId });
+      if (firstMsg) {
+        this.broadcast({ type: "board.activity", channel: firstMsg.channel, threadId: issueThreadId });
       }
-      return msg;
     } catch (err) {
       this.log(
         "warn",
@@ -10966,6 +11048,35 @@ export class Hq2Daemon {
       );
       return null;
     }
+
+    if (!firstMsg || chunks.length <= 1) {
+      return firstMsg;
+    }
+
+    for (let i = 1; i < chunks.length; i++) {
+      const partNum = i + 1;
+      try {
+        const reply = await this.boardRouter.replyToThread({
+          threadId: issueThreadId,
+          text: chunks[i]!,
+          asProfile: "hq2",
+          idempotencyKey: options?.idempotencyKey
+            ? `${options.idempotencyKey}:part${partNum}`
+            : undefined,
+          labels: options?.labels,
+        });
+        if (reply) {
+          this.broadcast({ type: "board.activity", channel: reply.channel, threadId: issueThreadId });
+        }
+      } catch (err) {
+        this.log(
+          "warn",
+          `Failed to post helper note chunk ${partNum}/${chunks.length} to issue thread ${issueThreadId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    return firstMsg;
   }
 
   private workBoardDeliveryKey(
@@ -10982,10 +11093,12 @@ export class Hq2Daemon {
     deliveryKey: string,
   ): Promise<"found" | "missing" | "uncertain"> {
     const normalizedExpected = expectedText.trim();
+    const normalizedFirstChunk = chunkBoardMessage(expectedText)[0]?.trim();
     const matches = (reply: BoardMessage): boolean => {
       if (reply.by?.profile?.trim().toLowerCase() !== "hq2") return false;
       if (reply.labels?.work_delivery === deliveryKey) return true;
-      return reply.text.trim() === normalizedExpected;
+      const replyTrimmed = reply.text.trim();
+      return replyTrimmed === normalizedExpected || replyTrimmed === normalizedFirstChunk;
     };
 
     if (threadId.startsWith("local_")) {

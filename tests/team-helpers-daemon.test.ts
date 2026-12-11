@@ -19,7 +19,13 @@ import type { ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BoardRouter, helperChannelForTeam, type CommandRunner } from "../src/daemon/board-router.js";
 import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
-import { Hq2Daemon } from "../src/daemon/index.js";
+import {
+  BOARD_MAX_MESSAGE_CHARS,
+  Hq2Daemon,
+  ROOT_BRIEF_PREVIEW_CHARS,
+  chunkBoardMessage,
+  formatHelperRootThreadMessages,
+} from "../src/daemon/index.js";
 import type { SpawnProcessFn } from "../src/daemon/protocol-runner.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
 import {
@@ -151,7 +157,9 @@ function createFakeClaudeSpawner() {
 class InMemoryBoard {
   messages: BoardMessage[] = [];
   private seq = 0;
+  maxMessageChars = 10_000;
   onReplyDelayMs?: (threadId: string, text: string) => Promise<void> | void;
+  onReplyError?: (threadId: string, text: string) => void;
   afterReplyCommit?: (msg: BoardMessage) => Promise<void> | void;
   onReadError?: (target?: string) => void;
 
@@ -189,6 +197,9 @@ class InMemoryBoard {
       if (sub === "post") {
         const channel = args[2]!;
         const text = args[3]!;
+        if (text.length > this.maxMessageChars) {
+          throw new Error("A message's text is at most 10,000 characters.");
+        }
         let asProfile: string | undefined;
         const labels: Record<string, string> = {};
         for (let i = 4; i < args.length; i++) {
@@ -212,6 +223,12 @@ class InMemoryBoard {
       if (sub === "reply") {
         const threadId = args[2]!;
         const text = args[3]!;
+        if (text.length > this.maxMessageChars) {
+          throw new Error("A message's text is at most 10,000 characters.");
+        }
+        if (this.onReplyError) {
+          this.onReplyError(threadId, text);
+        }
         let asProfile: string | undefined;
         const labels: Record<string, string> = {};
         for (let i = 4; i < args.length; i++) {
@@ -2524,6 +2541,380 @@ describe("A32 Part 1 — Helpers as a team resource (Acceptance Tests 1–6)", (
       expect(forwardedHosts).toEqual(["local"]);
       expect(destination.getSnapshot().pendingWorkCleanups ?? []).toHaveLength(0);
       expect(origin.getSnapshot().pendingWorkCleanups?.map((r) => r.host)).toEqual(["local"]);
+    });
+  });
+
+  describe("Board 10,000-character message limit handling for helper threads", () => {
+    function makeParagraphBrief(targetChars: number, tag: string): string {
+      const lines: string[] = [];
+      let total = 0;
+      let idx = 1;
+      while (total < targetChars) {
+        const line = `[${tag}-line-${String(idx).padStart(4, "0")}] Implement and verify helper thread chunking with clean newline boundaries and preserved payload text.`;
+        lines.push(line);
+        total += line.length + 1;
+        idx += 1;
+      }
+      return lines.join("\n");
+    }
+
+    it("pure helpers preserve short messages unchanged and bound/chunk oversized roots and replies cleanly", () => {
+      const shortRes = formatHelperRootThreadMessages({
+        workId: "w100001",
+        title: "Short task",
+        brief: "Short brief under the limit.",
+        branch: "hq2-work/w100001",
+        startedBy: "neon",
+      });
+      expect(shortRes.continuationReplies).toEqual([]);
+      expect(shortRes.rootText).toBe(shortRes.fullRootText);
+      expect(chunkBoardMessage("short reply")).toEqual(["short reply"]);
+
+      const hugeTitleRes = formatHelperRootThreadMessages({
+        workId: "w100002",
+        title: "T".repeat(12_000),
+        brief: "Brief body",
+        branch: "hq2-work/w100002",
+        startedBy: "neon",
+      });
+      expect(hugeTitleRes.rootText.length).toBeLessThanOrEqual(BOARD_MAX_MESSAGE_CHARS);
+      expect(hugeTitleRes.continuationReplies).toEqual([]);
+
+      const longBrief = makeParagraphBrief(25_500, "pure");
+      const longRes = formatHelperRootThreadMessages({
+        workId: "w100003",
+        title: "Long multi-chunk brief",
+        brief: longBrief,
+        branch: "hq2-work/w100003",
+        startedBy: "neon",
+      });
+      expect(longRes.rootText.length).toBeLessThanOrEqual(BOARD_MAX_MESSAGE_CHARS);
+      expect(longRes.rootText).toContain("Long multi-chunk brief");
+      expect(longRes.rootText).toContain("brief truncated");
+      expect(longRes.continuationReplies.length).toBeGreaterThanOrEqual(3);
+      for (const reply of longRes.continuationReplies) {
+        expect(reply.length).toBeLessThanOrEqual(BOARD_MAX_MESSAGE_CHARS);
+      }
+      // Every marker line from the brief appears either in the root preview or in a continuation reply.
+      expect(longRes.rootText).toContain("[pure-line-0001]");
+      expect(longRes.continuationReplies.at(-1)).toContain("[pure-line-");
+      const lastLine = longBrief.split("\n").at(-1)!;
+      expect(longRes.continuationReplies.at(-1)).toContain(lastLine);
+    });
+
+    it("short brief (<= 9500 chars) posts a single root message with zero continuation replies", async () => {
+      const repoDir = makeTempGitRepo();
+      const hq2Home = mkdtempSync(join(tmpdir(), "hq2-board-limit-short-"));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+      const board = new InMemoryBoard();
+      const sp = createFakeClaudeSpawner();
+      const daemon = createTestDaemon({
+        hq2Home,
+        spawnProcess: sp.spawnProcess,
+        boardRouter: board.createRouter(),
+      });
+      await daemon.start({ listenSocket: false });
+
+      const { team, sessions } = await daemon.createTeam({
+        name: "limit-short",
+        cwd: repoDir,
+        slots: [{ name: "neon", harness: "claude" }],
+      });
+      const neon = sessions[0]!;
+      const brief = "Fix the small bug in the parser and add one unit test.";
+      const w = await daemon.spawnWork({ callerSessionId: neon.id, title: "Small parser fix", brief });
+
+      expect(w.helperThreadId).toMatch(/^msg_/);
+      expect(w.helperThreadId).not.toMatch(/^local_/);
+      const roots = board.getChannelRoots(helperChannelForTeam(team));
+      expect(roots).toHaveLength(1);
+      expect(roots[0]!.id).toBe(w.helperThreadId);
+      expect(roots[0]!.text).toContain(brief);
+      expect(board.getThreadReplies(w.helperThreadId!)).toHaveLength(0);
+    });
+
+    it("spawning a helper with an 11,000+ char brief and a 25,000+ char multi-chunk brief creates real Board msg_ threads with bounded roots, ordered continuation replies, and zero duplicate passes on re-poll", async () => {
+      const repoDir = makeTempGitRepo();
+      const hq2Home = mkdtempSync(join(tmpdir(), "hq2-board-limit-briefs-"));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+      const board = new InMemoryBoard();
+      const sp = createFakeClaudeSpawner();
+      const daemon = createTestDaemon({
+        hq2Home,
+        spawnProcess: sp.spawnProcess,
+        boardRouter: board.createRouter(),
+      });
+      await daemon.start({ listenSocket: false });
+
+      const { team, sessions } = await daemon.createTeam({
+        name: "limit-briefs",
+        cwd: repoDir,
+        slots: [{ name: "neon", harness: "claude" }],
+      });
+      const neon = sessions[0]!;
+
+      // 1) 11,500+ char brief (single continuation reply)
+      const brief11k = makeParagraphBrief(11_500, "b11k");
+      expect(brief11k.length).toBeGreaterThan(11_000);
+      const w1 = await daemon.spawnWork({
+        callerSessionId: neon.id,
+        title: "Refactor 11k brief workflow",
+        brief: brief11k,
+      });
+      expect(w1.helperThreadId).toMatch(/^msg_/);
+      expect(w1.helperThreadId).not.toMatch(/^local_/);
+
+      const root1 = board.messages.find((m) => m.id === w1.helperThreadId)!;
+      expect(root1.text.length).toBeLessThanOrEqual(10_000);
+      expect(root1.text.length).toBeLessThanOrEqual(BOARD_MAX_MESSAGE_CHARS);
+      expect(root1.text).toContain("Refactor 11k brief workflow");
+      expect(root1.text).toContain("[b11k-line-0001]");
+      expect(root1.text.length).toBeGreaterThanOrEqual(ROOT_BRIEF_PREVIEW_CHARS - 250);
+      expect(root1.text).toContain("brief truncated");
+
+      const replies1 = board.getThreadReplies(w1.helperThreadId!);
+      expect(replies1.length).toBeGreaterThanOrEqual(1);
+      for (const r of replies1) {
+        expect(r.text.length).toBeLessThanOrEqual(10_000);
+        expect(r.by?.profile).toBe("hq2");
+        expect(r.labels).toMatchObject({ work: w1.workId, kind: "helper_brief" });
+      }
+      expect(replies1[0]!.text).toContain("Brief (continued, part 1/");
+      expect(replies1.at(-1)!.text).toContain(brief11k.split("\n").at(-1)!);
+
+      // Polling continuation replies back must trigger zero extra passes
+      await daemon.handleHelperThreadMessages(replies1);
+      expect(daemon.getSnapshot().sessions.find((s) => s.id === w1.sessionId)?.work?.passSeq).toBe(1);
+
+      // 2) 25,500+ char brief (multiple ordered continuation replies)
+      const brief25k = makeParagraphBrief(25_500, "b25k");
+      expect(brief25k.length).toBeGreaterThan(25_000);
+      const w2 = await daemon.spawnWork({
+        callerSessionId: neon.id,
+        title: "Deep 25k architecture spec",
+        brief: brief25k,
+      });
+      expect(w2.helperThreadId).toMatch(/^msg_/);
+      expect(w2.helperThreadId).not.toMatch(/^local_/);
+
+      const root2 = board.messages.find((m) => m.id === w2.helperThreadId)!;
+      expect(root2.text.length).toBeLessThanOrEqual(10_000);
+      expect(root2.text).toContain("Deep 25k architecture spec");
+      expect(root2.text).toContain("[b25k-line-0001]");
+
+      const replies2 = board.getThreadReplies(w2.helperThreadId!);
+      expect(replies2.length).toBeGreaterThanOrEqual(3);
+      for (let i = 0; i < replies2.length; i++) {
+        const r = replies2[i]!;
+        expect(r.text.length).toBeLessThanOrEqual(10_000);
+        expect(r.by?.profile).toBe("hq2");
+        expect(r.labels).toMatchObject({ work: w2.workId, kind: "helper_brief" });
+        expect(r.text).toContain(`Brief (continued, part ${i + 1}/${replies2.length}):`);
+      }
+      expect(replies2.at(-1)!.text).toContain(brief25k.split("\n").at(-1)!);
+
+      // Polling all continuation replies back triggers zero extra passes
+      await daemon.handleHelperThreadMessages(replies2);
+      expect(daemon.getSnapshot().sessions.find((s) => s.id === w2.sessionId)?.work?.passSeq).toBe(1);
+
+      // Both threads landed in the companion channel
+      expect(board.getChannelRoots(helperChannelForTeam(team))).toHaveLength(2);
+    });
+
+    it("keeps the real Board helperThreadId if a brief continuation reply fails after root succeeds", async () => {
+      const repoDir = makeTempGitRepo();
+      const hq2Home = mkdtempSync(join(tmpdir(), "hq2-board-limit-cont-fail-"));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+      const board = new InMemoryBoard();
+      board.onReplyError = () => {
+        throw new Error("simulated transient Board reply failure");
+      };
+      const sp = createFakeClaudeSpawner();
+      const daemon = createTestDaemon({
+        hq2Home,
+        spawnProcess: sp.spawnProcess,
+        boardRouter: board.createRouter(),
+      });
+      await daemon.start({ listenSocket: false });
+
+      const { sessions } = await daemon.createTeam({
+        name: "limit-cont-fail",
+        cwd: repoDir,
+        slots: [{ name: "neon", harness: "claude" }],
+      });
+      const neon = sessions[0]!;
+      const brief11k = makeParagraphBrief(11_500, "failcont");
+      const w = await daemon.spawnWork({
+        callerSessionId: neon.id,
+        title: "Keep root on continuation failure",
+        brief: brief11k,
+      });
+
+      expect(w.helperThreadId).toMatch(/^msg_/);
+      expect(w.helperThreadId).not.toMatch(/^local_/);
+      expect(board.getThreadReplies(w.helperThreadId!)).toHaveLength(0);
+    });
+
+    it("work.send with 11,000+ char follow-up and completeWork with 11,000+ char summary chunk cleanly under 10,000 chars with zero duplicate passes on re-poll", async () => {
+      const repoDir = makeTempGitRepo();
+      const hq2Home = mkdtempSync(join(tmpdir(), "hq2-board-limit-send-complete-"));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+      const board = new InMemoryBoard();
+      const sp = createFakeClaudeSpawner();
+      const daemon = createTestDaemon({
+        hq2Home,
+        spawnProcess: sp.spawnProcess,
+        boardRouter: board.createRouter(),
+      });
+      await daemon.start({ listenSocket: false });
+
+      const { team, sessions } = await daemon.createTeam({
+        name: "limit-send",
+        cwd: repoDir,
+        slots: [
+          { name: "neon", harness: "claude" },
+          { name: "astra", harness: "claude" },
+        ],
+      });
+      const neon = sessions.find((s) => s.name === "neon")!;
+      const astra = sessions.find((s) => s.name === "astra")!;
+
+      const issueRoot = board.seed({
+        channel: team.boardChannel,
+        text: "Track long work.send and completeWork replies",
+        by: { handle: "meir" },
+      });
+      neon.status = "working";
+      neon.activeBoardThreadId = issueRoot.id;
+      neon.activeBoardThreadIds = [issueRoot.id];
+      neon.activeBoardChannel = team.boardChannel;
+
+      const w = await daemon.spawnWork({
+        callerSessionId: neon.id,
+        title: "Long reply test",
+        brief: "Short initial brief",
+      });
+      expect(w.helperThreadId).toMatch(/^msg_/);
+
+      // Complete pass 1 with a short summary so helper moves to `review`
+      await waitFor(() => sp.spawned.some((s) => s.env.HQ2_SESSION_ID === w.sessionId));
+      const helperProc = sp.spawned.find((s) => s.env.HQ2_SESSION_ID === w.sessionId)!.proc;
+      helperProc.emitStdout({ type: "system", subtype: "init", session_id: "claude-helper-limit" });
+      helperProc.emitStdout({
+        type: "assistant",
+        message: { content: [{ type: "text", text: "Pass 1 done." }] },
+      });
+      helperProc.emitStdout({ type: "result", subtype: "success", is_error: false });
+      await waitFor(
+        () =>
+          Boolean(
+            daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passes?.[1]
+              ?.resultPostedAt,
+          ),
+      );
+
+      // Send an 11,500+ char follow-up from Astra (put an explicit @hq2/<workId> mention near the end
+      // so chunk 2 would trigger a duplicate pass if asProfile were not "hq2" or id not recorded!)
+      const longFollowUp = `${makeParagraphBrief(11_500, "send2")}\n@hq2/${w.workId} final marker line`;
+      expect(longFollowUp.length).toBeGreaterThan(11_000);
+      const repliesBeforeSend2 = board.getThreadReplies(w.helperThreadId!).length;
+
+      const sendRes = await daemon.sendToWork({
+        callerSessionId: astra.id,
+        workId: w.workId,
+        message: longFollowUp,
+      });
+      expect(sendRes.state).toBe("running");
+
+      const send2Replies = board.getThreadReplies(w.helperThreadId!).slice(repliesBeforeSend2);
+      expect(send2Replies.length).toBeGreaterThanOrEqual(2);
+      for (let i = 0; i < send2Replies.length; i++) {
+        const r = send2Replies[i]!;
+        expect(r.text.length).toBeLessThanOrEqual(10_000);
+        expect(r.text).toContain(`(part ${i + 1}/${send2Replies.length})`);
+      }
+      expect(send2Replies[0]!.by?.profile).toBe(astra.boardProfile);
+      for (const cont of send2Replies.slice(1)) {
+        expect(cont.by?.profile).toBe("hq2");
+      }
+
+      const workAfterSend2 = daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!;
+      for (const r of send2Replies) {
+        expect(workAfterSend2.acceptedBoardMessageIds).toContain(r.id);
+      }
+
+      // Now complete pass 2 with a large diff stat + 11,500+ char assistant output so
+      // `completeWork`'s full pass report (`passRecord.resultMessage`) exceeds 10,000 chars!
+      const diffDir = join(w.worktreePath, "generated-wide-diff-files-for-board-chunking-test");
+      mkdirSync(diffDir, { recursive: true });
+      for (let f = 0; f < 160; f++) {
+        writeFileSync(
+          join(diffDir, `module-${String(f).padStart(3, "0")}-with-long-descriptive-filename.ts`),
+          `export const v${f} = ${f};\n`,
+          "utf8",
+        );
+      }
+      execFileSync("git", ["add", "."], { cwd: w.worktreePath, stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "add wide diff"], { cwd: w.worktreePath, stdio: "ignore" });
+
+      const repliesBeforeComplete2 = board.getThreadReplies(w.helperThreadId!).length;
+      const longSummary = makeParagraphBrief(11_500, "summary2");
+      expect(longSummary.length).toBeGreaterThan(11_000);
+
+      helperProc.emitStdout({
+        type: "assistant",
+        message: { content: [{ type: "text", text: longSummary }] },
+      });
+      helperProc.emitStdout({ type: "result", subtype: "success", is_error: false });
+      await waitFor(
+        () =>
+          Boolean(
+            daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passes?.[2]
+              ?.resultPostedAt,
+          ),
+      );
+
+      const complete2Replies = board.getThreadReplies(w.helperThreadId!).slice(repliesBeforeComplete2);
+      expect(complete2Replies.length).toBeGreaterThanOrEqual(2);
+      for (let i = 0; i < complete2Replies.length; i++) {
+        const r = complete2Replies[i]!;
+        expect(r.text.length).toBeLessThanOrEqual(10_000);
+        expect(r.by?.profile).toBe("hq2");
+        expect(r.text).toContain(`(part ${i + 1}/${complete2Replies.length})`);
+      }
+      expect(complete2Replies[0]!.text).toContain(`[Work result: ${w.workId}`);
+      expect(complete2Replies.at(-1)!.text).toContain("Summary:");
+
+      const workAfterComplete2 = daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)!.work!;
+      expect(workAfterComplete2.passes?.[2]?.resultPostedAt).toBeTruthy();
+
+      // Polling EVERY reply (pass 2 send chunks + pass 2 completion chunks) while helper is idle (`review`)
+      // MUST trigger ZERO duplicate passes!
+      await daemon.handleHelperThreadMessages([...send2Replies, ...complete2Replies]);
+      expect(daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.passSeq).toBe(2);
+      expect(daemon.getSnapshot().sessions.find((s) => s.id === w.sessionId)?.work?.state).toBe("review");
+
+      // Also verify postIssueThreadNote safely chunks an >10,000-char note
+      const longIssueNote = makeParagraphBrief(11_500, "issuenote");
+      const issueRepliesBefore = board.getThreadReplies(issueRoot.id).length;
+      const internalDaemon = daemon as unknown as {
+        postIssueThreadNote: (
+          issueThreadId: string,
+          text: string,
+          options?: { idempotencyKey?: string; labels?: Record<string, string> },
+        ) => Promise<BoardMessage | null>;
+      };
+      const firstIssueNote = await internalDaemon.postIssueThreadNote(issueRoot.id, longIssueNote, {
+        idempotencyKey: "test:issue-note-long",
+      });
+      expect(firstIssueNote?.id).toMatch(/^msg_/);
+      const issueNoteReplies = board.getThreadReplies(issueRoot.id).slice(issueRepliesBefore);
+      expect(issueNoteReplies.length).toBeGreaterThanOrEqual(2);
+      for (const r of issueNoteReplies) {
+        expect(r.text.length).toBeLessThanOrEqual(10_000);
+        expect(r.by?.profile).toBe("hq2");
+      }
+      expect(issueNoteReplies.at(-1)!.text).toContain(longIssueNote.split("\n").at(-1)!);
     });
   });
 });
