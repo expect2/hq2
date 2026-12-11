@@ -15,6 +15,7 @@ import type { PluginCliContribution } from "../shared/plugin-protocol.js";
 import { loadPluginLockfile, readPluginManifest } from "./plugins/installer.js";
 
 export const HARNESS_SKILL_ROOT_NAMES = [".claude", ".codex", ".grok"] as const;
+export const HQ2_MANAGED_SKILL_MARKER = ".hq2-managed-skill";
 
 export interface InstallHq2SkillOptions {
   homeDir?: string;
@@ -303,19 +304,60 @@ function getHarnessSkillRoots(home: string): string[] {
   return HARNESS_SKILL_ROOT_NAMES.map((name) => join(home, name));
 }
 
+function writeManagedSkillMarker(skillDir: string): void {
+  writeFileSync(join(skillDir, HQ2_MANAGED_SKILL_MARKER), "managed-by=hq2\n", "utf8");
+}
+
+function getEffectiveHq2HomeForSkills(options?: {
+  homeDir?: string;
+  hq2Home?: string;
+}): string | undefined {
+  if (options?.hq2Home) return options.hq2Home;
+  if (options?.homeDir) return join(options.homeDir, ".hq2");
+  return undefined;
+}
+
+function getLockedPluginSkillNames(hq2Home?: string): Set<string> {
+  const names = new Set<string>();
+  try {
+    const lock = loadPluginLockfile(hq2Home);
+    for (const entry of Object.values(lock.plugins)) {
+      if (entry.id) {
+        names.add(`hq2-${entry.id}`);
+      }
+    }
+  } catch {
+    // Missing or unreadable lockfile -> no legacy plugin names
+  }
+  return names;
+}
+
+function isManagedPluginSkillDir(
+  dirPath: string,
+  name: string,
+  lockedPluginSkillNames: Set<string>,
+): boolean {
+  if (!name.startsWith("hq2-")) return false;
+  if (existsSync(join(dirPath, HQ2_MANAGED_SKILL_MARKER))) return true;
+  if (lockedPluginSkillNames.has(name)) return true;
+  return false;
+}
+
 /**
  * Safely and idempotently links the already-installed `~/.agents/skills/hq2`
- * (and any `~/.agents/skills/hq2-*` plugin skill dirs) into every harness
+ * (and any hq2-managed `~/.agents/skills/hq2-*` plugin skill dirs) into every harness
  * config directory (`~/.claude`, `~/.codex`, `~/.grok`) that currently exists.
  * Can be called later by `hq2d` if a user installs a harness after `hq2`.
  */
 export function ensureHarnessSkillLinks(options?: {
   homeDir?: string;
+  hq2Home?: string;
 }): EnsureHarnessSkillLinksResult {
   const home = options?.homeDir ?? getEffectiveHomeDir();
   const agentsSkillsRoot = join(home, ".agents", "skills");
   const primaryDir = join(agentsSkillsRoot, "hq2");
   const harnessRoots = getHarnessSkillRoots(home);
+  const lockedPluginSkillNames = getLockedPluginSkillNames(getEffectiveHq2HomeForSkills(options));
 
   const linkedPaths: string[] = [];
   const skippedHarnessRoots: string[] = [];
@@ -333,7 +375,11 @@ export function ensureHarnessSkillLinks(options?: {
       .filter((name) => name.startsWith("hq2-"))
       .sort()
       .map((name) => ({ name, dir: join(agentsSkillsRoot, name) }))
-      .filter((entry) => existsSync(join(entry.dir, "SKILL.md")));
+      .filter(
+        (entry) =>
+          existsSync(join(entry.dir, "SKILL.md")) &&
+          isManagedPluginSkillDir(entry.dir, entry.name, lockedPluginSkillNames),
+      );
   } catch {
     pluginSkillDirs = [];
   }
@@ -362,7 +408,8 @@ export function ensureHarnessSkillLinks(options?: {
  */
 export function ensureHq2AgentSkills(options?: InstallHq2SkillOptions): InstallHq2SkillResult {
   const home = options?.homeDir ?? getEffectiveHomeDir();
-  const { cliContributions, pluginSkills } = collectEnabledPluginsForSkill(options?.hq2Home);
+  const effectiveHq2Home = getEffectiveHq2HomeForSkills(options);
+  const { cliContributions, pluginSkills } = collectEnabledPluginsForSkill(effectiveHq2Home);
   const markdown = buildHq2SkillMarkdown(cliContributions);
 
   if (options?.targetDir) {
@@ -383,6 +430,7 @@ export function ensureHq2AgentSkills(options?: InstallHq2SkillOptions): InstallH
     mkdirSync(claudeDir, { recursive: true });
     const primarySkillPath = join(claudeDir, "SKILL.md");
     writeFileSync(primarySkillPath, markdown, "utf8");
+    writeManagedSkillMarker(claudeDir);
     return {
       primarySkillPath,
       linkedPaths: [],
@@ -396,6 +444,7 @@ export function ensureHq2AgentSkills(options?: InstallHq2SkillOptions): InstallH
   mkdirSync(primaryDir, { recursive: true });
   const primarySkillPath = join(primaryDir, "SKILL.md");
   writeFileSync(primarySkillPath, markdown, "utf8");
+  writeManagedSkillMarker(primaryDir);
 
   const pluginSkillPaths: string[] = [];
   for (const ps of pluginSkills) {
@@ -405,41 +454,59 @@ export function ensureHq2AgentSkills(options?: InstallHq2SkillOptions): InstallH
       mkdirSync(dstDir, { recursive: true });
       const dstFile = join(dstDir, "SKILL.md");
       writeFileSync(dstFile, readFileSync(ps.skillPath, "utf8"), "utf8");
+      writeManagedSkillMarker(dstDir);
       pluginSkillPaths.push(dstFile);
     } catch {
       // Ignore individual plugin skill errors
     }
   }
 
-  const { linkedPaths, skippedHarnessRoots } = ensureHarnessSkillLinks({ homeDir: home });
+  const { linkedPaths, skippedHarnessRoots } = ensureHarnessSkillLinks({
+    homeDir: home,
+    hq2Home: effectiveHq2Home,
+  });
 
   return { primarySkillPath, linkedPaths, skippedHarnessRoots, pluginSkillPaths };
 }
 
-function isHq2OwnedSkillPath(targetPath: string, agentsSkillsRoot: string): boolean {
+function isHq2OwnedHarnessSkillPath(
+  targetPath: string,
+  name: string,
+  agentsSkillsRoot: string,
+  ownedAgentSkillNames: Set<string>,
+): boolean {
   try {
     const st = lstatSync(targetPath);
     if (st.isSymbolicLink()) {
       const rawTarget = readlinkSync(targetPath);
       const resolvedTarget = resolve(dirname(targetPath), rawTarget);
       const resolvedRoot = resolve(agentsSkillsRoot);
-      if (
-        resolvedTarget === join(resolvedRoot, "hq2") ||
-        resolvedTarget.startsWith(`${join(resolvedRoot, "hq2-")}`)
-      ) {
-        return true;
+      if (name === "hq2") {
+        if (
+          resolvedTarget === join(resolvedRoot, "hq2") ||
+          rawTarget.endsWith("/hq2") ||
+          rawTarget.endsWith("\\hq2") ||
+          rawTarget === "hq2"
+        ) {
+          return true;
+        }
+        return false;
       }
-      // Also allow broken/relative symlink whose basename is hq2 or hq2-*
-      if (rawTarget.endsWith("/hq2") || rawTarget.endsWith("\\hq2") || rawTarget === "hq2") {
+      if (ownedAgentSkillNames.has(name) && resolvedTarget === join(resolvedRoot, name)) {
         return true;
       }
       return false;
     }
     if (st.isDirectory()) {
-      const skillFile = join(targetPath, "SKILL.md");
-      if (existsSync(skillFile)) {
-        const content = readFileSync(skillFile, "utf8");
-        return /^name:\s*hq2\b/m.test(content);
+      if (existsSync(join(targetPath, HQ2_MANAGED_SKILL_MARKER))) {
+        return true;
+      }
+      if (name === "hq2") {
+        const skillFile = join(targetPath, "SKILL.md");
+        if (existsSync(skillFile)) {
+          const content = readFileSync(skillFile, "utf8");
+          return /^name:\s*hq2\b/m.test(content);
+        }
       }
     }
   } catch {
@@ -450,15 +517,37 @@ function isHq2OwnedSkillPath(targetPath: string, agentsSkillsRoot: string): bool
 
 /**
  * Removes the installed `hq2` skill directory (`~/.agents/skills/hq2`),
- * hq2 plugin skill copies (`~/.agents/skills/hq2-*`), and corresponding
- * harness skill symlinks (`~/.claude/skills/hq2`, `~/.codex/skills/hq2`, `~/.grok/skills/hq2`).
+ * hq2-managed plugin skill copies (`~/.agents/skills/hq2-*` with `.hq2-managed-skill`
+ * marker or matching an installed plugin in `plugins/lock.json`), and their
+ * harness skill symlinks (`~/.claude/skills`, `~/.codex/skills`, `~/.grok/skills`).
+ * Independently authored user skills (e.g. `~/.agents/skills/hq2-team-notes`) are preserved.
  */
 export function uninstallHq2Skill(options?: {
   homeDir?: string;
+  hq2Home?: string;
 }): UninstallHq2SkillResult {
   const home = options?.homeDir ?? getEffectiveHomeDir();
+  const effectiveHq2Home = getEffectiveHq2HomeForSkills(options);
   const agentsSkillsRoot = join(home, ".agents", "skills");
+  const lockedPluginSkillNames = getLockedPluginSkillNames(effectiveHq2Home);
   const removedPaths: string[] = [];
+
+  const ownedPluginSkillNames = new Set<string>(lockedPluginSkillNames);
+  if (existsSync(agentsSkillsRoot)) {
+    try {
+      for (const name of readdirSync(agentsSkillsRoot)) {
+        if (!name.startsWith("hq2-")) continue;
+        const candidate = join(agentsSkillsRoot, name);
+        if (isManagedPluginSkillDir(candidate, name, lockedPluginSkillNames)) {
+          ownedPluginSkillNames.add(name);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const ownedAgentSkillNames = new Set<string>(["hq2", ...ownedPluginSkillNames]);
 
   for (const hRoot of getHarnessSkillRoots(home)) {
     const skillsDir = join(hRoot, "skills");
@@ -470,9 +559,9 @@ export function uninstallHq2Skill(options?: {
       continue;
     }
     for (const name of entries) {
-      if (name !== "hq2" && !name.startsWith("hq2-")) continue;
+      if (name !== "hq2" && !ownedPluginSkillNames.has(name)) continue;
       const candidate = join(skillsDir, name);
-      if (isHq2OwnedSkillPath(candidate, agentsSkillsRoot)) {
+      if (isHq2OwnedHarnessSkillPath(candidate, name, agentsSkillsRoot, ownedAgentSkillNames)) {
         rmSync(candidate, { recursive: true, force: true });
         removedPaths.push(candidate);
       }
@@ -488,10 +577,12 @@ export function uninstallHq2Skill(options?: {
   if (existsSync(agentsSkillsRoot)) {
     try {
       for (const name of readdirSync(agentsSkillsRoot)) {
-        if (!name.startsWith("hq2-")) continue;
+        if (!ownedPluginSkillNames.has(name)) continue;
         const candidate = join(agentsSkillsRoot, name);
-        rmSync(candidate, { recursive: true, force: true });
-        removedPaths.push(candidate);
+        if (isManagedPluginSkillDir(candidate, name, lockedPluginSkillNames)) {
+          rmSync(candidate, { recursive: true, force: true });
+          removedPaths.push(candidate);
+        }
       }
     } catch {
       // ignore

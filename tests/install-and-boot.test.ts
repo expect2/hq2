@@ -23,6 +23,7 @@ import {
 import {
   type BootExecFile,
   checkLinuxLingerStatus,
+  detectVerifiedRunningDaemon,
   installBootPersistence,
   MACOS_LAUNCH_AGENT_LABEL,
   renderLaunchdPlist,
@@ -32,6 +33,7 @@ import {
 import {
   ensureHarnessSkillLinks,
   ensureHq2AgentSkills,
+  HQ2_MANAGED_SKILL_MARKER,
   uninstallHq2Skill,
 } from "../src/daemon/skill-install.js";
 import { buildUserPathEnv, ensureStandardUserPath } from "../src/shared/paths.js";
@@ -530,6 +532,59 @@ while true; do sleep 0.1; done
     expect(darwinRes.unmanagedDaemonWarning).toContain("88888");
     expect(darwinRes.unmanagedDaemonWarning).toContain("restart");
   });
+
+  it("Fable #30: ignores a stale recycled non-hq2d PID in hq2d.pid, unlinks it, and proceeds with boot install", async () => {
+    const tmp = makeTempDir("hq2-stale-pid-");
+    const homeDir = join(tmp, "home");
+    const hq2Home = join(homeDir, ".hq2");
+    mkdirSync(hq2Home, { recursive: true });
+    const pidPath = join(hq2Home, "hq2d.pid");
+
+    // Spawn a real unrelated live process whose PID gets written into hq2d.pid
+    const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      stdio: "ignore",
+    });
+    cleanups.push(() => {
+      try {
+        unrelated.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    });
+    writeFileSync(pidPath, `${unrelated.pid}\n`, "utf8");
+
+    // 1. Recycled non-hq2d PID -> unlinked as stale; LaunchAgent install activates cleanly
+    const darwinCalls: string[] = [];
+    const darwinRes = await installBootPersistence({
+      hq2Bin: join(homeDir, ".local", "bin", "hq2"),
+      hq2Home,
+      homeDir,
+      platform: "darwin",
+      uid: 501,
+      execFile: async (file, args) => {
+        darwinCalls.push(`${file} ${args.join(" ")}`);
+        if (file === "launchctl" && args[0] === "print") throw new Error("not loaded");
+        if (file === "ps") return { stdout: "/bin/sleep 3600\n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+    });
+    expect(darwinRes.activated).toBe(true);
+    expect(darwinRes.unmanagedDaemonWarning).toBeUndefined();
+    expect(existsSync(pidPath)).toBe(false);
+    expect(darwinCalls.some((c) => c.startsWith("launchctl load -w "))).toBe(true);
+
+    // 2. Live PID whose ps command matches hq2d -> recognized as unmanaged running daemon
+    writeFileSync(pidPath, `${unrelated.pid}\n`, "utf8");
+    const verified = await detectVerifiedRunningDaemon({
+      hq2Home,
+      execFile: async (file) => {
+        if (file === "ps") return { stdout: "bun /Users/dev/.hq2/app/dist/hq2d.mjs\n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+    });
+    expect(verified).toEqual({ pid: unrelated.pid, alive: true });
+    expect(existsSync(pidPath)).toBe(true);
+  });
 });
 
 describe("F9 & F6: Skill linking clarity, ensureHarnessSkillLinks, and hq2 uninstall", () => {
@@ -565,6 +620,80 @@ describe("F9 & F6: Skill linking clarity, ensureHarnessSkillLinks, and hq2 unins
     expect(removed.removedPaths).toContain(join(homeDir, ".codex", "skills", "hq2"));
     expect(existsSync(join(homeDir, ".agents", "skills", "hq2"))).toBe(false);
     expect(existsSync(unrelated)).toBe(true);
+  });
+
+  it("preserves user-authored hq2-* skills across link/uninstall while removing marker-owned and legacy lockfile plugin skills", () => {
+    const tmp = makeTempDir("hq2-skill-ownership-");
+    const homeDir = join(tmp, "home");
+    const hq2Home = join(homeDir, ".hq2");
+    const agentsRoot = join(homeDir, ".agents", "skills");
+    mkdirSync(join(homeDir, ".claude"), { recursive: true });
+    mkdirSync(join(hq2Home, "plugins"), { recursive: true });
+
+    // Primary hq2 skill (written by ensureHq2AgentSkills with marker)
+    ensureHq2AgentSkills({ homeDir, hq2Home });
+    expect(existsSync(join(agentsRoot, "hq2", HQ2_MANAGED_SKILL_MARKER))).toBe(true);
+
+    // Independently authored user skill prefixed with hq2- (NO marker, NOT in lock.json)
+    const userSkillDir = join(agentsRoot, "hq2-team-notes");
+    mkdirSync(userSkillDir, { recursive: true });
+    writeFileSync(
+      join(userSkillDir, "SKILL.md"),
+      "---\nname: team-notes\n---\nUser notes created separately.\n",
+      "utf8",
+    );
+
+    // Marker-owned hq2 plugin skill
+    const markedPluginDir = join(agentsRoot, "hq2-marked-plugin");
+    mkdirSync(markedPluginDir, { recursive: true });
+    writeFileSync(join(markedPluginDir, "SKILL.md"), "---\nname: hq2-marked-plugin\n---\n", "utf8");
+    writeFileSync(join(markedPluginDir, HQ2_MANAGED_SKILL_MARKER), "managed-by=hq2\n", "utf8");
+
+    // Legacy installed plugin skill (NO marker, present in ~/.hq2/plugins/lock.json)
+    const legacyPluginDir = join(agentsRoot, "hq2-legacy-plugin");
+    mkdirSync(legacyPluginDir, { recursive: true });
+    writeFileSync(join(legacyPluginDir, "SKILL.md"), "---\nname: hq2-legacy-plugin\n---\n", "utf8");
+    writeFileSync(
+      join(hq2Home, "plugins", "lock.json"),
+      JSON.stringify(
+        {
+          version: 1,
+          plugins: {
+            "legacy-plugin": {
+              id: "legacy-plugin",
+              version: "0.1.0",
+              source: "local",
+              installDir: join(tmp, "legacy-plugin"),
+              enabled: true,
+              approvedPermissions: [],
+              installedAt: "2026-01-01T00:00:00Z",
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    // ensureHarnessSkillLinks links managed + locked plugin skills, NEVER user-authored hq2-team-notes
+    ensureHarnessSkillLinks({ homeDir, hq2Home });
+    expect(existsSync(join(homeDir, ".claude", "skills", "hq2-marked-plugin"))).toBe(true);
+    expect(existsSync(join(homeDir, ".claude", "skills", "hq2-legacy-plugin"))).toBe(true);
+    expect(existsSync(join(homeDir, ".claude", "skills", "hq2-team-notes"))).toBe(false);
+
+    // User manually linked their own hq2-team-notes into ~/.claude/skills — uninstall must preserve both
+    symlinkSync(userSkillDir, join(homeDir, ".claude", "skills", "hq2-team-notes"));
+
+    const res = uninstallHq2Skill({ homeDir, hq2Home });
+    expect(existsSync(join(agentsRoot, "hq2"))).toBe(false);
+    expect(existsSync(markedPluginDir)).toBe(false);
+    expect(existsSync(legacyPluginDir)).toBe(false);
+    expect(existsSync(join(homeDir, ".claude", "skills", "hq2-marked-plugin"))).toBe(false);
+    expect(existsSync(join(homeDir, ".claude", "skills", "hq2-legacy-plugin"))).toBe(false);
+    expect(existsSync(join(userSkillDir, "SKILL.md"))).toBe(true);
+    expect(lstatSync(join(homeDir, ".claude", "skills", "hq2-team-notes")).isSymbolicLink()).toBe(true);
+    expect(res.removedPaths).not.toContain(userSkillDir);
   });
 
   it("hq2 uninstall keeps ~/.hq2 by default, removes boot unit/symlink/skills, and --purge deletes ~/.hq2 safely", async () => {
@@ -789,6 +918,10 @@ exit 0
     writeExecutable(stubBin + "/git", "#!/bin/sh\nexit 0\n");
     writeExecutable(stubBin + "/tmux", "#!/bin/sh\nexit 0\n");
     writeExecutable(
+      stubBin + "/ps",
+      '#!/bin/sh\necho "${FAKE_PS_CMD:-/bin/sleep 3600}"\n',
+    );
+    writeExecutable(
       stubBin + "/bun",
       '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "1.4.4"; fi\nexit 0\n',
     );
@@ -867,15 +1000,23 @@ exit 0
     expect(failRun.stderr).toContain("internal install-boot failed (exit 3)");
     expect(failRun.stdout).toContain("2 warning(s)");
 
-    // 4. F10: HQ2_SKIP_BOOT=1 warns when an unmanaged hq2d PID is alive
+    // 4. F10 & Fable #30: HQ2_SKIP_BOOT=1 ignores stale recycled non-hq2d PIDs, warns for real hq2d
     const hq2Home = join(macHome, ".hq2");
     mkdirSync(hq2Home, { recursive: true });
     writeFileSync(join(hq2Home, "hq2d.pid"), `${process.pid}\n`, "utf8");
-    const skipBootRun = runMac({ HQ2_SKIP_BOOT: "1" });
-    expect(skipBootRun.status).toBe(0);
-    expect(skipBootRun.stderr).toContain("[hq2] warning:");
-    expect(skipBootRun.stderr).toContain("HQ2_SKIP_BOOT=1");
-    expect(skipBootRun.stderr).toContain(String(process.pid));
+
+    const stalePidRun = runMac({ HQ2_SKIP_BOOT: "1", FAKE_PS_CMD: "/bin/sleep 3600" });
+    expect(stalePidRun.status).toBe(0);
+    expect(stalePidRun.stderr).not.toContain("HQ2_SKIP_BOOT=1");
+
+    const liveHq2dRun = runMac({
+      HQ2_SKIP_BOOT: "1",
+      FAKE_PS_CMD: "bun /Users/dev/.hq2/app/dist/hq2d.mjs",
+    });
+    expect(liveHq2dRun.status).toBe(0);
+    expect(liveHq2dRun.stderr).toContain("[hq2] warning:");
+    expect(liveHq2dRun.stderr).toContain("HQ2_SKIP_BOOT=1");
+    expect(liveHq2dRun.stderr).toContain(String(process.pid));
   });
 
   it("HQ2_REF: clones/updates by commit SHA, branch, and tag, and upgrades cleanly from detached HEAD", () => {
@@ -971,5 +1112,33 @@ exit 0
     expect(r4.status).toBe(0);
     expect(git(["rev-parse", "HEAD"], installDir)).toBe(sha1);
     expect(readFileSync(join(installDir, "VERSION"), "utf8").trim()).toBe("v1");
+
+    // 5. Astra A94@1 #1: Nonexistent HQ2_REF fails non-zero WITHOUT touching checkout even when origin/main is ahead
+    const r5 = runInstall("misspelled-nonexistent-ref");
+    expect(r5.status).not.toBe(0);
+    expect(r5.stderr).toContain("misspelled-nonexistent-ref");
+    expect(git(["rev-parse", "HEAD"], installDir)).toBe(sha1);
+    expect(readFileSync(join(installDir, "VERSION"), "utf8").trim()).toBe("v1");
+
+    // 6. Fresh clone with nonexistent HQ2_REF also fails non-zero and leaves no broken checkout
+    const freshHome = join(tmp, "fresh-bad-ref-home");
+    mkdirSync(freshHome, { recursive: true });
+    const r6 = spawnSync("/bin/bash", [standaloneScript], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        HOME: freshHome,
+        HQ2_HOME: join(freshHome, ".hq2"),
+        HQ2_BIN_DIR: join(freshHome, ".local", "bin"),
+        PATH: `${stubBin}:${process.env.PATH ?? ""}`,
+        HQ2_REPO_URL: remoteRepo,
+        HQ2_SKIP_BOOT: "1",
+        HQ2_NO_MODIFY_PATH: "1",
+        HQ2_REF: "definitely-does-not-exist",
+      },
+    });
+    expect(r6.status).not.toBe(0);
+    expect(r6.stderr).toContain("definitely-does-not-exist");
+    expect(existsSync(join(freshHome, ".hq2", "app"))).toBe(false);
   });
 });

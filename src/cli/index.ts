@@ -5303,7 +5303,7 @@ export async function performUninstall(options?: UninstallOptions): Promise<Unin
     // binPath does not exist
   }
 
-  const skillRes = uninstallHq2Skill({ homeDir });
+  const skillRes = uninstallHq2Skill({ homeDir, hq2Home });
 
   let purgedHq2Home: string | undefined;
   let keptHq2Home: string | undefined;

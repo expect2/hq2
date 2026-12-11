@@ -8,12 +8,13 @@ import {
   getEffectiveHomeDir,
   getHq2Paths,
 } from "../shared/paths.js";
-import { inspectExistingDaemonPid } from "./client.js";
+import { Hq2Client, inspectExistingDaemonPid } from "./client.js";
 
 const execFileAsync = promisify(execFile);
 
 export const MACOS_LAUNCH_AGENT_LABEL = "dev.expect2.hq2d";
 export const LINUX_SYSTEMD_UNIT_NAME = "hq2d.service";
+export const HQ2_DAEMON_COMMAND_RE = /hq2d|hq2.*daemon|entry\.ts/;
 
 export type BootExecFile = (
   file: string,
@@ -56,7 +57,9 @@ export interface InstallBootPersistenceParams {
   lingerDir?: string;
   execFile?: BootExecFile;
   runtimeBinDir?: string;
-  detectRunningDaemon?: () => { pid: number | null; alive: boolean };
+  detectRunningDaemon?: () =>
+    | { pid: number | null; alive: boolean }
+    | Promise<{ pid: number | null; alive: boolean }>;
 }
 
 export function formatLinuxLingerWarning(username: string): string {
@@ -183,6 +186,72 @@ function formatUnmanagedDaemonWarning(pid: number | null): string {
   return `An unmanaged hq2d process${pidLabel} is already running; restart it (e.g. 'hq2 down && hq2') so it picks up the new build.`;
 }
 
+function tryUnlinkStalePid(pidPath: string): void {
+  try {
+    if (existsSync(pidPath)) {
+      unlinkSync(pidPath);
+    }
+  } catch {
+    // ignore unlink failure
+  }
+}
+
+/**
+ * Confirms whether an unmanaged `hq2d` is genuinely running for `hq2Home` via:
+ *  1) A live `hq2d` Unix socket handshake, OR
+ *  2) `ps -p <pid> -o command=` matching `hq2d` / `hq2 ... daemon` / `entry.ts`.
+ * If `hq2d.pid` points to a recycled unrelated process (or dead PID), unlinks the
+ * stale pidfile and returns `{ pid: null, alive: false }`.
+ */
+export async function detectVerifiedRunningDaemon(options: {
+  hq2Home: string;
+  execFile?: BootExecFile;
+}): Promise<{ pid: number | null; alive: boolean }> {
+  const paths = getHq2Paths(options.hq2Home);
+  const exec = options.execFile ?? defaultExecFile;
+  const pidInfo = inspectExistingDaemonPid(paths.pidPath);
+
+  if (existsSync(paths.socketPath)) {
+    const client = new Hq2Client({
+      hq2Home: paths.home,
+      autoStart: false,
+      connectTimeoutMs: 500,
+    });
+    try {
+      await client.connect();
+      return { pid: pidInfo.pid, alive: true };
+    } catch {
+      // Socket did not complete an hq2d handshake; fall through to PID verification
+    } finally {
+      client.close();
+    }
+  }
+
+  if (!pidInfo.alive || pidInfo.pid === null) {
+    if (existsSync(paths.pidPath)) {
+      tryUnlinkStalePid(paths.pidPath);
+    }
+    return { pid: null, alive: false };
+  }
+
+  try {
+    const psRes = await exec("ps", ["-p", String(pidInfo.pid), "-o", "command="]);
+    const cmd = psRes.stdout.trim();
+    if (HQ2_DAEMON_COMMAND_RE.test(cmd)) {
+      return { pid: pidInfo.pid, alive: true };
+    }
+    // Live PID belongs to an unrelated recycled process -> treat hq2d.pid as stale
+    tryUnlinkStalePid(paths.pidPath);
+    return { pid: null, alive: false };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "ENOENT") {
+      tryUnlinkStalePid(paths.pidPath);
+    }
+    return { pid: null, alive: false };
+  }
+}
+
 export async function installBootPersistence(
   params: InstallBootPersistenceParams,
 ): Promise<BootInstallResult> {
@@ -190,10 +259,10 @@ export async function installBootPersistence(
   const home = params.homeDir ?? getEffectiveHomeDir();
   const paths = getHq2Paths(params.hq2Home ?? join(home, ".hq2"));
   const exec = params.execFile ?? defaultExecFile;
-  const detectDaemon = () =>
+  const detectDaemon = async () =>
     params.detectRunningDaemon
-      ? params.detectRunningDaemon()
-      : inspectExistingDaemonPid(paths.pidPath);
+      ? await params.detectRunningDaemon()
+      : await detectVerifiedRunningDaemon({ hq2Home: paths.home, execFile: exec });
 
   if (platform === "darwin") {
     const plistPath = join(
@@ -274,7 +343,7 @@ export async function installBootPersistence(
       };
     }
 
-    const existing = detectDaemon();
+    const existing = await detectDaemon();
     if (existing.alive) {
       const warning = formatUnmanagedDaemonWarning(existing.pid);
       return {
@@ -351,7 +420,7 @@ export async function installBootPersistence(
         restarted = true;
         message = `Updated & restarted systemd user service (${unitPath})`;
       } else {
-        const existing = detectDaemon();
+        const existing = await detectDaemon();
         if (existing.alive) {
           await exec("systemctl", ["--user", "enable", LINUX_SYSTEMD_UNIT_NAME]);
           activated = false;
@@ -394,7 +463,7 @@ export async function installBootPersistence(
         message,
       };
     } catch {
-      const existing = detectDaemon();
+      const existing = await detectDaemon();
       const unmanagedDaemonWarning = existing.alive
         ? formatUnmanagedDaemonWarning(existing.pid)
         : undefined;

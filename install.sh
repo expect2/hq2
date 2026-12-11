@@ -154,18 +154,30 @@ else
       say "Updating $INSTALL_DIR to ref: $HQ2_REF"
       if git -C "$INSTALL_DIR" fetch --tags origin "+refs/heads/$HQ2_REF:refs/remotes/origin/$HQ2_REF" 2>/dev/null; then
         git -C "$INSTALL_DIR" checkout -B "$HQ2_REF" "refs/remotes/origin/$HQ2_REF"
+      elif git -C "$INSTALL_DIR" fetch origin "+refs/tags/$HQ2_REF:refs/tags/$HQ2_REF" 2>/dev/null \
+        && git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/tags/$HQ2_REF"; then
+        git -C "$INSTALL_DIR" checkout --detach "refs/tags/$HQ2_REF"
       else
-        if ! git -C "$INSTALL_DIR" fetch --tags origin "$HQ2_REF" 2>/dev/null; then
+        git -C "$INSTALL_DIR" fetch --depth 1 origin "$HQ2_REF" 2>/dev/null || true
+        if ! git -C "$INSTALL_DIR" rev-parse --verify --quiet "${HQ2_REF}^{commit}" >/dev/null; then
           if [ -f "$INSTALL_DIR/.git/shallow" ]; then
-            git -C "$INSTALL_DIR" fetch --unshallow --tags origin
+            git -C "$INSTALL_DIR" fetch --unshallow --tags origin "+refs/heads/*:refs/remotes/origin/*" 2>/dev/null \
+              || git -C "$INSTALL_DIR" fetch --unshallow --tags origin 2>/dev/null \
+              || true
           else
-            git -C "$INSTALL_DIR" fetch --tags origin
+            git -C "$INSTALL_DIR" fetch --tags origin "+refs/heads/*:refs/remotes/origin/*" 2>/dev/null \
+              || git -C "$INSTALL_DIR" fetch --tags origin 2>/dev/null \
+              || true
           fi
         fi
-        if git -C "$INSTALL_DIR" rev-parse --verify --quiet "${HQ2_REF}^{commit}" >/dev/null; then
+        if git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/remotes/origin/$HQ2_REF"; then
+          git -C "$INSTALL_DIR" checkout -B "$HQ2_REF" "refs/remotes/origin/$HQ2_REF"
+        elif git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/tags/$HQ2_REF"; then
+          git -C "$INSTALL_DIR" checkout --detach "refs/tags/$HQ2_REF"
+        elif git -C "$INSTALL_DIR" rev-parse --verify --quiet "${HQ2_REF}^{commit}" >/dev/null; then
           git -C "$INSTALL_DIR" checkout --detach "${HQ2_REF}^{commit}"
         else
-          git -C "$INSTALL_DIR" checkout --detach FETCH_HEAD
+          die "Ref '$HQ2_REF' not found in $REPO_URL (no matching branch, tag, or commit). Existing checkout in $INSTALL_DIR was left unchanged."
         fi
       fi
     else
@@ -199,7 +211,11 @@ else
       if ! git clone --depth 1 --branch "$HQ2_REF" "$REPO_URL" "$INSTALL_DIR" 2>/dev/null; then
         rm -rf "$INSTALL_DIR"
         git clone "$REPO_URL" "$INSTALL_DIR"
-        git -C "$INSTALL_DIR" checkout --detach "$HQ2_REF"
+        if ! git -C "$INSTALL_DIR" rev-parse --verify --quiet "${HQ2_REF}^{commit}" >/dev/null; then
+          rm -rf "$INSTALL_DIR"
+          die "Ref '$HQ2_REF' not found in $REPO_URL (no matching branch, tag, or commit)."
+        fi
+        git -C "$INSTALL_DIR" checkout --detach "${HQ2_REF}^{commit}"
       fi
     else
       git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
@@ -300,8 +316,11 @@ else
   if [ -f "$HQ2_HOME/hq2d.pid" ]; then
     RUNNING_PID="$(tr -d '[:space:]' < "$HQ2_HOME/hq2d.pid" 2>/dev/null || true)"
     if [ -n "$RUNNING_PID" ] && kill -0 "$RUNNING_PID" 2>/dev/null; then
-      warn "An unmanaged hq2d process (pid $RUNNING_PID) is already running and boot setup was skipped (HQ2_SKIP_BOOT=1). Restart it (e.g. 'hq2 down && hq2') so it picks up the new build."
-      INSTALL_WARNINGS=$((INSTALL_WARNINGS + 1))
+      RUNNING_CMD="$(ps -p "$RUNNING_PID" -o command= 2>/dev/null || true)"
+      if printf "%s" "$RUNNING_CMD" | grep -Eq 'hq2d|hq2.*daemon|entry\.ts'; then
+        warn "An unmanaged hq2d process (pid $RUNNING_PID) is already running and boot setup was skipped (HQ2_SKIP_BOOT=1). Restart it (e.g. 'hq2 down && hq2') so it picks up the new build."
+        INSTALL_WARNINGS=$((INSTALL_WARNINGS + 1))
+      fi
     fi
   fi
 fi
