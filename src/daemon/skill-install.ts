@@ -317,30 +317,50 @@ function getEffectiveHq2HomeForSkills(options?: {
   return undefined;
 }
 
-function getLockedPluginSkillNames(hq2Home?: string): Set<string> {
-  const names = new Set<string>();
+function getLockedPluginSkillSources(hq2Home?: string): Map<string, string> {
+  const sources = new Map<string, string>();
   try {
     const lock = loadPluginLockfile(hq2Home);
     for (const entry of Object.values(lock.plugins)) {
-      if (entry.id) {
-        names.add(`hq2-${entry.id}`);
+      if (!entry.id || !entry.installDir) continue;
+      try {
+        const manifest = readPluginManifest(entry.installDir);
+        const relSkill = manifest.skill ?? "./SKILL.md";
+        const fullSkill = resolve(entry.installDir, relSkill);
+        if (existsSync(fullSkill)) {
+          sources.set(`hq2-${manifest.id}`, fullSkill);
+        }
+      } catch {
+        // Ignore broken plugin manifests
       }
     }
   } catch {
-    // Missing or unreadable lockfile -> no legacy plugin names
+    // Missing or unreadable lockfile -> no legacy plugin skill sources
   }
-  return names;
+  return sources;
 }
 
 function isManagedPluginSkillDir(
   dirPath: string,
   name: string,
-  lockedPluginSkillNames: Set<string>,
+  lockedPluginSkillSources: Map<string, string>,
 ): boolean {
   if (!name.startsWith("hq2-")) return false;
   if (existsSync(join(dirPath, HQ2_MANAGED_SKILL_MARKER))) return true;
-  if (lockedPluginSkillNames.has(name)) return true;
-  return false;
+  // For unmarked legacy directories, only treat as hq2-owned if the installed plugin
+  // actually ships a skill file AND the installed SKILL.md content matches that plugin skill.
+  const pluginSkillPath = lockedPluginSkillSources.get(name);
+  if (!pluginSkillPath) return false;
+  const installedSkillPath = join(dirPath, "SKILL.md");
+  if (!existsSync(installedSkillPath)) return false;
+  try {
+    return (
+      readFileSync(installedSkillPath, "utf8").trim() ===
+      readFileSync(pluginSkillPath, "utf8").trim()
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -357,7 +377,9 @@ export function ensureHarnessSkillLinks(options?: {
   const agentsSkillsRoot = join(home, ".agents", "skills");
   const primaryDir = join(agentsSkillsRoot, "hq2");
   const harnessRoots = getHarnessSkillRoots(home);
-  const lockedPluginSkillNames = getLockedPluginSkillNames(getEffectiveHq2HomeForSkills(options));
+  const lockedPluginSkillSources = getLockedPluginSkillSources(
+    getEffectiveHq2HomeForSkills(options),
+  );
 
   const linkedPaths: string[] = [];
   const skippedHarnessRoots: string[] = [];
@@ -378,7 +400,7 @@ export function ensureHarnessSkillLinks(options?: {
       .filter(
         (entry) =>
           existsSync(join(entry.dir, "SKILL.md")) &&
-          isManagedPluginSkillDir(entry.dir, entry.name, lockedPluginSkillNames),
+          isManagedPluginSkillDir(entry.dir, entry.name, lockedPluginSkillSources),
       );
   } catch {
     pluginSkillDirs = [];
@@ -529,21 +551,28 @@ export function uninstallHq2Skill(options?: {
   const home = options?.homeDir ?? getEffectiveHomeDir();
   const effectiveHq2Home = getEffectiveHq2HomeForSkills(options);
   const agentsSkillsRoot = join(home, ".agents", "skills");
-  const lockedPluginSkillNames = getLockedPluginSkillNames(effectiveHq2Home);
+  const lockedPluginSkillSources = getLockedPluginSkillSources(effectiveHq2Home);
   const removedPaths: string[] = [];
 
-  const ownedPluginSkillNames = new Set<string>(lockedPluginSkillNames);
+  const ownedPluginSkillNames = new Set<string>();
   if (existsSync(agentsSkillsRoot)) {
     try {
       for (const name of readdirSync(agentsSkillsRoot)) {
         if (!name.startsWith("hq2-")) continue;
         const candidate = join(agentsSkillsRoot, name);
-        if (isManagedPluginSkillDir(candidate, name, lockedPluginSkillNames)) {
+        if (isManagedPluginSkillDir(candidate, name, lockedPluginSkillSources)) {
           ownedPluginSkillNames.add(name);
         }
       }
     } catch {
       // ignore
+    }
+  }
+  // Also allow cleaning broken harness symlinks for plugins that genuinely ship a skill
+  // when their ~/.agents/skills/hq2-<id> directory was already removed.
+  for (const name of lockedPluginSkillSources.keys()) {
+    if (!existsSync(join(agentsSkillsRoot, name))) {
+      ownedPluginSkillNames.add(name);
     }
   }
 
@@ -579,7 +608,7 @@ export function uninstallHq2Skill(options?: {
       for (const name of readdirSync(agentsSkillsRoot)) {
         if (!ownedPluginSkillNames.has(name)) continue;
         const candidate = join(agentsSkillsRoot, name);
-        if (isManagedPluginSkillDir(candidate, name, lockedPluginSkillNames)) {
+        if (isManagedPluginSkillDir(candidate, name, lockedPluginSkillSources)) {
           rmSync(candidate, { recursive: true, force: true });
           removedPaths.push(candidate);
         }

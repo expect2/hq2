@@ -157,28 +157,27 @@ else
       elif git -C "$INSTALL_DIR" fetch origin "+refs/tags/$HQ2_REF:refs/tags/$HQ2_REF" 2>/dev/null \
         && git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/tags/$HQ2_REF"; then
         git -C "$INSTALL_DIR" checkout --detach "refs/tags/$HQ2_REF"
-      else
+      elif printf "%s" "$HQ2_REF" | grep -Eq '^[0-9a-fA-F]{7,40}$'; then
         git -C "$INSTALL_DIR" fetch --depth 1 origin "$HQ2_REF" 2>/dev/null || true
         if ! git -C "$INSTALL_DIR" rev-parse --verify --quiet "${HQ2_REF}^{commit}" >/dev/null; then
           if [ -f "$INSTALL_DIR/.git/shallow" ]; then
-            git -C "$INSTALL_DIR" fetch --unshallow --tags origin "+refs/heads/*:refs/remotes/origin/*" 2>/dev/null \
-              || git -C "$INSTALL_DIR" fetch --unshallow --tags origin 2>/dev/null \
+            git -C "$INSTALL_DIR" fetch --prune --unshallow --tags origin "+refs/heads/*:refs/remotes/origin/*" 2>/dev/null \
+              || git -C "$INSTALL_DIR" fetch --prune --unshallow --tags origin 2>/dev/null \
               || true
           else
-            git -C "$INSTALL_DIR" fetch --tags origin "+refs/heads/*:refs/remotes/origin/*" 2>/dev/null \
-              || git -C "$INSTALL_DIR" fetch --tags origin 2>/dev/null \
+            git -C "$INSTALL_DIR" fetch --prune --tags origin "+refs/heads/*:refs/remotes/origin/*" 2>/dev/null \
+              || git -C "$INSTALL_DIR" fetch --prune --tags origin 2>/dev/null \
               || true
           fi
         fi
-        if git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/remotes/origin/$HQ2_REF"; then
-          git -C "$INSTALL_DIR" checkout -B "$HQ2_REF" "refs/remotes/origin/$HQ2_REF"
-        elif git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/tags/$HQ2_REF"; then
-          git -C "$INSTALL_DIR" checkout --detach "refs/tags/$HQ2_REF"
-        elif git -C "$INSTALL_DIR" rev-parse --verify --quiet "${HQ2_REF}^{commit}" >/dev/null; then
+        if git -C "$INSTALL_DIR" rev-parse --verify --quiet "${HQ2_REF}^{commit}" >/dev/null; then
           git -C "$INSTALL_DIR" checkout --detach "${HQ2_REF}^{commit}"
         else
-          die "Ref '$HQ2_REF' not found in $REPO_URL (no matching branch, tag, or commit). Existing checkout in $INSTALL_DIR was left unchanged."
+          die "Commit '$HQ2_REF' not found in $REPO_URL. Existing checkout in $INSTALL_DIR was left unchanged."
         fi
+      else
+        git -C "$INSTALL_DIR" remote prune origin >/dev/null 2>&1 || true
+        die "Ref '$HQ2_REF' not found on remote $REPO_URL (no matching branch or tag). Existing checkout in $INSTALL_DIR was left unchanged."
       fi
     else
       CURRENT_BRANCH="$(git -C "$INSTALL_DIR" symbolic-ref --short -q HEAD || true)"
@@ -317,7 +316,8 @@ else
     RUNNING_PID="$(tr -d '[:space:]' < "$HQ2_HOME/hq2d.pid" 2>/dev/null || true)"
     if [ -n "$RUNNING_PID" ] && kill -0 "$RUNNING_PID" 2>/dev/null; then
       RUNNING_CMD="$(ps -p "$RUNNING_PID" -o command= 2>/dev/null || true)"
-      if printf "%s" "$RUNNING_CMD" | grep -Eq 'hq2d|(^|[[:space:]/])hq2(\.mjs)?[[:space:]]+daemon([[:space:]]|$)|daemon/entry\.ts'; then
+      HQ2D_CMD_RE='^([^[:space:]]*/)?hq2d([[:space:]]|$)|^([^[:space:]]*/)?(bun|node)[[:space:]]+(run[[:space:]]+)?([^[:space:]]*/)?hq2d\.mjs([[:space:]]|$)|^([^[:space:]]*/)?hq2d\.mjs([[:space:]]|$)|^(([^[:space:]]*/)?(bun|node)[[:space:]]+(run[[:space:]]+)?)?([^[:space:]]*/)?hq2(\.mjs)?[[:space:]]+daemon([[:space:]]|$)|^([^[:space:]]*/)?(bun|node)[[:space:]]+(run[[:space:]]+)?([^[:space:]]*/)?src/daemon/entry\.ts([[:space:]]|$)'
+      if printf "%s" "$RUNNING_CMD" | grep -Eq "$HQ2D_CMD_RE"; then
         warn "An unmanaged hq2d process (pid $RUNNING_PID) is already running and boot setup was skipped (HQ2_SKIP_BOOT=1). Restart it (e.g. 'hq2 down && hq2') so it picks up the new build."
         INSTALL_WARNINGS=$((INSTALL_WARNINGS + 1))
       fi

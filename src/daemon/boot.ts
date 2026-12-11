@@ -14,7 +14,8 @@ const execFileAsync = promisify(execFile);
 
 export const MACOS_LAUNCH_AGENT_LABEL = "dev.expect2.hq2d";
 export const LINUX_SYSTEMD_UNIT_NAME = "hq2d.service";
-export const HQ2_DAEMON_COMMAND_RE = /hq2d|\bhq2(\.mjs)?\s+daemon\b|daemon\/entry\.ts/;
+export const HQ2_DAEMON_COMMAND_RE =
+  /^(?:[^\s]*\/)?hq2d(?:\s|$)|^(?:[^\s]*\/)?(?:bun|node)\s+(?:run\s+)?(?:[^\s]*\/)?hq2d\.mjs(?:\s|$)|^(?:[^\s]*\/)?hq2d\.mjs(?:\s|$)|^(?:(?:[^\s]*\/)?(?:bun|node)\s+(?:run\s+)?)?(?:[^\s]*\/)?hq2(?:\.mjs)?\s+daemon(?:\s|$)|^(?:[^\s]*\/)?(?:bun|node)\s+(?:run\s+)?(?:[^\s]*\/)?src\/daemon\/entry\.ts(?:\s|$)/;
 
 export type BootExecFile = (
   file: string,

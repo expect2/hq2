@@ -587,9 +587,12 @@ while true; do sleep 0.1; done
     expect(existsSync(pidPath)).toBe(true);
   });
 
-  it("Fable #32: preserves hq2d.pid and fails safe on ps error or sandboxBlocked, and rejects non-daemon commands like vim hq2-daemon-notes.md", async () => {
+  it("Fable #32 & A94@2 #3: preserves hq2d.pid on ps error/sandboxBlocked and strictly classifies daemon commands", async () => {
     expect(HQ2_DAEMON_COMMAND_RE.test("vim hq2-daemon-notes.md")).toBe(false);
     expect(HQ2_DAEMON_COMMAND_RE.test("cat /tmp/entry.ts")).toBe(false);
+    expect(HQ2_DAEMON_COMMAND_RE.test("bun /opt/example-service/src/entry.ts")).toBe(false);
+    expect(HQ2_DAEMON_COMMAND_RE.test("tail -f /var/log/hq2d.log")).toBe(false);
+    expect(HQ2_DAEMON_COMMAND_RE.test("cat /repo/src/daemon/entry.ts")).toBe(false);
     expect(HQ2_DAEMON_COMMAND_RE.test("hq2d")).toBe(true);
     expect(HQ2_DAEMON_COMMAND_RE.test("bun /Users/dev/.hq2/app/dist/hq2d.mjs")).toBe(true);
     expect(HQ2_DAEMON_COMMAND_RE.test("/Users/dev/.local/bin/hq2 daemon")).toBe(true);
@@ -706,10 +709,48 @@ describe("F9 & F6: Skill linking clarity, ensureHarnessSkillLinks, and hq2 unins
     writeFileSync(join(markedPluginDir, "SKILL.md"), "---\nname: hq2-marked-plugin\n---\n", "utf8");
     writeFileSync(join(markedPluginDir, HQ2_MANAGED_SKILL_MARKER), "managed-by=hq2\n", "utf8");
 
-    // Legacy installed plugin skill (NO marker, present in ~/.hq2/plugins/lock.json)
+    // Legacy installed plugin skill (NO marker, plugin ships a matching SKILL.md)
+    const legacyInstallDir = join(tmp, "legacy-plugin");
+    mkdirSync(legacyInstallDir, { recursive: true });
+    const legacySkillContent = "---\nname: hq2-legacy-plugin\n---\n# Legacy Plugin Skill\n";
+    writeFileSync(
+      join(legacyInstallDir, "hq2-plugin.json"),
+      JSON.stringify({
+        id: "legacy-plugin",
+        name: "Legacy Plugin",
+        version: "0.1.0",
+        host: "daemon",
+        permissions: [],
+        skill: "./SKILL.md",
+      }),
+      "utf8",
+    );
+    writeFileSync(join(legacyInstallDir, "SKILL.md"), legacySkillContent, "utf8");
+
     const legacyPluginDir = join(agentsRoot, "hq2-legacy-plugin");
     mkdirSync(legacyPluginDir, { recursive: true });
-    writeFileSync(join(legacyPluginDir, "SKILL.md"), "---\nname: hq2-legacy-plugin\n---\n", "utf8");
+    writeFileSync(join(legacyPluginDir, "SKILL.md"), legacySkillContent, "utf8");
+
+    // A94@2 #1: Installed plugin that ships NO skill while user authored ~/.agents/skills/hq2-calendar/SKILL.md
+    const noSkillPluginInstallDir = join(tmp, "calendar-plugin");
+    mkdirSync(noSkillPluginInstallDir, { recursive: true });
+    writeFileSync(
+      join(noSkillPluginInstallDir, "hq2-plugin.json"),
+      JSON.stringify({
+        id: "calendar",
+        name: "Calendar",
+        version: "1.0.0",
+        host: "daemon",
+        permissions: [],
+        server: "./main.ts",
+      }),
+      "utf8",
+    );
+    writeFileSync(join(noSkillPluginInstallDir, "main.ts"), "export default () => {};\n", "utf8");
+    const userCalendarSkillDir = join(agentsRoot, "hq2-calendar");
+    mkdirSync(userCalendarSkillDir, { recursive: true });
+    writeFileSync(join(userCalendarSkillDir, "SKILL.md"), "# My own calendar notes\n", "utf8");
+
     writeFileSync(
       join(hq2Home, "plugins", "lock.json"),
       JSON.stringify(
@@ -720,7 +761,16 @@ describe("F9 & F6: Skill linking clarity, ensureHarnessSkillLinks, and hq2 unins
               id: "legacy-plugin",
               version: "0.1.0",
               source: "local",
-              installDir: join(tmp, "legacy-plugin"),
+              installDir: legacyInstallDir,
+              enabled: true,
+              approvedPermissions: [],
+              installedAt: "2026-01-01T00:00:00Z",
+            },
+            calendar: {
+              id: "calendar",
+              version: "1.0.0",
+              source: "local",
+              installDir: noSkillPluginInstallDir,
               enabled: true,
               approvedPermissions: [],
               installedAt: "2026-01-01T00:00:00Z",
@@ -733,14 +783,16 @@ describe("F9 & F6: Skill linking clarity, ensureHarnessSkillLinks, and hq2 unins
       "utf8",
     );
 
-    // ensureHarnessSkillLinks links managed + locked plugin skills, NEVER user-authored hq2-team-notes
+    // ensureHarnessSkillLinks links managed + matching legacy plugin skills, NEVER user-authored notes
     ensureHarnessSkillLinks({ homeDir, hq2Home });
     expect(existsSync(join(homeDir, ".claude", "skills", "hq2-marked-plugin"))).toBe(true);
     expect(existsSync(join(homeDir, ".claude", "skills", "hq2-legacy-plugin"))).toBe(true);
     expect(existsSync(join(homeDir, ".claude", "skills", "hq2-team-notes"))).toBe(false);
+    expect(existsSync(join(homeDir, ".claude", "skills", "hq2-calendar"))).toBe(false);
 
-    // User manually linked their own hq2-team-notes into ~/.claude/skills — uninstall must preserve both
+    // User manually linked their own skills into ~/.claude/skills — uninstall must preserve them
     symlinkSync(userSkillDir, join(homeDir, ".claude", "skills", "hq2-team-notes"));
+    symlinkSync(userCalendarSkillDir, join(homeDir, ".claude", "skills", "hq2-calendar"));
 
     const res = uninstallHq2Skill({ homeDir, hq2Home });
     expect(existsSync(join(agentsRoot, "hq2"))).toBe(false);
@@ -749,8 +801,13 @@ describe("F9 & F6: Skill linking clarity, ensureHarnessSkillLinks, and hq2 unins
     expect(existsSync(join(homeDir, ".claude", "skills", "hq2-marked-plugin"))).toBe(false);
     expect(existsSync(join(homeDir, ".claude", "skills", "hq2-legacy-plugin"))).toBe(false);
     expect(existsSync(join(userSkillDir, "SKILL.md"))).toBe(true);
+    expect(readFileSync(join(userCalendarSkillDir, "SKILL.md"), "utf8")).toBe(
+      "# My own calendar notes\n",
+    );
     expect(lstatSync(join(homeDir, ".claude", "skills", "hq2-team-notes")).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(homeDir, ".claude", "skills", "hq2-calendar")).isSymbolicLink()).toBe(true);
     expect(res.removedPaths).not.toContain(userSkillDir);
+    expect(res.removedPaths).not.toContain(userCalendarSkillDir);
   });
 
   it("hq2 uninstall keeps ~/.hq2 by default, removes boot unit/symlink/skills, and --purge deletes ~/.hq2 safely", async () => {
@@ -1062,9 +1119,16 @@ exit 0
     mkdirSync(hq2Home, { recursive: true });
     writeFileSync(join(hq2Home, "hq2d.pid"), `${process.pid}\n`, "utf8");
 
-    const stalePidRun = runMac({ HQ2_SKIP_BOOT: "1", FAKE_PS_CMD: "vim hq2-daemon-notes.md" });
+    const stalePidRun = runMac({ HQ2_SKIP_BOOT: "1", FAKE_PS_CMD: "tail -f /var/log/hq2d.log" });
     expect(stalePidRun.status).toBe(0);
     expect(stalePidRun.stderr).not.toContain("HQ2_SKIP_BOOT=1");
+
+    const staleServiceRun = runMac({
+      HQ2_SKIP_BOOT: "1",
+      FAKE_PS_CMD: "bun /opt/example-service/src/entry.ts",
+    });
+    expect(staleServiceRun.status).toBe(0);
+    expect(staleServiceRun.stderr).not.toContain("HQ2_SKIP_BOOT=1");
 
     const liveHq2dRun = runMac({
       HQ2_SKIP_BOOT: "1",
@@ -1174,6 +1238,13 @@ exit 0
     const r5 = runInstall("misspelled-nonexistent-ref");
     expect(r5.status).not.toBe(0);
     expect(r5.stderr).toContain("misspelled-nonexistent-ref");
+    expect(git(["rev-parse", "HEAD"], installDir)).toBe(sha1);
+    expect(readFileSync(join(installDir, "VERSION"), "utf8").trim()).toBe("v1");
+
+    // 5b. Astra A94@2 #2: Deleted remote branch (still cached locally from step 3!) MUST fail non-zero and preserve HEAD
+    git(["branch", "-D", "feat/test"]);
+    const rDeletedBranch = runInstall("feat/test");
+    expect(rDeletedBranch.status).not.toBe(0);
     expect(git(["rev-parse", "HEAD"], installDir)).toBe(sha1);
     expect(readFileSync(join(installDir, "VERSION"), "utf8").trim()).toBe("v1");
 
