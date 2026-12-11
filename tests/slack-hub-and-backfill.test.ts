@@ -3307,7 +3307,7 @@ describe("Part 2: On-Demand Pre-Link Thread Materialization & Bounded Backfill",
           sleep: async () => {},
           getConfig: () => liveCfg,
           saveConfig: async () => {
-            durableCfg = structuredClone(liveCfg);
+            durableCfg = liveCfg;
           },
         });
       };
@@ -3446,7 +3446,7 @@ describe("Part 2: On-Demand Pre-Link Thread Materialization & Bounded Backfill",
           sleep: async () => {},
           getConfig: () => liveCfg,
           saveConfig: async () => {
-            durableCfg = structuredClone(liveCfg);
+            durableCfg = liveCfg;
           },
         });
       };
@@ -3483,6 +3483,218 @@ describe("Part 2: On-Demand Pre-Link Thread Materialization & Bounded Backfill",
       const afterBinding = Object.values(durableCfg.threadBindings ?? {})[0]!;
       expect(afterBinding.deliveredThroughMessageId).toBe(`burst-${burstCount - 1}`);
       expect(afterBinding.deliveredAfterWatermarkIds).toBeUndefined();
+    }
+  });
+
+  it("never advances watermark from BoardRouter cached outage fallback, paginates hosted HTTP threads past 1,000 messages, and preserves verified prefix across transient later-page 503", async () => {
+    const { BoardRouter } = await import("../src/daemon/board-router.js");
+    const { SlackChannelBridge } = await import("../plugins/slack/src/bridge.js");
+
+    const uuid = "11111111-2222-3333-4444-555555555555";
+    const rootId = `msg_${uuid}_1`;
+    const makeHostedMsg = (seq: number, text: string) => ({
+      id: `msg_${uuid}_${seq}`,
+      channel: "hq/demo",
+      sequence: seq,
+      text,
+      createdAt: new Date(1_700_000_000_000 + seq * 1_000).toISOString(),
+      ...(seq > 1 ? { threadId: rootId, parentId: rootId } : {}),
+    });
+    type HostedMsg = ReturnType<typeof makeHostedMsg>;
+
+    const createRouterEndpoint = (
+      history: HostedMsg[],
+      transport: "http" | "cli",
+      opts?: { failPageCursorOnce?: string },
+    ) => {
+      let available = true;
+      let failCursorOnce = opts?.failPageCursorOnce;
+      const router = new BoardRouter({
+        useDirectHttp: transport === "http",
+        boardConfig: {
+          url: "https://api.vercel.com/v1/messageboard/boards/brd_11111111-1111-1111-1111-111111111111?teamId=team_test",
+        },
+        tokenProvider: () => "fixture-token",
+        runner: async (_cmd: string, args: string[]) => {
+          if (!available || transport === "http") throw new Error("Board unavailable");
+          const data = args.includes(rootId)
+            ? { message: history[0], replies: history.slice(1) }
+            : { threads: [{ message: history[0], last: history.at(-1), replies: history.length - 1 }] };
+          return { stdout: JSON.stringify(data), stderr: "" };
+        },
+        fetchImpl: (async (input: string | URL) => {
+          const url = new URL(String(input));
+          if (!available) return new Response("{}", { status: 503 });
+          if (url.pathname.endsWith("/channels")) {
+            return Response.json({ channels: [{ id: "C", name: "hq/demo" }] });
+          }
+          if (!url.pathname.endsWith("/messages")) {
+            return Response.json({ thread: { channelId: "C", messageCount: history.length } });
+          }
+          const cursorParam = url.searchParams.get("cursor");
+          if (failCursorOnce && cursorParam === failCursorOnce) {
+            failCursorOnce = undefined;
+            return new Response("{}", { status: 503 });
+          }
+          const limit = Number(url.searchParams.get("limit") ?? 100);
+          const after = Number(url.searchParams.get("after") ?? 0);
+          const cursor = Number(cursorParam ?? after);
+          if (url.searchParams.get("order") === "desc") {
+            return Response.json({ messages: [...history].reverse().slice(0, limit) });
+          }
+          const messages = history.slice(cursor, cursor + limit);
+          return Response.json({
+            messages,
+            cursor: cursor + messages.length < history.length ? String(cursor + messages.length) : null,
+          });
+        }) as unknown as typeof fetch,
+      });
+      return {
+        router,
+        setAvailable: (v: boolean) => {
+          available = v;
+        },
+      };
+    };
+
+    const createBridgeHarness = (
+      boardReadThread: NonNullable<SlackPluginHostContext["boardReadThread"]>,
+    ) => {
+      let savedCfg: import("../plugins/slack/src/types.js").SlackPluginConfig = {
+        channelMappings: [],
+        activeCards: {},
+        digestEnabled: false,
+        teamLinks: {
+          demo: {
+            teamId: "demo",
+            teamName: "demo",
+            boardChannel: "hq/demo",
+            slackChannelId: "C_HIST",
+            identityMode: "hub_only",
+            transport: "local_socket",
+            linkedAt: new Date(1_600_000_000_000).toISOString(),
+          },
+        },
+      };
+      let liveCfg = structuredClone(savedCfg);
+      const posts: string[] = [];
+      const secretStore = new MemorySecretStore({ botToken: "xoxb-hist", appToken: "xapp-hist" });
+      const api = new SlackApiClient({
+        fetchImpl: (async (input: string | URL, init?: RequestInit) => {
+          const method = String(input).split("/").pop() ?? "";
+          const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+          if (method === "chat.postMessage") {
+            posts.push(String(body.text).split("\n")[0]!);
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                channel: body.channel,
+                ts: `90.${String(posts.length).padStart(6, "0")}`,
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ ok: true, messages: [] }), { status: 200 });
+        }) as unknown as typeof fetch,
+      });
+      const host = createFakeHost();
+      const restart = () => {
+        liveCfg = structuredClone(savedCfg);
+        return new SlackChannelBridge({
+          ctx: { ...host.ctx, boardReadThread },
+          api,
+          secretStore,
+          now: () => 1_701_000_000_000,
+          sleep: async () => {},
+          getConfig: () => liveCfg,
+          saveConfig: async () => {
+            savedCfg = liveCfg;
+          },
+        });
+      };
+      return { restart, posts, getSavedCfg: () => savedCfg };
+    };
+
+    // Case 1: Cached outage fallback must NEVER advance watermark over an offline gap!
+    {
+      const history = [makeHostedMsg(1, "root")];
+      const net = createRouterEndpoint(history, "cli");
+      const harness = createBridgeHarness((id, opts) => net.router.readThread(id, opts));
+      const b = harness.restart();
+      await b.handleOutboundBoardMessage(rootId, history[0]!);
+      history.push(makeHostedMsg(2, "offline"), makeHostedMsg(3, "live"));
+      await b.handleOutboundBoardMessage(rootId, history[2]!);
+
+      // listThreads caches only [root, latest] — simulating partial cache during outage
+      await net.router.listThreads({ fresh: true });
+      net.setAvailable(false);
+      await harness.restart().replayOutboundBoundThreads();
+
+      // Watermark MUST NOT advance past the gap during the outage
+      const midBinding = Object.values(harness.getSavedCfg().threadBindings ?? {})[0]!;
+      expect(midBinding.deliveredThroughMessageId).toBeUndefined();
+      expect(midBinding.deliveredAfterWatermarkIds).toContain(history[2]!.id);
+
+      // Recovery: next catch-up delivers `offline` once with zero duplicates!
+      net.setAvailable(true);
+      await harness.restart().replayOutboundBoundThreads();
+      expect(harness.posts).toEqual(["root", "live", "offline"]);
+      const finalBinding = Object.values(harness.getSavedCfg().threadBindings ?? {})[0]!;
+      expect(finalBinding.deliveredThroughMessageId).toBe(history[2]!.id);
+      expect(finalBinding.deliveredAfterWatermarkIds).toBeUndefined();
+    }
+
+    // Case 2: Hosted HTTP pagination past 1,000 messages reaches message 1,001 cleanly!
+    {
+      const total = 1_001;
+      const history = [makeHostedMsg(1, "root")];
+      const net = createRouterEndpoint(history, "http");
+      const harness = createBridgeHarness((id, opts) => net.router.readThread(id, opts));
+      const b = harness.restart();
+      await b.handleOutboundBoardMessage(rootId, history[0]!);
+      for (let seq = 2; seq < total; seq++) {
+        const item = makeHostedMsg(seq, `live-${seq}`);
+        history.push(item);
+        await b.handleOutboundBoardMessage(rootId, item);
+      }
+      history.push(makeHostedMsg(total, "offline-1001"));
+      const before = harness.posts.length;
+      expect(before).toBe(total - 1);
+
+      await harness.restart().replayOutboundBoundThreads();
+      await harness.restart().replayOutboundBoundThreads();
+      expect(harness.posts.slice(before)).toEqual(["offline-1001"]);
+    }
+
+    // Case 3: Transient later-page 503 preserves verified contiguous prefix and resumes cleanly!
+    {
+      const total = 250;
+      const history = [makeHostedMsg(1, "root")];
+      const net = createRouterEndpoint(history, "http", { failPageCursorOnce: "200" });
+      const harness = createBridgeHarness((id, opts) => net.router.readThread(id, opts));
+      const b = harness.restart();
+      await b.handleOutboundBoardMessage(rootId, history[0]!);
+      for (let seq = 2; seq < total; seq++) {
+        const item = makeHostedMsg(seq, `live-${seq}`);
+        history.push(item);
+        await b.handleOutboundBoardMessage(rootId, item);
+      }
+      history.push(makeHostedMsg(total, "offline-250"));
+      const before = harness.posts.length;
+
+      // Catch-up #1: pages 0..1 (1..200) succeed, page 2 (cursor=200) returns 503 once!
+      await harness.restart().replayOutboundBoundThreads();
+      const midBinding = Object.values(harness.getSavedCfg().threadBindings ?? {})[0]!;
+      expect(midBinding.deliveredThroughMessageId).toBe(`msg_${uuid}_200`);
+      expect(midBinding.deliveredAfterWatermarkIds).toContain(`msg_${uuid}_249`);
+      expect(harness.posts.length).toBe(before);
+
+      // Catch-up #2: resumes from after=msg_..._200, delivers ONLY offline-250, and compacts!
+      await harness.restart().replayOutboundBoundThreads();
+      expect(harness.posts.slice(before)).toEqual(["offline-250"]);
+      const finalBinding = Object.values(harness.getSavedCfg().threadBindings ?? {})[0]!;
+      expect(finalBinding.deliveredThroughMessageId).toBe(`msg_${uuid}_250`);
+      expect(finalBinding.deliveredAfterWatermarkIds).toBeUndefined();
     }
   });
 });

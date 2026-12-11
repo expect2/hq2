@@ -17811,20 +17811,29 @@ export class Hq2Daemon {
 
   readBoardThread(
     threadId: string,
-    options?: { tail?: number; after?: string },
+    options?: { tail?: number; after?: string; authoritative?: boolean; fresh?: boolean },
   ): Promise<BoardThread | null> {
     if (threadId.startsWith("local_")) {
       const found = this.workspaceStore.findLocalThread(threadId);
       if (!found) return Promise.resolve(null);
       let replies = found.thread.replies;
+      let afterApplied = false;
       if (options?.after) {
         const idx = replies.findIndex((r) => r.id === options.after);
-        if (idx >= 0) replies = replies.slice(idx + 1);
+        if (idx >= 0) {
+          replies = replies.slice(idx + 1);
+          afterApplied = true;
+        }
       }
       if (options?.tail && replies.length > options.tail) {
         replies = replies.slice(-options.tail);
       }
-      return Promise.resolve({ root: found.thread.root, replies });
+      return Promise.resolve({
+        root: found.thread.root,
+        replies,
+        authoritative: true,
+        ...(afterApplied ? { afterApplied: true } : {}),
+      });
     }
     return this.boardRouter.readThread(threadId, options);
   }

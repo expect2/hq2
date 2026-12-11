@@ -78,7 +78,7 @@ export interface PluginHostBridge {
   ) => Promise<BoardThreadSummary[]>;
   boardReadThread?: (
     threadId: string,
-    options?: { tail?: number; after?: string },
+    options?: { tail?: number; after?: string; authoritative?: boolean; fresh?: boolean },
   ) => Promise<BoardThread | null>;
   boardPost?: (params: {
     channel: string;
@@ -900,7 +900,10 @@ export class PluginHost {
         if (!this.bridge.boardReadThread) {
           return null;
         }
-        const p = params as { threadId: string; options?: { tail?: number; after?: string } };
+        const p = params as {
+          threadId: string;
+          options?: { tail?: number; after?: string; authoritative?: boolean; fresh?: boolean };
+        };
         return await this.bridge.boardReadThread(String(p?.threadId ?? ""), p?.options);
       }
       case "boardPost": {

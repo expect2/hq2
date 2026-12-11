@@ -661,18 +661,37 @@ function compareIsoTimestamps(a?: string, b?: string): number {
   return cleanA.localeCompare(cleanB);
 }
 
+function parseBoardMessageSeq(id?: string): { prefix: string; seq: number } | null {
+  if (!id) return null;
+  const match = /^(msg_[0-9a-fA-F-]+)_(\d+)$/.exec(id.trim());
+  if (!match?.[1] || !match[2]) return null;
+  return { prefix: match[1], seq: Number(match[2]) };
+}
+
 function isReplyBeforeReplayFloor(
   reply: SlackBoardMessage,
   index: number,
   floorIdx: number,
   binding: SlackThreadBinding,
+  afterApplied = false,
 ): boolean {
   if (floorIdx !== -1) {
     return binding.replayFloorExclusive === true ? index <= floorIdx : index < floorIdx;
   }
+  const replySeq = parseBoardMessageSeq(reply.id);
+  const floorSeq = parseBoardMessageSeq(binding.replayFloorMessageId);
+  if (replySeq && floorSeq && replySeq.prefix === floorSeq.prefix) {
+    return binding.replayFloorExclusive === true
+      ? replySeq.seq <= floorSeq.seq
+      : replySeq.seq < floorSeq.seq;
+  }
   const floorIso = binding.replayFloorCreatedAt?.trim();
   if (!floorIso) return false;
   const cmp = compareIsoTimestamps(reply.createdAt, floorIso);
+  if (afterApplied && cmp === 0 && binding.deliveredThroughCreatedAt) {
+    const wmVsFloor = compareIsoTimestamps(binding.deliveredThroughCreatedAt, floorIso);
+    if (wmVsFloor >= 0) return false;
+  }
   return binding.replayFloorExclusive === true ? cmp <= 0 : cmp < 0;
 }
 
@@ -681,9 +700,21 @@ function isReplyAtOrBeforeDeliveryWatermark(
   index: number,
   watermarkIdx: number,
   binding: SlackThreadBinding,
+  afterApplied = false,
 ): boolean {
   if (watermarkIdx !== -1) {
     return index <= watermarkIdx;
+  }
+  if (binding.deliveredThroughMessageId && reply.id === binding.deliveredThroughMessageId) {
+    return true;
+  }
+  if (afterApplied) {
+    return false;
+  }
+  const replySeq = parseBoardMessageSeq(reply.id);
+  const wmSeq = parseBoardMessageSeq(binding.deliveredThroughMessageId);
+  if (replySeq && wmSeq && replySeq.prefix === wmSeq.prefix) {
+    return replySeq.seq <= wmSeq.seq;
   }
   const wmIso = binding.deliveredThroughCreatedAt?.trim();
   if (!wmIso) return false;
@@ -2470,8 +2501,10 @@ export class SlackChannelBridge {
       let root = params.rootMessage;
       if (!root) {
         if (!this.ctx.boardReadThread) return null;
-        const thread = await this.ctx.boardReadThread(params.hq2ThreadId, { tail: 10 }).catch(() => null);
-        if (!thread?.root?.id) return null;
+        const thread = await this.ctx
+          .boardReadThread(params.hq2ThreadId, { tail: 10, authoritative: true, fresh: true })
+          .catch(() => null);
+        if (!thread?.root?.id || thread.authoritative === false) return null;
         root = thread.root;
       }
 
@@ -2709,8 +2742,12 @@ export class SlackChannelBridge {
   ): Promise<boolean> {
     if (!this.ctx.boardReadThread) return false;
     try {
-      const thread = await this.ctx.boardReadThread(binding.hq2ThreadId);
-      if (!thread) return false;
+      const thread = await this.ctx.boardReadThread(binding.hq2ThreadId, {
+        authoritative: true,
+        fresh: true,
+        ...(binding.deliveredThroughMessageId ? { after: binding.deliveredThroughMessageId } : {}),
+      });
+      if (!thread || thread.authoritative === false) return false;
       const sortedReplies = [...(thread.replies ?? [])].sort((a, b) =>
         compareIsoTimestamps(a.createdAt, b.createdAt),
       );
@@ -2719,6 +2756,7 @@ export class SlackChannelBridge {
         sortedReplies,
         this.getConfig().outboundDeliveries ?? {},
         binding.slackChannelId,
+        { afterApplied: thread.afterApplied === true },
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -2774,8 +2812,10 @@ export class SlackChannelBridge {
     sortedReplies: SlackBoardMessage[],
     outboundDeliveries: Record<string, SlackOutboundDelivery>,
     linkSlackChannelId: string,
+    options?: { afterApplied?: boolean },
   ): boolean {
     if (sortedReplies.length === 0) return false;
+    const afterApplied = options?.afterApplied === true;
     const floorIdx = binding.replayFloorMessageId
       ? sortedReplies.findIndex((r) => r.id === binding.replayFloorMessageId)
       : -1;
@@ -2792,8 +2832,8 @@ export class SlackChannelBridge {
         !reply.text?.trim() ||
         isMessageNonExportable(reply) ||
         Boolean(parseSlackSourceForChannel(reply, linkSlackChannelId)) ||
-        isReplyBeforeReplayFloor(reply, idx, floorIdx, binding) ||
-        isReplyAtOrBeforeDeliveryWatermark(reply, idx, wmIdx, binding) ||
+        isReplyBeforeReplayFloor(reply, idx, floorIdx, binding, afterApplied) ||
+        isReplyAtOrBeforeDeliveryWatermark(reply, idx, wmIdx, binding, afterApplied) ||
         afterSet.has(reply.id) ||
         Boolean(
           outboundDeliveries[reply.id] && outboundDeliveries[reply.id]!.status !== "submitting",
@@ -2812,10 +2852,16 @@ export class SlackChannelBridge {
     const cmpExisting = binding.deliveredThroughCreatedAt
       ? compareIsoTimestamps(target.createdAt, binding.deliveredThroughCreatedAt)
       : 1;
+    const targetSeq = parseBoardMessageSeq(target.id);
+    const existingSeq = parseBoardMessageSeq(binding.deliveredThroughMessageId);
+    const seqAdvances = Boolean(
+      targetSeq && existingSeq && targetSeq.prefix === existingSeq.prefix && targetSeq.seq > existingSeq.seq,
+    );
     if (
       cmpExisting > 0 ||
+      seqAdvances ||
       (cmpExisting === 0 &&
-        (lastContiguousIdx > wmIdx || binding.deliveredThroughMessageId !== target.id))
+        (afterApplied || lastContiguousIdx > wmIdx || binding.deliveredThroughMessageId !== target.id))
     ) {
       binding.deliveredThroughCreatedAt = target.createdAt;
       binding.deliveredThroughMessageId = target.id;
@@ -3283,8 +3329,10 @@ export class SlackChannelBridge {
           summary.labels?.no_sync === "true" || summary.labels?.hq2_no_sync === "true";
 
         if (this.ctx.boardReadThread) {
-          const thread = await this.ctx.boardReadThread(summary.id).catch(() => null);
-          if (thread?.root?.id) {
+          const thread = await this.ctx
+            .boardReadThread(summary.id, { authoritative: true, fresh: true })
+            .catch(() => null);
+          if (thread?.root?.id && thread.authoritative !== false) {
             snippet = summarizeThreadSnippet(thread.root.text || snippet);
             author =
               thread.root.by?.name?.trim() ||
@@ -3376,12 +3424,20 @@ export class SlackChannelBridge {
         throw new Error("Host context does not provide boardReadThread().");
       }
 
-      const thread = await this.ctx.boardReadThread(summary.id).catch((err) => {
-        const msg = err instanceof Error ? redactSecretsInText(err.message) : String(err);
-        errors.push({ threadId: summary.id, error: msg });
-        return null;
-      });
-      if (!thread?.root?.id) {
+      const thread = await this.ctx
+        .boardReadThread(summary.id, { authoritative: true, fresh: true })
+        .catch((err) => {
+          const msg = err instanceof Error ? redactSecretsInText(err.message) : String(err);
+          errors.push({ threadId: summary.id, error: msg });
+          return null;
+        });
+      if (!thread?.root?.id || thread.authoritative === false || thread.hasMore === true) {
+        if (thread && (thread.authoritative === false || thread.hasMore === true)) {
+          errors.push({
+            threadId: summary.id,
+            error: "Board thread read was incomplete or non-authoritative; retry backfill once Board is healthy.",
+          });
+        }
         previews.push({
           threadId: summary.id,
           snippet: baseSnippet,
@@ -3839,10 +3895,15 @@ export class SlackChannelBridge {
       const link = cfg.teamLinks?.[binding.teamId];
       if (link?.transport === "cloud_sync" || link?.pausedAwaitingCloudDisable === true) continue;
       try {
-        const thread = await this.ctx.boardReadThread(binding.hq2ThreadId);
-        if (!thread) continue;
+        const thread = await this.ctx.boardReadThread(binding.hq2ThreadId, {
+          authoritative: true,
+          fresh: true,
+          ...(binding.deliveredThroughMessageId ? { after: binding.deliveredThroughMessageId } : {}),
+        });
+        if (!thread || thread.authoritative === false) continue;
 
         // NEVER pass `thread.root` for an already-bound thread: its root already lives at `binding.rootThreadTs`!
+        const afterApplied = thread.afterApplied === true;
         const sortedReplies = [...(thread.replies ?? [])].sort((a, b) =>
           compareIsoTimestamps(a.createdAt, b.createdAt),
         );
@@ -3857,10 +3918,10 @@ export class SlackChannelBridge {
         for (let idx = 0; idx < sortedReplies.length; idx++) {
           const reply = sortedReplies[idx]!;
           if (!reply?.id) continue;
-          if (isReplyBeforeReplayFloor(reply, idx, floorIdx, binding)) {
+          if (isReplyBeforeReplayFloor(reply, idx, floorIdx, binding, afterApplied)) {
             continue;
           }
-          if (isReplyAtOrBeforeDeliveryWatermark(reply, idx, wmIdx, binding)) {
+          if (isReplyAtOrBeforeDeliveryWatermark(reply, idx, wmIdx, binding, afterApplied)) {
             continue;
           }
           if (deliveredAfterSet.has(reply.id)) {
@@ -3878,6 +3939,7 @@ export class SlackChannelBridge {
             sortedReplies,
             cfg.outboundDeliveries ?? {},
             binding.slackChannelId,
+            { afterApplied },
           )
         ) {
           if ((binding.deliveredAfterWatermarkIds?.length ?? 0) < WATERMARK_COMPACT_THRESHOLD) {

@@ -398,6 +398,9 @@ export interface SlackBoardThread {
   replies: SlackBoardMessage[];
   totalReplies?: number;
   truncated?: boolean;
+  authoritative?: boolean;
+  hasMore?: boolean;
+  afterApplied?: boolean;
 }
 
 export interface SlackBoardThreadSummary {
@@ -571,7 +574,7 @@ export interface SlackPluginHostContext {
   ): Promise<SlackBoardThreadSummary[]>;
   boardReadThread?(
     threadId: string,
-    options?: { tail?: number; after?: string },
+    options?: { tail?: number; after?: string; authoritative?: boolean; fresh?: boolean },
   ): Promise<SlackBoardThread | null>;
   boardPost?(params: {
     channel: string;

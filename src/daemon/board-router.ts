@@ -862,7 +862,7 @@ export class BoardRouter {
 
   async readThread(
     threadId: string,
-    options?: { tail?: number; after?: string; authoritative?: boolean },
+    options?: { tail?: number; after?: string; authoritative?: boolean; fresh?: boolean },
   ): Promise<BoardThread | null> {
     const cachedRoot = this.cachedMessages.find((m) => m.id === threadId);
     const cachedChannel =
@@ -915,7 +915,10 @@ export class BoardRouter {
           const allReplies = messages
             .filter((m) => m.id !== root.id)
             .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-          return sliceBoardThreadReplies(root, allReplies, options);
+          return {
+            ...sliceBoardThreadReplies(root, allReplies, options),
+            authoritative: true,
+          };
         }
       }
     } catch {
@@ -927,7 +930,10 @@ export class BoardRouter {
     const allReplies = this.cachedMessages
       .filter((m) => m.id !== cachedRoot.id && (m.threadId === cachedRoot.id || m.parentId === cachedRoot.id))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    return sliceBoardThreadReplies(cachedRoot, allReplies, options);
+    return {
+      ...sliceBoardThreadReplies(cachedRoot, allReplies, options),
+      authoritative: false,
+    };
   }
 
   async postMessage(params: {
@@ -1994,12 +2000,14 @@ function sliceBoardThreadReplies(
 ): BoardThread {
   let replies = allReplies;
   let truncated = false;
+  let afterApplied = false;
 
   if (options?.after) {
     const idx = replies.findIndex((m) => m.id === options.after);
     if (idx >= 0) {
       replies = replies.slice(idx + 1);
       truncated = idx >= 0;
+      afterApplied = true;
     } else if (root.id !== options.after) {
       const afterSeqMatch = /_(\d+)$/.exec(options.after) ?? /^(\d+)$/.exec(options.after);
       if (afterSeqMatch?.[1]) {
@@ -2010,6 +2018,7 @@ function sliceBoardThreadReplies(
         });
         if (filtered.length < replies.length) truncated = true;
         replies = filtered;
+        afterApplied = true;
       }
     }
   }
@@ -2022,9 +2031,12 @@ function sliceBoardThreadReplies(
     }
   }
 
-  return truncated
-    ? { root, replies, totalReplies: allReplies.length, truncated: true }
-    : { root, replies };
+  return {
+    root,
+    replies,
+    ...(afterApplied ? { afterApplied: true } : {}),
+    ...(truncated ? { totalReplies: allReplies.length, truncated: true } : {}),
+  };
 }
 
 export function formatInlineWakeupMessages(event: WakeupEvent): string {

@@ -1131,10 +1131,22 @@ export interface BoardThreadSummary {
 export interface BoardThread {
   root: BoardMessage;
   replies: BoardMessage[];
-  /** Total replies in the thread when truncated by `tail` / `after`. */
+  /** Total replies in the thread when truncated by `tail` / `after` or partial pagination. */
   totalReplies?: number;
-  /** True when earlier replies were omitted due to `tail` / `after`. */
+  /** True when earlier or later replies were omitted due to `tail` / `after` or partial pagination. */
   truncated?: boolean;
+  /**
+   * True when the returned view came from a live authoritative read (HTTP, CLI, or local store).
+   * False when served from a partial local cache fallback (never safe for advancing contiguous cursors).
+   */
+  authoritative?: boolean;
+  /**
+   * True when a paged read did NOT reach the end of the thread (e.g. a later page failed transiently
+   * or hit the page ceiling); callers should preserve the verified prefix and resume from its tail.
+   */
+  hasMore?: boolean;
+  /** True when the backend applied the caller's `after` cursor so returned replies are strictly newer. */
+  afterApplied?: boolean;
 }
 
 export interface Hq2DaemonState {

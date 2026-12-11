@@ -100,7 +100,7 @@ export interface ServerPluginContext {
   /** Reads a Board or local thread by ID (requires approved `"board"` permission). */
   boardReadThread(
     threadId: string,
-    options?: { tail?: number; after?: string },
+    options?: { tail?: number; after?: string; authoritative?: boolean; fresh?: boolean },
   ): Promise<BoardThread | null>;
   /** Posts a new root Board or local conversation message and returns the posted message (requires approved `"board"` permission). */
   boardPost(params: {

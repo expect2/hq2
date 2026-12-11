@@ -448,50 +448,90 @@ export class DirectBoardHttpClient {
       : Promise.resolve(null);
 
     let rawMessages: unknown[] = [];
+    let hasMore = false;
+    const MAX_PAGES = 1_000;
+
+    const fetchPageSafe = async (
+      url: string,
+    ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> | null }> => {
+      try {
+        return await this.requestJson(url, token);
+      } catch {
+        return { ok: false, status: 0, data: null };
+      }
+    };
 
     if (afterSeq !== null) {
       let cursor: string | undefined;
-      for (let page = 0; page < 5; page++) {
-        const res = await this.requestJson(
+      const seenCursors = new Set<string>();
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const res = await fetchPageSafe(
           buildApiUrl(api, `/threads/${target.threadApiId}/messages`, {
             after: page === 0 ? afterSeq : undefined,
             cursor,
             limit: tail ?? 100,
           }),
-          token,
         );
-        if (!res.ok || !res.data || !Array.isArray(res.data.messages)) return null;
+        if (!res.ok || !res.data || !Array.isArray(res.data.messages)) {
+          if (page === 0) return null;
+          hasMore = true;
+          break;
+        }
         rawMessages.push(...res.data.messages);
-        cursor = typeof res.data.cursor === "string" && res.data.cursor ? res.data.cursor : undefined;
-        if (!cursor || (tail && rawMessages.length >= tail)) break;
+        const nextCursor =
+          typeof res.data.cursor === "string" && res.data.cursor ? res.data.cursor : undefined;
+        if (tail && rawMessages.length >= tail) {
+          break;
+        }
+        if (!nextCursor) {
+          break;
+        }
+        if (seenCursors.has(nextCursor) || page === MAX_PAGES - 1) {
+          hasMore = true;
+          break;
+        }
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
       }
       if (tail && rawMessages.length > tail) {
         rawMessages = rawMessages.slice(-tail);
       }
     } else if (tail !== undefined) {
-      const res = await this.requestJson(
+      const res = await fetchPageSafe(
         buildApiUrl(api, `/threads/${target.threadApiId}/messages`, {
           order: "desc",
           limit: tail,
         }),
-        token,
       );
       if (!res.ok || !res.data || !Array.isArray(res.data.messages)) return null;
       rawMessages = [...res.data.messages].reverse();
     } else {
       let cursor: string | undefined;
-      for (let page = 0; page < 10; page++) {
-        const res = await this.requestJson(
+      const seenCursors = new Set<string>();
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const res = await fetchPageSafe(
           buildApiUrl(api, `/threads/${target.threadApiId}/messages`, {
             limit: 100,
             cursor,
           }),
-          token,
         );
-        if (!res.ok || !res.data || !Array.isArray(res.data.messages)) return null;
+        if (!res.ok || !res.data || !Array.isArray(res.data.messages)) {
+          if (page === 0) return null;
+          hasMore = true;
+          break;
+        }
         rawMessages.push(...res.data.messages);
-        cursor = typeof res.data.cursor === "string" && res.data.cursor ? res.data.cursor : undefined;
-        if (!cursor) break;
+        const nextCursor =
+          typeof res.data.cursor === "string" && res.data.cursor ? res.data.cursor : undefined;
+        if (!nextCursor) {
+          break;
+        }
+        if (seenCursors.has(nextCursor) || page === MAX_PAGES - 1) {
+          hasMore = true;
+          break;
+        }
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
       }
     }
 
@@ -529,7 +569,7 @@ export class DirectBoardHttpClient {
         }) ?? undefined;
     }
 
-    if (!root) {
+    if (!root && afterSeq === null && tail === undefined) {
       root = normalized[0];
     }
     if (!root) return null;
@@ -540,11 +580,14 @@ export class DirectBoardHttpClient {
 
     const totalReplies =
       totalMessages !== undefined ? Math.max(replies.length, totalMessages - 1) : replies.length;
-    const truncated = totalReplies > replies.length || (afterSeq !== null && afterSeq > 1);
+    const truncated = hasMore || totalReplies > replies.length || (afterSeq !== null && afterSeq > 1);
 
     return {
       root,
       replies,
+      authoritative: true,
+      ...(hasMore ? { hasMore: true } : {}),
+      ...(afterSeq !== null ? { afterApplied: true } : {}),
       ...(truncated ? { totalReplies, truncated: true } : {}),
     };
   }
