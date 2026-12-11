@@ -55,6 +55,7 @@ import type {
   SlackPairingChallenge,
   SlackPendingInteractionItem,
   SlackPendingOutboundVerdict,
+  SlackPendingThreadMaterialization,
   SlackPluginApprovalConfig,
   SlackPluginConfig,
   SlackPluginHostContext,
@@ -134,6 +135,7 @@ function defaultConfig(): SlackPluginConfig {
     teamLinks: {},
     agentIdentities: {},
     threadBindings: {},
+    pendingThreadMaterializations: {},
     processedSlackEvents: {},
     inboundDeliveries: {},
     outboundDeliveries: {},
@@ -336,12 +338,64 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
             ? { replayFloorMessageId: item.replayFloorMessageId }
             : {}),
           ...(item.replayFloorExclusive === true ? { replayFloorExclusive: true } : {}),
+          ...(typeof item.deliveredThroughCreatedAt === "string"
+            ? { deliveredThroughCreatedAt: item.deliveredThroughCreatedAt }
+            : {}),
+          ...(typeof item.deliveredThroughMessageId === "string"
+            ? { deliveredThroughMessageId: item.deliveredThroughMessageId }
+            : {}),
+          ...(Array.isArray(item.deliveredAfterWatermarkIds)
+            ? {
+                deliveredAfterWatermarkIds: [
+                  ...new Set(
+                    item.deliveredAfterWatermarkIds.filter(
+                      (id): id is string => typeof id === "string" && id.trim().length > 0,
+                    ),
+                  ),
+                ].slice(-200),
+              }
+            : {}),
+          ...(typeof item.pendingRetryFloorCreatedAt === "string"
+            ? { pendingRetryFloorCreatedAt: item.pendingRetryFloorCreatedAt }
+            : {}),
+          ...(typeof item.pendingRetryFloorMessageId === "string"
+            ? { pendingRetryFloorMessageId: item.pendingRetryFloorMessageId }
+            : {}),
           updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : new Date().toISOString(),
         };
       }
     }
   }
   const threadBindings = trimBoundedRecord(rawThreadBindings, MAX_THREAD_BINDINGS);
+
+  const rawPendingMat: Record<string, SlackPendingThreadMaterialization> = {};
+  if (
+    obj.pendingThreadMaterializations &&
+    typeof obj.pendingThreadMaterializations === "object" &&
+    !Array.isArray(obj.pendingThreadMaterializations)
+  ) {
+    for (const [k, v] of Object.entries(
+      obj.pendingThreadMaterializations as Record<string, unknown>,
+    )) {
+      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+      const item = v as Record<string, unknown>;
+      if (
+        typeof item.createdAt === "string" &&
+        typeof item.messageId === "string" &&
+        typeof item.teamId === "string" &&
+        typeof item.boardChannel === "string"
+      ) {
+        rawPendingMat[k] = {
+          createdAt: item.createdAt,
+          messageId: item.messageId,
+          teamId: item.teamId,
+          boardChannel: item.boardChannel,
+          updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : new Date().toISOString(),
+        };
+      }
+    }
+  }
+  const pendingThreadMaterializations = trimBoundedRecord(rawPendingMat, MAX_THREAD_BINDINGS);
 
   const rawProcessed: Record<string, string> = {};
   if (
@@ -644,6 +698,7 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
     teamLinks,
     agentIdentities,
     threadBindings,
+    pendingThreadMaterializations,
     processedSlackEvents,
     inboundDeliveries,
     outboundDeliveries,
@@ -3159,7 +3214,10 @@ export function createSlackPluginRuntime(
       if (Object.keys(config.inboundDeliveries ?? {}).length > 0) {
         await bridge.drainInboundInbox({ includeUncertain: true });
       }
-      if (Object.keys(config.threadBindings ?? {}).length > 0) {
+      if (
+        Object.keys(config.threadBindings ?? {}).length > 0 ||
+        Object.keys(config.pendingThreadMaterializations ?? {}).length > 0
+      ) {
         await bridge.replayOutboundBoundThreads();
       }
       if (Object.keys(config.pendingOutboundVerdicts ?? {}).length > 0) {

@@ -227,6 +227,23 @@ export interface SlackThreadBinding {
   replayFloorMessageId?: string;
   /** When true (e.g. `maxRepliesPerThread: 0`), `replayFloorMessageId` itself is also excluded from replay. */
   replayFloorExclusive?: boolean;
+  /** Durable contiguous delivery watermark (ISO timestamp) surviving `outboundDeliveries` FIFO expiry. */
+  deliveredThroughCreatedAt?: string;
+  /** Tie-breaker Board message ID at `deliveredThroughCreatedAt` (inclusive). */
+  deliveredThroughMessageId?: string;
+  /** Bounded deduplicated IDs of replies delivered out-of-order ahead of an earlier gap/retryable failure; pruned as contiguous watermark advances. */
+  deliveredAfterWatermarkIds?: string[];
+  /** Durable retry floor set when a live reply on an already-bound thread fails with a definite retryable 429. */
+  pendingRetryFloorCreatedAt?: string;
+  pendingRetryFloorMessageId?: string;
+  updatedAt: string;
+}
+
+export interface SlackPendingThreadMaterialization {
+  createdAt: string;
+  messageId: string;
+  teamId: string;
+  boardChannel: string;
   updatedAt: string;
 }
 
@@ -335,6 +352,8 @@ export interface SlackPluginConfig {
   agentIdentities?: Record<string, SlackAgentIdentity>;
   /** Bidirectional Slack root thread <-> hq2 thread bindings keyed by `${slackChannelId}:${rootThreadTs}`. */
   threadBindings?: Record<string, SlackThreadBinding>;
+  /** Durable earliest triggering reply floor for unbound pre-link threads whose root materialization hit a retryable failure (e.g. HTTP 429). */
+  pendingThreadMaterializations?: Record<string, SlackPendingThreadMaterialization>;
   /** Bounded dedupe map of processed Slack event keys (`${channel}:${ts}` and `event:${eventId}`) -> ISO timestamp. */
   processedSlackEvents?: Record<string, string>;
   /** Write-ahead inbound delivery ledger keyed by `${slackChannelId}:${ts}` preventing duplicate Board roots on lost responses. */

@@ -22,6 +22,7 @@ import type {
   SlackLocalAssignmentSummary,
   SlackOutboundDelivery,
   SlackPendingOutboundVerdict,
+  SlackPendingThreadMaterialization,
   SlackPluginConfig,
   SlackPluginHostContext,
   SlackPrivateAssignment,
@@ -671,6 +672,20 @@ function isReplyBeforeReplayFloor(
   return binding.replayFloorExclusive === true ? cmp <= 0 : cmp < 0;
 }
 
+function isReplyAtOrBeforeDeliveryWatermark(
+  reply: SlackBoardMessage,
+  index: number,
+  watermarkIdx: number,
+  binding: SlackThreadBinding,
+): boolean {
+  if (watermarkIdx !== -1) {
+    return index <= watermarkIdx;
+  }
+  const wmIso = binding.deliveredThroughCreatedAt?.trim();
+  if (!wmIso) return false;
+  return compareIsoTimestamps(reply.createdAt, wmIso) <= 0;
+}
+
 interface MarkdownTextSegment {
   kind: "text" | "code";
   value: string;
@@ -975,6 +990,7 @@ export class SlackChannelBridge {
     teamLinks: Record<string, SlackTeamLink>;
     agentIdentities: Record<string, SlackAgentIdentity>;
     threadBindings: Record<string, SlackThreadBinding>;
+    pendingThreadMaterializations: Record<string, SlackPendingThreadMaterialization>;
     processedSlackEvents: Record<string, string>;
     inboundDeliveries: Record<string, SlackInboundDelivery>;
     outboundDeliveries: Record<string, SlackOutboundDelivery>;
@@ -985,6 +1001,7 @@ export class SlackChannelBridge {
     if (!cfg.teamLinks) cfg.teamLinks = {};
     if (!cfg.agentIdentities) cfg.agentIdentities = {};
     if (!cfg.threadBindings) cfg.threadBindings = {};
+    if (!cfg.pendingThreadMaterializations) cfg.pendingThreadMaterializations = {};
     if (!cfg.processedSlackEvents) cfg.processedSlackEvents = {};
     if (!cfg.inboundDeliveries) cfg.inboundDeliveries = {};
     if (!cfg.outboundDeliveries) cfg.outboundDeliveries = {};
@@ -994,6 +1011,7 @@ export class SlackChannelBridge {
       teamLinks: cfg.teamLinks,
       agentIdentities: cfg.agentIdentities,
       threadBindings: cfg.threadBindings,
+      pendingThreadMaterializations: cfg.pendingThreadMaterializations,
       processedSlackEvents: cfg.processedSlackEvents,
       inboundDeliveries: cfg.inboundDeliveries,
       outboundDeliveries: cfg.outboundDeliveries,
@@ -2659,13 +2677,180 @@ export class SlackChannelBridge {
     }
   }
 
+  private recordDeliveredReplyProgress(
+    binding: SlackThreadBinding,
+    reply: SlackBoardMessage,
+  ): void {
+    const replyCreatedAt = reply.createdAt?.trim();
+    if (!replyCreatedAt || !reply.id) return;
+
+    const hasEarlierPendingRetry = Boolean(
+      binding.pendingRetryFloorCreatedAt &&
+        (compareIsoTimestamps(replyCreatedAt, binding.pendingRetryFloorCreatedAt) > 0 ||
+          (compareIsoTimestamps(replyCreatedAt, binding.pendingRetryFloorCreatedAt) === 0 &&
+            binding.pendingRetryFloorMessageId &&
+            reply.id !== binding.pendingRetryFloorMessageId)),
+    );
+
+    const watermarkReachedReplayFloor = Boolean(
+      !binding.replayFloorCreatedAt ||
+        (binding.deliveredThroughCreatedAt &&
+          compareIsoTimestamps(binding.deliveredThroughCreatedAt, binding.replayFloorCreatedAt) >= 0),
+    );
+    const isStrictlyAfterReplayFloor = Boolean(
+      binding.replayFloorCreatedAt &&
+        (compareIsoTimestamps(replyCreatedAt, binding.replayFloorCreatedAt) > 0 ||
+          (compareIsoTimestamps(replyCreatedAt, binding.replayFloorCreatedAt) === 0 &&
+            binding.replayFloorMessageId &&
+            reply.id !== binding.replayFloorMessageId)),
+    );
+
+    if (hasEarlierPendingRetry || (!watermarkReachedReplayFloor && isStrictlyAfterReplayFloor)) {
+      const existing = new Set<string>(binding.deliveredAfterWatermarkIds ?? []);
+      existing.add(reply.id);
+      binding.deliveredAfterWatermarkIds = [...existing].slice(-200);
+      return;
+    }
+
+    const cmpCurrent = binding.deliveredThroughCreatedAt
+      ? compareIsoTimestamps(replyCreatedAt, binding.deliveredThroughCreatedAt)
+      : 1;
+    if (cmpCurrent >= 0) {
+      binding.deliveredThroughCreatedAt = replyCreatedAt;
+      binding.deliveredThroughMessageId = reply.id;
+      if (binding.deliveredAfterWatermarkIds?.includes(reply.id)) {
+        binding.deliveredAfterWatermarkIds = binding.deliveredAfterWatermarkIds.filter(
+          (id) => id !== reply.id,
+        );
+        if (binding.deliveredAfterWatermarkIds.length === 0) {
+          delete binding.deliveredAfterWatermarkIds;
+        }
+      }
+    }
+
+    if (binding.pendingRetryFloorMessageId && binding.pendingRetryFloorMessageId === reply.id) {
+      delete binding.pendingRetryFloorCreatedAt;
+      delete binding.pendingRetryFloorMessageId;
+    }
+  }
+
+  private recordPendingRetryFloor(
+    binding: SlackThreadBinding,
+    reply: SlackBoardMessage,
+  ): void {
+    const replyCreatedAt = reply.createdAt?.trim();
+    if (!replyCreatedAt || !reply.id) return;
+    if (
+      !binding.pendingRetryFloorCreatedAt ||
+      compareIsoTimestamps(replyCreatedAt, binding.pendingRetryFloorCreatedAt) < 0
+    ) {
+      binding.pendingRetryFloorCreatedAt = replyCreatedAt;
+      binding.pendingRetryFloorMessageId = reply.id;
+      binding.updatedAt = new Date(this.now()).toISOString();
+    }
+  }
+
+  private advanceContiguousWatermark(
+    binding: SlackThreadBinding,
+    sortedReplies: SlackBoardMessage[],
+    outboundDeliveries: Record<string, SlackOutboundDelivery>,
+    linkSlackChannelId: string,
+  ): boolean {
+    if (sortedReplies.length === 0) return false;
+    const floorIdx = binding.replayFloorMessageId
+      ? sortedReplies.findIndex((r) => r.id === binding.replayFloorMessageId)
+      : -1;
+    const wmIdx = binding.deliveredThroughMessageId
+      ? sortedReplies.findIndex((r) => r.id === binding.deliveredThroughMessageId)
+      : -1;
+    const afterSet = new Set<string>(binding.deliveredAfterWatermarkIds ?? []);
+
+    let lastContiguousIdx = -1;
+    for (let idx = 0; idx < sortedReplies.length; idx++) {
+      const reply = sortedReplies[idx]!;
+      const settled =
+        !reply?.id ||
+        !reply.text?.trim() ||
+        isMessageNonExportable(reply) ||
+        Boolean(parseSlackSourceForChannel(reply, linkSlackChannelId)) ||
+        isReplyBeforeReplayFloor(reply, idx, floorIdx, binding) ||
+        isReplyAtOrBeforeDeliveryWatermark(reply, idx, wmIdx, binding) ||
+        afterSet.has(reply.id) ||
+        Boolean(
+          outboundDeliveries[reply.id] && outboundDeliveries[reply.id]!.status !== "submitting",
+        );
+      if (!settled) {
+        break;
+      }
+      lastContiguousIdx = idx;
+    }
+
+    if (lastContiguousIdx < 0) return false;
+    const target = sortedReplies[lastContiguousIdx]!;
+    if (!target?.id || !target.createdAt?.trim()) return false;
+
+    let dirty = false;
+    const cmpExisting = binding.deliveredThroughCreatedAt
+      ? compareIsoTimestamps(target.createdAt, binding.deliveredThroughCreatedAt)
+      : 1;
+    if (
+      cmpExisting > 0 ||
+      (cmpExisting === 0 &&
+        (lastContiguousIdx > wmIdx || binding.deliveredThroughMessageId !== target.id))
+    ) {
+      binding.deliveredThroughCreatedAt = target.createdAt;
+      binding.deliveredThroughMessageId = target.id;
+      dirty = true;
+    }
+
+    if (binding.deliveredAfterWatermarkIds && binding.deliveredAfterWatermarkIds.length > 0) {
+      const coveredIds = new Set(
+        sortedReplies.slice(0, lastContiguousIdx + 1).map((r) => r.id),
+      );
+      const nextAfter = binding.deliveredAfterWatermarkIds.filter((id) => !coveredIds.has(id));
+      if (nextAfter.length !== binding.deliveredAfterWatermarkIds.length) {
+        if (nextAfter.length === 0) {
+          delete binding.deliveredAfterWatermarkIds;
+        } else {
+          binding.deliveredAfterWatermarkIds = nextAfter;
+        }
+        dirty = true;
+      }
+    }
+
+    if (binding.pendingRetryFloorCreatedAt) {
+      const retryIdx = binding.pendingRetryFloorMessageId
+        ? sortedReplies.findIndex((r) => r.id === binding.pendingRetryFloorMessageId)
+        : -1;
+      const passedRetry =
+        retryIdx !== -1
+          ? lastContiguousIdx >= retryIdx
+          : compareIsoTimestamps(target.createdAt, binding.pendingRetryFloorCreatedAt) >= 0;
+      if (passedRetry) {
+        delete binding.pendingRetryFloorCreatedAt;
+        delete binding.pendingRetryFloorMessageId;
+        dirty = true;
+      }
+    }
+
+    if (dirty) {
+      binding.updatedAt = new Date(this.now()).toISOString();
+    }
+    return dirty;
+  }
+
   private async executeOutboundBoardMessage(
     threadId: string,
     message: SlackBoardMessage,
     options?: { exportable?: boolean },
   ): Promise<boolean> {
     const cfg = this.getConfig();
-    const { agentIdentities, threadBindings, outboundDeliveries } = this.ensureMaps();
+    const {
+      agentIdentities,
+      threadBindings,
+      pendingThreadMaterializations,
+      outboundDeliveries,
+    } = this.ensureMaps();
 
     if (outboundDeliveries[message.id]) {
       return false;
@@ -2709,17 +2894,51 @@ export class SlackChannelBridge {
           await this.saveConfig();
           return false;
         }
+
+        // Durably record/preserve the EARLIEST pending materialization trigger floor BEFORE calling Slack,
+        // so a 429 refusal + restart followed by a later reply NEVER loses the earlier live reply!
+        const existingPending = pendingThreadMaterializations[threadId];
+        const useExistingPending = Boolean(
+          existingPending &&
+            compareIsoTimestamps(existingPending.createdAt, message.createdAt) <= 0,
+        );
+        const effectiveFloorCreatedAt = useExistingPending
+          ? existingPending!.createdAt
+          : message.createdAt;
+        const effectiveFloorMessageId = useExistingPending
+          ? existingPending!.messageId
+          : message.id;
+        if (!useExistingPending) {
+          pendingThreadMaterializations[threadId] = {
+            createdAt: effectiveFloorCreatedAt,
+            messageId: effectiveFloorMessageId,
+            teamId: candidateLink.teamId,
+            boardChannel: candidateLink.boardChannel,
+            updatedAt: new Date(this.now()).toISOString(),
+          };
+          cfg.pendingThreadMaterializations = trimBoundedRecord(
+            pendingThreadMaterializations,
+            MAX_THREAD_BINDINGS,
+          );
+          await this.saveConfig();
+        }
+
         const materialized = await this.materializeBoardThreadRoot({
           hq2ThreadId: threadId,
           link: candidateLink,
           replayFloor: {
-            createdAt: message.createdAt,
-            messageId: message.id,
+            createdAt: effectiveFloorCreatedAt,
+            messageId: effectiveFloorMessageId,
             exclusive: false,
           },
         });
         if (!materialized) {
           return false;
+        }
+        // Only clear pending floor AFTER the binding is durably materialized!
+        if (cfg.pendingThreadMaterializations?.[threadId]) {
+          delete cfg.pendingThreadMaterializations[threadId];
+          await this.saveConfig();
         }
         existingBinding = materialized;
         targetTeamLink = candidateLink;
@@ -2749,8 +2968,11 @@ export class SlackChannelBridge {
         updatedAt: doneIso,
       };
       cfg.outboundDeliveries = trimBoundedRecord(outboundDeliveries, MAX_OUTBOUND_DELIVERIES);
-      if (existingBinding && compareSlackTs(selfSlackSource.ts, existingBinding.lastSeenReplyTs) > 0) {
-        existingBinding.lastSeenReplyTs = selfSlackSource.ts;
+      if (existingBinding) {
+        if (compareSlackTs(selfSlackSource.ts, existingBinding.lastSeenReplyTs) > 0) {
+          existingBinding.lastSeenReplyTs = selfSlackSource.ts;
+        }
+        this.recordDeliveredReplyProgress(existingBinding, message);
         existingBinding.updatedAt = doneIso;
       }
       this.markProcessedSlackEvent(`${targetSlackChannelId}:${selfSlackSource.ts}`);
@@ -2823,8 +3045,14 @@ export class SlackChannelBridge {
         if (compareSlackTs(posted.ts, targetTeamLink.lastHistoryTs) > 0) {
           targetTeamLink.lastHistoryTs = posted.ts;
         }
-      } else if (existingBinding && compareSlackTs(posted.ts, existingBinding.lastSeenReplyTs) > 0) {
-        existingBinding.lastSeenReplyTs = posted.ts;
+        if (cfg.pendingThreadMaterializations?.[threadId]) {
+          delete cfg.pendingThreadMaterializations[threadId];
+        }
+      } else if (existingBinding) {
+        if (compareSlackTs(posted.ts, existingBinding.lastSeenReplyTs) > 0) {
+          existingBinding.lastSeenReplyTs = posted.ts;
+        }
+        this.recordDeliveredReplyProgress(existingBinding, message);
         existingBinding.updatedAt = doneIso;
       }
 
@@ -2845,6 +3073,9 @@ export class SlackChannelBridge {
       if (isDefiniteRateLimitError(err)) {
         // Definite Slack 429 refusal: do NOT poison receipt as "uncertain" so later retry/replay succeeds!
         delete deliveries[message.id];
+        if (existingBinding) {
+          this.recordPendingRetryFloor(existingBinding, message);
+        }
         await this.saveConfig();
         const msg = err instanceof Error ? err.message : String(err);
         this.ctx.log(
@@ -3472,6 +3703,22 @@ export class SlackChannelBridge {
         }
       }
 
+      // Advance durable per-binding delivery watermark across all settled replies (survives FIFO expiry!)
+      if (cfg.pendingThreadMaterializations?.[root.id]) {
+        delete cfg.pendingThreadMaterializations[root.id];
+        await this.saveConfig();
+      }
+      if (
+        this.advanceContiguousWatermark(
+          binding,
+          sortedReplies,
+          cfg.outboundDeliveries ?? {},
+          link.slackChannelId,
+        )
+      ) {
+        await this.saveConfig();
+      }
+
       backfilledThreads++;
       previews.push({
         threadId: root.id,
@@ -3516,18 +3763,52 @@ export class SlackChannelBridge {
   }
 
   /**
-   * Replays bound hq2 threads on startup/reconnect so any unexported shareable messages
+   * Replays bound hq2 threads on startup/reconnect so any unexported shareable replies
    * (human questions + agent replies) are delivered to Slack while `noSync` quota/internal
    * notices are durably marked `skipped_no_sync` and never exported.
+   * - Also materializes any pending unbound threads recorded in `pendingThreadMaterializations`
+   *   (e.g. after a definite HTTP 429 on an earlier live trigger) using their earliest stored floor.
+   * - NEVER passes `thread.root` into `handleOutboundBoardMessage` for already-bound threads!
+   * - Respects durable per-binding `replayFloor*`, `deliveredThrough*`, and `deliveredAfterWatermarkIds`
+   *   so `outboundDeliveries` FIFO expiry never causes duplicate root or reply reposts!
    */
   async replayOutboundBoundThreads(): Promise<void> {
     if (!this.ctx.boardReadThread) return;
     const cfg = this.getConfig();
-    const bindings = Object.values(cfg.threadBindings ?? {});
-    if (bindings.length === 0) return;
-
     const tokens = await this.secretStore.load();
     if (!tokens.botToken) return;
+
+    // 1. Recover any pending pre-link thread materializations that failed earlier (e.g. HTTP 429)
+    const pendingEntries = Object.entries({ ...(cfg.pendingThreadMaterializations ?? {}) });
+    for (const [hq2ThreadId, pending] of pendingEntries) {
+      const alreadyBound = this.findBindingByHq2ThreadId(hq2ThreadId);
+      if (alreadyBound) {
+        delete cfg.pendingThreadMaterializations?.[hq2ThreadId];
+        await this.saveConfig();
+        continue;
+      }
+      const link =
+        cfg.teamLinks?.[pending.teamId] ?? this.findTeamLinkByBoardChannel(pending.boardChannel);
+      if (!link || link.transport === "cloud_sync" || link.pausedAwaitingCloudDisable === true) {
+        continue;
+      }
+      const materialized = await this.materializeBoardThreadRoot({
+        hq2ThreadId,
+        link,
+        replayFloor: {
+          createdAt: pending.createdAt,
+          messageId: pending.messageId,
+          exclusive: false,
+        },
+      });
+      if (materialized && cfg.pendingThreadMaterializations?.[hq2ThreadId]) {
+        delete cfg.pendingThreadMaterializations[hq2ThreadId];
+        await this.saveConfig();
+      }
+    }
+
+    const bindings = Object.values(cfg.threadBindings ?? {});
+    if (bindings.length === 0) return;
 
     for (const binding of bindings) {
       const link = cfg.teamLinks?.[binding.teamId];
@@ -3535,29 +3816,46 @@ export class SlackChannelBridge {
       try {
         const thread = await this.ctx.boardReadThread(binding.hq2ThreadId);
         if (!thread) continue;
-        const hasReplayFloor = Boolean(
-          binding.replayFloorCreatedAt || binding.replayFloorMessageId,
+
+        // NEVER pass `thread.root` for an already-bound thread: its root already lives at `binding.rootThreadTs`!
+        const sortedReplies = [...(thread.replies ?? [])].sort((a, b) =>
+          compareIsoTimestamps(a.createdAt, b.createdAt),
         );
-        if (hasReplayFloor) {
-          // Root was already materialized/backfilled; replay ONLY replies at or after the durable floor!
-          const sortedReplies = [...(thread.replies ?? [])].sort((a, b) =>
-            compareIsoTimestamps(a.createdAt, b.createdAt),
-          );
-          const floorIdx = binding.replayFloorMessageId
-            ? sortedReplies.findIndex((r) => r.id === binding.replayFloorMessageId)
-            : -1;
-          for (let idx = 0; idx < sortedReplies.length; idx++) {
-            const reply = sortedReplies[idx]!;
-            if (isReplyBeforeReplayFloor(reply, idx, floorIdx, binding)) {
-              continue;
-            }
-            await this.handleOutboundBoardMessage(binding.hq2ThreadId, reply);
+        const floorIdx = binding.replayFloorMessageId
+          ? sortedReplies.findIndex((r) => r.id === binding.replayFloorMessageId)
+          : -1;
+        const wmIdx = binding.deliveredThroughMessageId
+          ? sortedReplies.findIndex((r) => r.id === binding.deliveredThroughMessageId)
+          : -1;
+        const deliveredAfterSet = new Set<string>(binding.deliveredAfterWatermarkIds ?? []);
+
+        for (let idx = 0; idx < sortedReplies.length; idx++) {
+          const reply = sortedReplies[idx]!;
+          if (!reply?.id) continue;
+          if (isReplyBeforeReplayFloor(reply, idx, floorIdx, binding)) {
+            continue;
           }
-        } else {
-          const allMsgs: SlackBoardMessage[] = [thread.root, ...(thread.replies ?? [])];
-          for (const msg of allMsgs) {
-            await this.handleOutboundBoardMessage(binding.hq2ThreadId, msg);
+          if (isReplyAtOrBeforeDeliveryWatermark(reply, idx, wmIdx, binding)) {
+            continue;
           }
+          if (deliveredAfterSet.has(reply.id)) {
+            continue;
+          }
+          if (cfg.outboundDeliveries?.[reply.id]) {
+            continue;
+          }
+          await this.handleOutboundBoardMessage(binding.hq2ThreadId, reply);
+        }
+
+        if (
+          this.advanceContiguousWatermark(
+            binding,
+            sortedReplies,
+            cfg.outboundDeliveries ?? {},
+            binding.slackChannelId,
+          )
+        ) {
+          await this.saveConfig();
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

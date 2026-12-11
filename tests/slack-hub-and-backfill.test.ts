@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
   deterministicAgentIconEmoji,
+  MAX_OUTBOUND_DELIVERIES,
   translateSlackMentionsToBoard,
 } from "../plugins/slack/src/bridge.js";
 import type { SlackSecretStore } from "../plugins/slack/src/secrets.js";
@@ -2706,5 +2707,381 @@ describe("Part 2: On-Demand Pre-Link Thread Materialization & Bounded Backfill",
     const gammaPosts = channelPosts.filter((p) => p.channel === "C_GAMMA");
     expect(gammaPosts).toHaveLength(1);
     expect(gammaPosts[0]!.text).toContain("Previewed historical thread");
+  });
+
+  it("preserves durable pendingThreadMaterializations floor across 429 + restart + second live reply and recovers single-429 pending materializations on reconnect", async () => {
+    const linkedAt = new Date(50_000).toISOString();
+    const makeMsg = (id: string, tick: number, threadId?: string): SlackBoardMessage => ({
+      id,
+      channel: "hq/demo",
+      text: id,
+      createdAt: new Date(tick * 1000).toISOString(),
+      ...(threadId ? { threadId, parentId: threadId } : {}),
+      by: { name: "neon", profile: "demo-neon" },
+    });
+
+    // Sub-case A: first-live hits 429 -> restart -> second-live arrives -> restart -> replayOutboundBoundThreads recovers first-live without duplicating second-live or posting older!
+    {
+      const root = makeMsg("design", 10);
+      const older = makeMsg("older", 30, root.id);
+      const firstLive = makeMsg("first-live", 60, root.id);
+      const secondLive = makeMsg("second-live", 70, root.id);
+      const thread: SlackBoardThread = { root, replies: [older] };
+      const threads = new Map<string, SlackBoardThread>([[root.id, thread]]);
+      const posts: Array<{ text: string; thread_ts?: string }> = [];
+      let refusals = 1;
+      let tsSeq = 1;
+
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-pm1",
+        appToken: "xapp-1-hub-pm1",
+      });
+      const api = new SlackApiClient({
+        fetchImpl: (async (input: string | URL, init?: RequestInit) => {
+          const method = String(input).split("/").pop() ?? "";
+          const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+          if (method === "chat.postMessage") {
+            if (refusals > 0) {
+              refusals--;
+              return new Response(JSON.stringify({ ok: false, error: "ratelimited" }), {
+                status: 429,
+                headers: { "Retry-After": "1" },
+              });
+            }
+            posts.push({
+              text: String(body.text).split("\n")[0]!,
+              thread_ts: typeof body.thread_ts === "string" ? body.thread_ts : undefined,
+            });
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                channel: body.channel,
+                ts: `90.${String(tsSeq++).padStart(6, "0")}`,
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/pm1", messages: [] }), {
+            status: 200,
+          });
+        }) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP_PM1",
+            workspaceTeamId: "T_PM1",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              demo: {
+                teamId: "demo",
+                teamName: "demo",
+                boardChannel: "hq/demo",
+                slackChannelId: "C_PM1",
+                identityMode: "hub_only",
+                linkedAt,
+                transport: "local_socket",
+              },
+            },
+          },
+        },
+        threads,
+      });
+
+      // Boot 1: first-live hits 429 on root materialization -> pending floor durably saved!
+      const rt1 = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        now: () => 90_000,
+        sleep: async () => {},
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await rt1.activate();
+      thread.replies.push(firstLive);
+      await rt1.bridge.handleOutboundBoardMessage(root.id, firstLive);
+      expect(rt1.getConfig().pendingThreadMaterializations?.[root.id]).toMatchObject({
+        messageId: "first-live",
+        createdAt: firstLive.createdAt,
+      });
+      await rt1.dispose();
+
+      // Boot 2: second-live arrives (notice we test bridge directly after normalizeConfig restore, without catchUp firing before second-live!)
+      const rt2 = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        now: () => 91_000,
+        sleep: async () => {},
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      // Load persisted config via activate with no botToken or check via direct bridge?
+      // Here we verify full persistence through normalizeConfig by clearing slackUserId? Better: run catchUp on Boot 3 after second-live!
+      // Instead, test Boot 2 using bridge directly on cloned persisted config (matching restart before reconnect):
+      const savedAfterBoot1 = structuredClone(host.storage.get("slack:config:v1"));
+      await host.ctx.storage.set("slack:config:v1", savedAfterBoot1);
+      // Activate rt2 while socket hasn't replayed yet -> wait: activate() calls catchUpLinkedChannels() when slackUserId && teamLinks exist,
+      // which ALREADY recovers pendingThreadMaterializations on reconnect! Let's verify Sub-case B for activate() recovery,
+      // and test Sub-case A with a clean bridge restart where second-live arrives BEFORE replayOutboundBoundThreads!
+      await rt2.dispose();
+
+      // Sub-case A exact ordering: restart -> second-live arrives BEFORE replayOutboundBoundThreads -> restart -> replayOutboundBoundThreads!
+      let durableCfg = structuredClone(savedAfterBoot1) as Record<string, unknown>;
+      let liveCfg = structuredClone(durableCfg);
+      const { SlackChannelBridge } = await import("../plugins/slack/src/bridge.js");
+      const makeBridge = () => {
+        liveCfg = structuredClone(durableCfg);
+        return new SlackChannelBridge({
+          ctx: host.ctx,
+          api,
+          secretStore,
+          now: () => 92_000,
+          sleep: async () => {},
+          getConfig: () => liveCfg as unknown as import("../plugins/slack/src/types.js").SlackPluginConfig,
+          saveConfig: async () => {
+            durableCfg = structuredClone(liveCfg);
+          },
+        });
+      };
+
+      const b2 = makeBridge();
+      thread.replies.push(secondLive);
+      await b2.handleOutboundBoardMessage(root.id, secondLive);
+      const b3 = makeBridge();
+      await b3.replayOutboundBoundThreads();
+      await b3.backfillTeam({ teamId: "demo", threadIds: [root.id], maxRepliesPerThread: 1, delayMs: 0 });
+
+      const sent = posts.map((p) => p.text);
+      expect(sent.filter((s) => s === "design")).toHaveLength(1);
+      expect(sent.filter((s) => s === "first-live")).toHaveLength(1);
+      expect(sent.filter((s) => s === "second-live")).toHaveLength(1);
+      expect(sent).not.toContain("older");
+    }
+
+    // Sub-case B: single 429 with NO second reply -> cold runtime.activate() recovers pending materialization + first-live via normalizeConfig!
+    {
+      const root = makeMsg("solo", 10);
+      const older = makeMsg("solo-older", 30, root.id);
+      const firstLive = makeMsg("solo-first", 60, root.id);
+      const thread: SlackBoardThread = { root, replies: [older] };
+      const threads = new Map<string, SlackBoardThread>([[root.id, thread]]);
+      const posts: Array<{ text: string; thread_ts?: string }> = [];
+      let refusals = 1;
+      let tsSeq = 1;
+
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-pm2",
+        appToken: "xapp-1-hub-pm2",
+      });
+      const api = new SlackApiClient({
+        fetchImpl: (async (input: string | URL, init?: RequestInit) => {
+          const method = String(input).split("/").pop() ?? "";
+          const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+          if (method === "chat.postMessage") {
+            if (refusals > 0) {
+              refusals--;
+              return new Response(JSON.stringify({ ok: false, error: "ratelimited" }), {
+                status: 429,
+                headers: { "Retry-After": "1" },
+              });
+            }
+            posts.push({
+              text: String(body.text).split("\n")[0]!,
+              thread_ts: typeof body.thread_ts === "string" ? body.thread_ts : undefined,
+            });
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                channel: body.channel,
+                ts: `95.${String(tsSeq++).padStart(6, "0")}`,
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/pm2", messages: [] }), {
+            status: 200,
+          });
+        }) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP_PM2",
+            workspaceTeamId: "T_PM2",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              demo: {
+                teamId: "demo",
+                teamName: "demo",
+                boardChannel: "hq/demo",
+                slackChannelId: "C_PM2",
+                identityMode: "hub_only",
+                linkedAt,
+                transport: "local_socket",
+              },
+            },
+          },
+        },
+        threads,
+      });
+
+      const rt1 = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        now: () => 90_000,
+        sleep: async () => {},
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await rt1.activate();
+      thread.replies.push(firstLive);
+      await rt1.bridge.handleOutboundBoardMessage(root.id, firstLive);
+      expect(posts).toHaveLength(0);
+      await rt1.dispose();
+
+      // Restart through full runtime.activate() (tests normalizeConfig persistence + automatic recovery!)
+      const rt2 = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        now: () => 95_000,
+        sleep: async () => {},
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await rt2.activate();
+      cleanups.push(() => rt2.dispose());
+
+      expect(posts.map((p) => p.text)).toEqual(["solo", "solo-first"]);
+      expect(rt2.getConfig().pendingThreadMaterializations?.[root.id]).toBeUndefined();
+    }
+  });
+
+  it("durable per-binding delivery watermark survives MAX_OUTBOUND_DELIVERIES FIFO turnover on both untruncated and truncated backfill", async () => {
+    const linkedAt = new Date(50_000).toISOString();
+    const makeMsg = (id: string, tick: number, threadId?: string): SlackBoardMessage => ({
+      id,
+      channel: "hq/demo",
+      text: id,
+      createdAt: new Date(tick * 1000).toISOString(),
+      ...(threadId ? { threadId, parentId: threadId } : {}),
+      by: { name: "neon", profile: "demo-neon" },
+    });
+
+    for (const truncate of [false, true]) {
+      const root = makeMsg("design", 10);
+      const designThread: SlackBoardThread = {
+        root,
+        replies: [makeMsg("older", 30, root.id), makeMsg("kept", 45, root.id)],
+      };
+      const busyRoot = makeMsg("busy", 80);
+      const busyThread: SlackBoardThread = { root: busyRoot, replies: [] };
+      const threads = new Map<string, SlackBoardThread>([
+        [root.id, designThread],
+        [busyRoot.id, busyThread],
+      ]);
+
+      const posts: Array<{ text: string; thread_ts?: string }> = [];
+      let tsSeq = 1;
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-fifo",
+        appToken: "xapp-1-hub-fifo",
+      });
+      const api = new SlackApiClient({
+        fetchImpl: (async (input: string | URL, init?: RequestInit) => {
+          const method = String(input).split("/").pop() ?? "";
+          const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+          if (method === "chat.postMessage") {
+            posts.push({
+              text: String(body.text).split("\n")[0]!,
+              thread_ts: typeof body.thread_ts === "string" ? body.thread_ts : undefined,
+            });
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                channel: body.channel,
+                ts: `90.${String(tsSeq++).padStart(6, "0")}`,
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/fifo", messages: [] }), {
+            status: 200,
+          });
+        }) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({
+        initialStorage: {
+          "slack:config:v1": {
+            slackUserId: "U_OP_FIFO",
+            workspaceTeamId: "T_FIFO",
+            channelMappings: [],
+            digestEnabled: false,
+            activeCards: {},
+            teamLinks: {
+              demo: {
+                teamId: "demo",
+                teamName: "demo",
+                boardChannel: "hq/demo",
+                slackChannelId: "C_FIFO",
+                identityMode: "hub_only",
+                linkedAt,
+                transport: "local_socket",
+              },
+            },
+          },
+        },
+        threads,
+      });
+
+      const rt1 = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        now: () => 90_000,
+        sleep: async () => {},
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await rt1.activate();
+
+      await rt1.bridge.backfillTeam({
+        teamId: "demo",
+        threadIds: [root.id],
+        maxRepliesPerThread: truncate ? 1 : 10,
+        delayMs: 0,
+      });
+
+      // Flood MAX_OUTBOUND_DELIVERIES receipts in another thread to age out all "design" receipts via FIFO!
+      await rt1.bridge.handleOutboundBoardMessage(busyRoot.id, busyRoot);
+      for (let i = 0; i < MAX_OUTBOUND_DELIVERIES; i++) {
+        const r = makeMsg(`other-${i}`, 100 + i, busyRoot.id);
+        busyThread.replies.push(r);
+        await rt1.bridge.handleOutboundBoardMessage(busyRoot.id, r);
+      }
+      expect(rt1.getConfig().outboundDeliveries?.["design"]).toBeUndefined();
+      expect(rt1.getConfig().outboundDeliveries?.["kept"]).toBeUndefined();
+      await rt1.dispose();
+
+      // Add a single brand-new reply while offline, then cold restart via runtime.activate() + replay!
+      const next = makeMsg("new-while-offline", 5000, root.id);
+      designThread.replies.push(next);
+      const before = posts.length;
+
+      const rt2 = createSlackPluginRuntime(host.ctx, {
+        secretStore,
+        api,
+        now: () => 5_100_000,
+        sleep: async () => {},
+        webSocketFactory: (url) => new FakeWebSocket(url),
+      });
+      await rt2.activate();
+      cleanups.push(() => rt2.dispose());
+
+      const replayed = posts.slice(before);
+      expect(replayed).toHaveLength(1);
+      expect(replayed[0]!.text).toBe("new-while-offline");
+      expect(replayed[0]!.thread_ts).toBe("90.000001");
+    }
   });
 });
