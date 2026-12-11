@@ -91,30 +91,6 @@ function expandUserPath(raw: string): string {
 export function NewTeamModal(props: NewTeamModalProps) {
   const app = useApp();
   const { columns } = useWindowSize();
-  const hasProbeInfo = Array.isArray(props.harnesses) && props.harnesses.length > 0;
-  const probeById = new Map((props.harnesses ?? []).map((p) => [p.id, p]));
-  const rawInstalled: HarnessId[] = hasProbeInfo
-    ? props.harnesses!.filter((h) => h.available).map((h) => h.id)
-    : props.availableHarnesses;
-  const installedHarnesses: HarnessId[] =
-    props.defaultHarness && rawInstalled.includes(props.defaultHarness)
-      ? [props.defaultHarness, ...rawInstalled.filter((id) => id !== props.defaultHarness)]
-      : rawInstalled;
-  const installedSet = new Set<HarnessId>(installedHarnesses);
-  const missingHarnesses: HarnessId[] = hasProbeInfo
-    ? props.harnesses!.filter((h) => !h.available).map((h) => h.id)
-    : [];
-  const harnesses: HarnessId[] =
-    installedHarnesses.length > 0 || missingHarnesses.length > 0
-      ? [...installedHarnesses, ...missingHarnesses]
-      : ["claude", "agy", "grok", "codex"];
-  const noInstalledHarnesses = installedHarnesses.length === 0;
-  const formatMissingCliErr = (id: HarnessId): string => {
-    const p = probeById.get(id);
-    const name = p?.name ?? id;
-    const hint = p?.installHint ?? `install "${p?.binary ?? id}" and add it to PATH`;
-    return `${name} isn’t installed — install with: ${hint}`;
-  };
   const teamsWithContext = (props.teams ?? []).filter((t) => Boolean(t.context?.trim()));
   const startChoices: TeamStartChoice[] = [
     { kind: "none" },
@@ -146,6 +122,42 @@ export function NewTeamModal(props: NewTeamModalProps) {
   const taskInputRef = useRef<InputRenderable | null>(null);
   const contextInputRef = useRef<InputRenderable | null>(null);
 
+  const selectedHost = hostAliases[hostIdx % Math.max(hostAliases.length, 1)] ?? "local";
+  const selectedHostState = props.hosts.find((h) => h.alias === selectedHost);
+  const isRemoteSoloHost = mode === "solo" && selectedHost !== "local";
+  const effectiveProbes: HarnessProbeResult[] | undefined = isRemoteSoloHost
+    ? selectedHostState?.harnesses
+    : props.harnesses && props.harnesses.length > 0
+      ? props.harnesses
+      : selectedHostState?.harnesses;
+  const hasProbeInfo = Array.isArray(effectiveProbes) && effectiveProbes.length > 0;
+  const probeById = new Map((effectiveProbes ?? []).map((p) => [p.id, p]));
+  const rawInstalled: HarnessId[] = hasProbeInfo
+    ? effectiveProbes!.filter((h) => h.available).map((h) => h.id)
+    : isRemoteSoloHost
+      ? []
+      : props.availableHarnesses;
+  const installedHarnesses: HarnessId[] =
+    props.defaultHarness && rawInstalled.includes(props.defaultHarness)
+      ? [props.defaultHarness, ...rawInstalled.filter((id) => id !== props.defaultHarness)]
+      : rawInstalled;
+  const installedSet = new Set<HarnessId>(installedHarnesses);
+  const missingHarnesses: HarnessId[] = hasProbeInfo
+    ? effectiveProbes!.filter((h) => !h.available).map((h) => h.id)
+    : [];
+  const harnesses: HarnessId[] =
+    installedHarnesses.length > 0 || missingHarnesses.length > 0
+      ? [...installedHarnesses, ...missingHarnesses]
+      : ["claude", "agy", "grok", "codex"];
+  const noInstalledHarnesses = installedHarnesses.length === 0;
+  const formatMissingCliErr = (id: HarnessId): string => {
+    const p = probeById.get(id);
+    const name = p?.name ?? id;
+    const hint = p?.installHint ?? `install "${p?.binary ?? id}" and add it to PATH`;
+    const hostSuffix = isRemoteSoloHost ? ` on host "${selectedHost}"` : "";
+    return `${name} isn’t installed${hostSuffix} — install with: ${hint}`;
+  };
+
   const getLiveTeamName = () =>
     teamNameInputRef.current && !teamNameInputRef.current.isDestroyed && teamNameInputRef.current.focused
       ? teamNameInputRef.current.value
@@ -166,7 +178,6 @@ export function NewTeamModal(props: NewTeamModalProps) {
   const selectedChoice = startChoices[sourceIdx % startChoices.length] ?? { kind: "none" as const };
   const selectedTemplate = selectedChoice.kind === "template" ? selectedChoice.template : null;
   const selectedHarness = harnesses[harnessIdx % harnesses.length] ?? "claude";
-  const selectedHost = hostAliases[hostIdx % Math.max(hostAliases.length, 1)] ?? "local";
   const selectedPerm = PERM_CYCLE[permIdx % PERM_CYCLE.length] ?? "auto";
 
   const hasTemplate = selectedTemplate !== null;
@@ -460,8 +471,16 @@ export function NewTeamModal(props: NewTeamModalProps) {
         if (key.name === "left") setHarnessIdx((i) => (i - 1 + harnesses.length) % harnesses.length);
         if (key.name === "right" || key.name === "space") setHarnessIdx((i) => (i + 1) % harnesses.length);
       } else if (focusedField === 1) {
-        if (key.name === "left") setHostIdx((i) => (i - 1 + Math.max(hostAliases.length, 1)) % Math.max(hostAliases.length, 1));
-        if (key.name === "right" || key.name === "space") setHostIdx((i) => (i + 1) % Math.max(hostAliases.length, 1));
+        if (key.name === "left") {
+          setHostIdx((i) => (i - 1 + Math.max(hostAliases.length, 1)) % Math.max(hostAliases.length, 1));
+          setHarnessIdx(0);
+          setError(null);
+        }
+        if (key.name === "right" || key.name === "space") {
+          setHostIdx((i) => (i + 1) % Math.max(hostAliases.length, 1));
+          setHarnessIdx(0);
+          setError(null);
+        }
       } else if (focusedField === 2) {
         if (key.name === "left") setPermIdx((i) => (i - 1 + PERM_CYCLE.length) % PERM_CYCLE.length);
         if (key.name === "right" || key.name === "space") setPermIdx((i) => (i + 1) % PERM_CYCLE.length);
@@ -678,7 +697,9 @@ export function NewTeamModal(props: NewTeamModalProps) {
             <box marginBottom={1} flexShrink={0}>
               <text fg={T.warn}>
                 {truncateToWidth(
-                  "No coding CLIs detected on PATH — install claude, codex, agy, or grok first.",
+                  isRemoteSoloHost
+                    ? `No coding CLIs detected on host "${selectedHost}" — install claude, codex, agy, or grok there first.`
+                    : "No coding CLIs detected on PATH — install claude, codex, agy, or grok first.",
                   innerW,
                 )}
               </text>

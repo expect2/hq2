@@ -41,24 +41,6 @@ const PERM_CYCLE: PermissionMode[] = ["auto", "accept-edits", "plan", "bypass", 
 export function AddTeammateModal(props: AddTeammateModalProps) {
   const app = useApp();
   const { columns } = useWindowSize();
-  const hasProbeInfo = Array.isArray(props.harnesses) && props.harnesses.length > 0;
-  const probeById = new Map((props.harnesses ?? []).map((p) => [p.id, p]));
-  const rawInstalled: HarnessId[] = hasProbeInfo
-    ? props.harnesses!.filter((h) => h.available).map((h) => h.id)
-    : props.availableHarnesses;
-  const installedHarnesses: HarnessId[] =
-    props.defaultHarness && rawInstalled.includes(props.defaultHarness)
-      ? [props.defaultHarness, ...rawInstalled.filter((id) => id !== props.defaultHarness)]
-      : rawInstalled;
-  const installedSet = new Set<HarnessId>(installedHarnesses);
-  const missingHarnesses: HarnessId[] = hasProbeInfo
-    ? props.harnesses!.filter((h) => !h.available).map((h) => h.id)
-    : [];
-  const harnesses: HarnessId[] =
-    installedHarnesses.length > 0 || missingHarnesses.length > 0
-      ? [...installedHarnesses, ...missingHarnesses]
-      : ["claude", "agy", "grok", "codex"];
-  const noInstalledHarnesses = installedHarnesses.length === 0;
   const hostAliases = props.hosts.map((h) => h.alias);
   const roleChoices: Array<string | null> =
     props.suggestedRoles && props.suggestedRoles.length > 0
@@ -82,6 +64,35 @@ export function AddTeammateModal(props: AddTeammateModalProps) {
   const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
+  const host = hostAliases[hostIdx % Math.max(hostAliases.length, 1)] ?? "local";
+  const selectedHostState = props.hosts.find((h) => h.alias === host);
+  const isRemoteHost = host !== "local";
+  const effectiveProbes: HarnessProbeResult[] | undefined = isRemoteHost
+    ? selectedHostState?.harnesses
+    : props.harnesses && props.harnesses.length > 0
+      ? props.harnesses
+      : selectedHostState?.harnesses;
+  const hasProbeInfo = Array.isArray(effectiveProbes) && effectiveProbes.length > 0;
+  const probeById = new Map((effectiveProbes ?? []).map((p) => [p.id, p]));
+  const rawInstalled: HarnessId[] = hasProbeInfo
+    ? effectiveProbes!.filter((h) => h.available).map((h) => h.id)
+    : isRemoteHost
+      ? []
+      : props.availableHarnesses;
+  const installedHarnesses: HarnessId[] =
+    props.defaultHarness && rawInstalled.includes(props.defaultHarness)
+      ? [props.defaultHarness, ...rawInstalled.filter((id) => id !== props.defaultHarness)]
+      : rawInstalled;
+  const installedSet = new Set<HarnessId>(installedHarnesses);
+  const missingHarnesses: HarnessId[] = hasProbeInfo
+    ? effectiveProbes!.filter((h) => !h.available).map((h) => h.id)
+    : [];
+  const harnesses: HarnessId[] =
+    installedHarnesses.length > 0 || missingHarnesses.length > 0
+      ? [...installedHarnesses, ...missingHarnesses]
+      : ["claude", "agy", "grok", "codex"];
+  const noInstalledHarnesses = installedHarnesses.length === 0;
+
   const updateFocused = (next: number) => {
     const normalized = ((next % fieldCount) + fieldCount) % fieldCount;
     focusedRef.current = normalized;
@@ -100,7 +111,6 @@ export function AddTeammateModal(props: AddTeammateModalProps) {
 
   const selectedRole = hasRoles ? (roleChoices[roleIdx % roleChoices.length] ?? null) : null;
   const harness = harnesses[harnessIdx % harnesses.length] ?? "claude";
-  const host = hostAliases[hostIdx % Math.max(hostAliases.length, 1)] ?? "local";
   const permissions = PERM_CYCLE[permIdx % PERM_CYCLE.length] ?? "auto";
 
   const roleFieldIdx = hasRoles ? 1 : -1;
@@ -159,7 +169,8 @@ export function AddTeammateModal(props: AddTeammateModalProps) {
         const p = probeById.get(harness);
         const name = p?.name ?? harness;
         const hint = p?.installHint ?? `install "${p?.binary ?? harness}" and add it to PATH`;
-        setError(`${name} isn’t installed — install with: ${hint}`);
+        const hostSuffix = isRemoteHost ? ` on host "${host}"` : "";
+        setError(`${name} isn’t installed${hostSuffix} — install with: ${hint}`);
         return;
       }
       submittingRef.current = true;
@@ -199,8 +210,16 @@ export function AddTeammateModal(props: AddTeammateModalProps) {
       if (key.name === "left") setHarnessIdx((i) => (i - 1 + harnesses.length) % harnesses.length);
       if (key.name === "right" || key.name === "space") setHarnessIdx((i) => (i + 1) % harnesses.length);
     } else if (curFocused === hostFieldIdx) {
-      if (key.name === "left") setHostIdx((i) => (i - 1 + Math.max(hostAliases.length, 1)) % Math.max(hostAliases.length, 1));
-      if (key.name === "right" || key.name === "space") setHostIdx((i) => (i + 1) % Math.max(hostAliases.length, 1));
+      if (key.name === "left") {
+        setHostIdx((i) => (i - 1 + Math.max(hostAliases.length, 1)) % Math.max(hostAliases.length, 1));
+        setHarnessIdx(0);
+        setError(null);
+      }
+      if (key.name === "right" || key.name === "space") {
+        setHostIdx((i) => (i + 1) % Math.max(hostAliases.length, 1));
+        setHarnessIdx(0);
+        setError(null);
+      }
     } else if (curFocused === permFieldIdx) {
       if (key.name === "left") setPermIdx((i) => (i - 1 + PERM_CYCLE.length) % PERM_CYCLE.length);
       if (key.name === "right" || key.name === "space") setPermIdx((i) => (i + 1) % PERM_CYCLE.length);
@@ -243,7 +262,9 @@ export function AddTeammateModal(props: AddTeammateModalProps) {
         <box marginBottom={1} flexShrink={0}>
           <text fg={T.warn}>
             {truncateToWidth(
-              "No coding CLIs detected on PATH — install claude, codex, agy, or grok first.",
+              isRemoteHost
+                ? `No coding CLIs detected on host "${host}" — install claude, codex, agy, or grok there first.`
+                : "No coding CLIs detected on PATH — install claude, codex, agy, or grok first.",
               innerW,
             )}
           </text>

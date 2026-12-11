@@ -35,17 +35,20 @@ import type { TmuxController } from "../src/daemon/tmux.js";
 import type {
   AgentSession,
   BoardMessage,
+  CreateSessionParams,
   DaemonEvent,
   DaemonSnapshot,
   HarnessProbeResult,
   Hq2DaemonState,
   Team,
+  TeamAddMemberParams,
 } from "../src/shared/protocol.js";
 import {
   createEmptyWorkspaceState,
   DEFAULT_POINT_PERSON_RANKING,
   teamConversationId,
 } from "../src/shared/workspace.js";
+import { AddTeammateModal } from "../src/tui/modals/AddTeammateModal.js";
 import { NewTeamModal } from "../src/tui/modals/NewTeamModal.js";
 import { SettingsModal } from "../src/tui/modals/SettingsModal.js";
 import { buildActivityItems, formatDeliveryStatusToast } from "../src/tui/redesign/model.js";
@@ -599,6 +602,99 @@ describe("N2 — Validate installed CLI & surface missing-binary errors cleanly"
     expect(onCreateSession).not.toHaveBeenCalled();
     expect(tui.lastFrame()).toContain("isn’t installed");
   });
+
+  it("uses selected remote host harnesses in AddTeammateModal and solo NewTeamModal (while keeping local rejection intact)", async () => {
+    const localProbes = makeFakeHarnessProbes([]);
+    const builderProbes = makeFakeHarnessProbes(["claude"]);
+    const emptyRemoteProbes = makeFakeHarnessProbes([]);
+    const hosts = [
+      { alias: "local", target: "local", status: "connected" as const, harnesses: localProbes },
+      { alias: "builder", target: "builder", status: "connected" as const, harnesses: builderProbes },
+      { alias: "empty-box", target: "empty-box", status: "connected" as const, harnesses: emptyRemoteProbes },
+    ];
+
+    // 1. AddTeammateModal: local blocked -> switching to builder allows submit with host="builder" -> empty-box blocked with remote hint
+    const addCalls: TeamAddMemberParams[] = [];
+    const addTui = await renderTui(
+      createElement(AddTeammateModal, {
+        team: { id: "demo", name: "demo", boardChannel: "hq/demo", cwd: "/tmp/repo", createdAt: new Date().toISOString() },
+        availableHarnesses: [],
+        harnesses: localProbes,
+        hosts,
+        onAdd: async (p: TeamAddMemberParams) => {
+          addCalls.push(p);
+        },
+        onClose: () => {},
+      }),
+      { columns: 110, rows: 32 },
+    );
+    cleanups.push(() => addTui.unmount());
+    await addTui.settle();
+
+    // Submit on local -> blocked
+    addTui.stdin.write("\r");
+    await addTui.settle();
+    expect(addCalls).toHaveLength(0);
+    expect(addTui.lastFrame()).toContain("isn’t installed");
+
+    // Move to Host field (Name -> Harness -> Host) and cycle to "empty-box" -> remote missing-CLI hint
+    for (const k of ["\t", "\t", "\x1b[C", "\x1b[C"]) {
+      addTui.stdin.write(k);
+      await addTui.settle();
+    }
+    expect(addTui.lastFrame()).toContain("empty-box");
+    addTui.stdin.write("\r");
+    await addTui.settle();
+    expect(addCalls).toHaveLength(0);
+    expect(addTui.lastFrame()).toContain('on host "empty-box"');
+
+    // Cycle back left to "builder" -> claude is installed there -> submit succeeds!
+    addTui.stdin.write("\x1b[D");
+    await addTui.settle();
+    expect(addTui.lastFrame()).toContain("builder");
+    addTui.stdin.write("\r");
+    await addTui.settle();
+    expect(addCalls.map((c) => ({ host: c.host, harness: c.harness }))).toEqual([
+      { host: "builder", harness: "claude" },
+    ]);
+
+    // 2. Solo NewTeamModal: local blocked -> switching Host field to "builder" allows launch on builder!
+    const soloCalls: CreateSessionParams[] = [];
+    const soloTui = await renderTui(
+      createElement(NewTeamModal, {
+        cwd: "/tmp/repo",
+        initialMode: "solo",
+        templates: [],
+        hosts,
+        availableHarnesses: [],
+        harnesses: localProbes,
+        onCreateTeam: async () => {},
+        onCreateSession: async (p: CreateSessionParams) => {
+          soloCalls.push(p);
+        },
+        onClose: () => {},
+      }),
+      { columns: 110, rows: 32 },
+    );
+    cleanups.push(() => soloTui.unmount());
+    await soloTui.settle();
+
+    // Move from Harness (field 0) down to Host (field 1), switch right to "builder", then advance to submit
+    soloTui.stdin.write("\x1b[B"); // Down -> Host
+    await soloTui.settle();
+    soloTui.stdin.write("\x1b[C"); // Right -> builder
+    await soloTui.settle();
+    expect(soloTui.lastFrame()).toContain("builder");
+    expect(soloTui.lastFrame()).toContain("(installed)");
+
+    for (let i = 0; i < 4; i += 1) {
+      soloTui.stdin.write("\r");
+      await soloTui.settle();
+    }
+    expect(soloCalls.map((c) => ({ host: c.host, harness: c.harness }))).toEqual([
+      { host: "builder", harness: "claude" },
+    ]);
+  });
 });
 
 describe("N4 & N5 — Dynamic CLI re-detection, lazy skill linking, Assistant auto-enable, `hq2 restart`, and N11 `hq2 doctor`", () => {
@@ -892,7 +988,7 @@ describe("N4 & N5 — Dynamic CLI re-detection, lazy skill linking, Assistant au
     expect(waitUnmanagedSystemd2).not.toHaveBeenCalled();
     expect(logSpy.mock.calls.flat().join("\n")).toContain("Restarted hq2d via systemd (pid 5555");
 
-    // 4. waitForSupervisedDaemonReady throws cleanly on timeout without spawning anything
+    // 4. waitForSupervisedDaemonReady strictly rejects timeout, unchanged old PID, and old-then-offline (A93@1)
     await expect(
       waitForSupervisedDaemonReady({
         hq2Home,
@@ -901,7 +997,61 @@ describe("N4 & N5 — Dynamic CLI re-detection, lazy skill linking, Assistant au
         pollIntervalMs: 10,
         probeSocket: async () => ({ healthy: false, pid: null, sandboxBlocked: false }),
       }),
-    ).rejects.toThrow(/Timed out.*waiting for supervised hq2d/);
+    ).rejects.toThrow(/Timed out.*replace pid 1111/);
+
+    await expect(
+      waitForSupervisedDaemonReady({
+        hq2Home,
+        previousPid: 1111,
+        timeoutMs: 60,
+        pollIntervalMs: 5,
+        probeSocket: async () => ({ healthy: true, pid: 1111, sandboxBlocked: false }),
+      }),
+    ).rejects.toThrow(/Timed out.*replace pid 1111/);
+
+    let offlineProbes = 0;
+    await expect(
+      waitForSupervisedDaemonReady({
+        hq2Home,
+        previousPid: 1111,
+        timeoutMs: 60,
+        pollIntervalMs: 5,
+        probeSocket: async () => {
+          offlineProbes += 1;
+          return offlineProbes === 1
+            ? { healthy: true, pid: 1111, sandboxBlocked: false }
+            : { healthy: false, pid: null, sandboxBlocked: false };
+        },
+      }),
+    ).rejects.toThrow(/Timed out.*replace pid 1111/);
+
+    // 5. Unmanaged handleDaemonRestart never SIGTERMs a stale non-hq2d PID in hq2d.pid (Fable #30)
+    const unmanagedHome = makeTempDir("hq2-unmanaged-stale-");
+    const sleeper = spawn("sleep", ["30"], { stdio: "ignore" });
+    expect(sleeper.pid).toBeDefined();
+    cleanups.push(() => {
+      try {
+        sleeper.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    });
+    const stalePidPath = join(unmanagedHome, "hq2d.pid");
+    writeFileSync(stalePidPath, `${sleeper.pid}\n`, "utf8");
+    const waitUnmanaged = vi.fn(async () => 7777);
+
+    await handleDaemonRestart([], {
+      platform: "linux",
+      homeDir: unmanagedHome,
+      hq2Home: unmanagedHome,
+      exists: () => false, // unmanaged fallback
+      waitForUnmanagedReady: waitUnmanaged,
+    });
+
+    // Unrelated sleep process MUST still be alive, stale PID file unlinked, and fresh daemon started!
+    expect(() => process.kill(sleeper.pid!, 0)).not.toThrow();
+    expect(existsSync(stalePidPath)).toBe(false);
+    expect(waitUnmanaged).toHaveBeenCalledWith(unmanagedHome, 10_000);
   });
 
   it("caches harness --version probes by (resolvedPath, mtimeMs) and re-runs immediately when binary appears or mtime changes", async () => {

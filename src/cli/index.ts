@@ -19,7 +19,11 @@ import {
   getAnalyticsStatus,
   readAnalyticsEvents,
 } from "../shared/analytics.js";
-import { probeHealthyDaemonSocket, runDaemonCli } from "../daemon/entry-cli.js";
+import {
+  isPidHq2Daemon,
+  probeHealthyDaemonSocket,
+  runDaemonCli,
+} from "../daemon/entry-cli.js";
 import {
   probeIde2SupportsReview,
   resolveBinEntry,
@@ -4038,12 +4042,14 @@ export interface WaitForSupervisedDaemonOptions {
     timeoutMs?: number,
   ) => Promise<{ healthy: boolean; pid: number | null; sandboxBlocked: boolean }>;
   readPid?: (pidPath: string) => { pid: number | null; alive: boolean; sandboxBlocked: boolean };
+  isPidHq2Daemon?: (pid: number) => boolean;
 }
 
 /**
  * Polls the supervised daemon's Unix socket until healthy without EVER passing `autoStart: true`
  * (preventing a race against launchd / systemd that would spawn an unmanaged duplicate `hq2d`).
- * When `previousPid` was running before restart, waits for a new PID to come up before returning.
+ * When `previousPid` was running before restart, strictly requires a verified replacement PID
+ * distinct from `previousPid` (never reporting timeout/unchanged PID as a successful restart).
  */
 export async function waitForSupervisedDaemonReady(
   options: WaitForSupervisedDaemonOptions,
@@ -4053,18 +4059,31 @@ export async function waitForSupervisedDaemonReady(
   const pollIntervalMs = options.pollIntervalMs ?? 100;
   const probeSocket = options.probeSocket ?? probeHealthyDaemonSocket;
   const readPid = options.readPid ?? inspectExistingDaemonPid;
+  const checkIsHq2Daemon = options.isPidHq2Daemon ?? isPidHq2Daemon;
 
   const deadline = Date.now() + timeoutMs;
-  let lastHealthyPid: number | null = null;
 
   while (Date.now() < deadline) {
     const remaining = Math.max(50, deadline - Date.now());
     const probe = await probeSocket(paths.socketPath, Math.min(500, remaining));
     if (probe.healthy) {
-      const pid = probe.pid ?? readPid(paths.pidPath).pid;
-      lastHealthyPid = pid;
-      if (!options.previousPid || (pid !== null && pid !== options.previousPid)) {
-        return pid;
+      if (!options.previousPid) {
+        return probe.pid ?? readPid(paths.pidPath).pid;
+      }
+      if (probe.pid !== null) {
+        if (probe.pid !== options.previousPid) {
+          return probe.pid;
+        }
+      } else {
+        const pidInfo = readPid(paths.pidPath);
+        if (
+          pidInfo.alive &&
+          pidInfo.pid !== null &&
+          pidInfo.pid !== options.previousPid &&
+          checkIsHq2Daemon(pidInfo.pid)
+        ) {
+          return pidInfo.pid;
+        }
       }
     }
     const sleepMs = Math.min(pollIntervalMs, Math.max(0, deadline - Date.now()));
@@ -4073,11 +4092,10 @@ export async function waitForSupervisedDaemonReady(
     }
   }
 
-  if (lastHealthyPid !== null) {
-    return lastHealthyPid;
-  }
   throw new Error(
-    `Timed out after ${timeoutMs}ms waiting for supervised hq2d to become ready on ${paths.socketPath}.`,
+    options.previousPid
+      ? `Timed out after ${timeoutMs}ms waiting for supervised hq2d to replace pid ${options.previousPid} on ${paths.socketPath}.`
+      : `Timed out after ${timeoutMs}ms waiting for supervised hq2d to become ready on ${paths.socketPath}.`,
   );
 }
 
@@ -4093,6 +4111,7 @@ export interface DaemonRestartDeps {
   ) => { status: number | null; stdout?: string; stderr?: string };
   probeSocket?: WaitForSupervisedDaemonOptions["probeSocket"];
   readPid?: WaitForSupervisedDaemonOptions["readPid"];
+  isPidHq2Daemon?: (pid: number) => boolean;
   waitForUnmanagedReady?: (hq2Home: string, timeoutMs?: number) => Promise<number | null>;
   timeoutMs?: number;
   pollIntervalMs?: number;
@@ -4135,6 +4154,7 @@ export async function handleDaemonRestart(
     deps?.runCmd ??
     ((cmd: string, cmdArgs: string[]) => spawnSync(cmd, cmdArgs, { encoding: "utf8" }));
   const readPid = deps?.readPid ?? inspectExistingDaemonPid;
+  const checkIsHq2Daemon = deps?.isPidHq2Daemon ?? isPidHq2Daemon;
   const probeSocket = deps?.probeSocket ?? probeHealthyDaemonSocket;
   const waitUnmanaged = deps?.waitForUnmanagedReady ?? waitForDaemonReadyPid;
   const timeoutMs = deps?.timeoutMs ?? 10_000;
@@ -4170,6 +4190,7 @@ export async function handleDaemonRestart(
             pollIntervalMs,
             probeSocket,
             readPid,
+            isPidHq2Daemon: checkIsHq2Daemon,
           });
           console.log(
             `Restarted hq2d via launchd (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
@@ -4210,25 +4231,34 @@ export async function handleDaemonRestart(
   }
 
   const existing = readPid(paths.pidPath);
-  if (existing.sandboxBlocked) {
-    throw new Error(
-      `Refusing to restart live unsandboxed hq2d (pid ${existing.pid ?? "?"}) from inside a sandbox.`,
-    );
-  }
-  if (existing.alive && existing.pid) {
-    try {
-      process.kill(existing.pid, "SIGTERM");
-    } catch {
-      // ignore if already exited
-    }
-    const deadline = Date.now() + 5_000;
-    while (Date.now() < deadline) {
+  if (existing.pid && (existing.alive || existing.sandboxBlocked)) {
+    const confirmedHq2d = checkIsHq2Daemon(existing.pid);
+    if (!confirmedHq2d) {
+      // Stale PID recycled by an unrelated process: unlink stale PID file, NEVER signal it!
       try {
-        process.kill(existing.pid, 0);
+        if (existsSync(paths.pidPath)) unlinkSync(paths.pidPath);
       } catch {
-        break;
+        // ignore
       }
-      await new Promise((r) => setTimeout(r, 50));
+    } else if (existing.sandboxBlocked) {
+      throw new Error(
+        `Refusing to restart live unsandboxed hq2d (pid ${existing.pid}) from inside a sandbox.`,
+      );
+    } else if (existing.alive) {
+      try {
+        process.kill(existing.pid, "SIGTERM");
+      } catch {
+        // ignore if already exited
+      }
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(existing.pid, 0);
+        } catch {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
     }
   }
 
