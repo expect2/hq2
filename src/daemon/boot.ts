@@ -14,7 +14,7 @@ const execFileAsync = promisify(execFile);
 
 export const MACOS_LAUNCH_AGENT_LABEL = "dev.expect2.hq2d";
 export const LINUX_SYSTEMD_UNIT_NAME = "hq2d.service";
-export const HQ2_DAEMON_COMMAND_RE = /hq2d|hq2.*daemon|entry\.ts/;
+export const HQ2_DAEMON_COMMAND_RE = /hq2d|\bhq2(\.mjs)?\s+daemon\b|daemon\/entry\.ts/;
 
 export type BootExecFile = (
   file: string,
@@ -199,17 +199,19 @@ function tryUnlinkStalePid(pidPath: string): void {
 /**
  * Confirms whether an unmanaged `hq2d` is genuinely running for `hq2Home` via:
  *  1) A live `hq2d` Unix socket handshake, OR
- *  2) `ps -p <pid> -o command=` matching `hq2d` / `hq2 ... daemon` / `entry.ts`.
- * If `hq2d.pid` points to a recycled unrelated process (or dead PID), unlinks the
- * stale pidfile and returns `{ pid: null, alive: false }`.
+ *  2) `ps -p <pid> -o command=` matching `HQ2_DAEMON_COMMAND_RE`.
+ * Fails safe (preserves `hq2d.pid` and returns `{ alive: true }`) when sandboxed
+ * or when `ps` fails; only unlinks `hq2d.pid` when the PID is dead or `ps` cleanly
+ * confirms an unrelated recycled process.
  */
 export async function detectVerifiedRunningDaemon(options: {
   hq2Home: string;
   execFile?: BootExecFile;
+  inspectPid?: typeof inspectExistingDaemonPid;
 }): Promise<{ pid: number | null; alive: boolean }> {
   const paths = getHq2Paths(options.hq2Home);
   const exec = options.execFile ?? defaultExecFile;
-  const pidInfo = inspectExistingDaemonPid(paths.pidPath);
+  const pidInfo = (options.inspectPid ?? inspectExistingDaemonPid)(paths.pidPath);
 
   if (existsSync(paths.socketPath)) {
     const client = new Hq2Client({
@@ -220,11 +222,19 @@ export async function detectVerifiedRunningDaemon(options: {
     try {
       await client.connect();
       return { pid: pidInfo.pid, alive: true };
-    } catch {
+    } catch (err) {
+      const errCode = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (errCode === "EPERM" || errCode === "EACCES") {
+        return { pid: pidInfo.pid, alive: true };
+      }
       // Socket did not complete an hq2d handshake; fall through to PID verification
     } finally {
       client.close();
     }
+  }
+
+  if (pidInfo.sandboxBlocked) {
+    return { pid: pidInfo.pid, alive: true };
   }
 
   if (!pidInfo.alive || pidInfo.pid === null) {
@@ -237,18 +247,20 @@ export async function detectVerifiedRunningDaemon(options: {
   try {
     const psRes = await exec("ps", ["-p", String(pidInfo.pid), "-o", "command="]);
     const cmd = psRes.stdout.trim();
+    if (!cmd) {
+      // ps exited cleanly with empty output -> process is already gone
+      tryUnlinkStalePid(paths.pidPath);
+      return { pid: null, alive: false };
+    }
     if (HQ2_DAEMON_COMMAND_RE.test(cmd)) {
       return { pid: pidInfo.pid, alive: true };
     }
     // Live PID belongs to an unrelated recycled process -> treat hq2d.pid as stale
     tryUnlinkStalePid(paths.pidPath);
     return { pid: null, alive: false };
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code !== "ENOENT") {
-      tryUnlinkStalePid(paths.pidPath);
-    }
-    return { pid: null, alive: false };
+  } catch {
+    // Any ps error (permission denied, timeout, missing binary): fail safe without unlinking
+    return { pid: pidInfo.pid, alive: true };
   }
 }
 

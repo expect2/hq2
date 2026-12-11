@@ -317,7 +317,7 @@ else
     RUNNING_PID="$(tr -d '[:space:]' < "$HQ2_HOME/hq2d.pid" 2>/dev/null || true)"
     if [ -n "$RUNNING_PID" ] && kill -0 "$RUNNING_PID" 2>/dev/null; then
       RUNNING_CMD="$(ps -p "$RUNNING_PID" -o command= 2>/dev/null || true)"
-      if printf "%s" "$RUNNING_CMD" | grep -Eq 'hq2d|hq2.*daemon|entry\.ts'; then
+      if printf "%s" "$RUNNING_CMD" | grep -Eq 'hq2d|(^|[[:space:]/])hq2(\.mjs)?[[:space:]]+daemon([[:space:]]|$)|daemon/entry\.ts'; then
         warn "An unmanaged hq2d process (pid $RUNNING_PID) is already running and boot setup was skipped (HQ2_SKIP_BOOT=1). Restart it (e.g. 'hq2 down && hq2') so it picks up the new build."
         INSTALL_WARNINGS=$((INSTALL_WARNINGS + 1))
       fi

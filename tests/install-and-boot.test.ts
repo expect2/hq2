@@ -24,6 +24,7 @@ import {
   type BootExecFile,
   checkLinuxLingerStatus,
   detectVerifiedRunningDaemon,
+  HQ2_DAEMON_COMMAND_RE,
   installBootPersistence,
   MACOS_LAUNCH_AGENT_LABEL,
   renderLaunchdPlist,
@@ -585,6 +586,62 @@ while true; do sleep 0.1; done
     expect(verified).toEqual({ pid: unrelated.pid, alive: true });
     expect(existsSync(pidPath)).toBe(true);
   });
+
+  it("Fable #32: preserves hq2d.pid and fails safe on ps error or sandboxBlocked, and rejects non-daemon commands like vim hq2-daemon-notes.md", async () => {
+    expect(HQ2_DAEMON_COMMAND_RE.test("vim hq2-daemon-notes.md")).toBe(false);
+    expect(HQ2_DAEMON_COMMAND_RE.test("cat /tmp/entry.ts")).toBe(false);
+    expect(HQ2_DAEMON_COMMAND_RE.test("hq2d")).toBe(true);
+    expect(HQ2_DAEMON_COMMAND_RE.test("bun /Users/dev/.hq2/app/dist/hq2d.mjs")).toBe(true);
+    expect(HQ2_DAEMON_COMMAND_RE.test("/Users/dev/.local/bin/hq2 daemon")).toBe(true);
+    expect(HQ2_DAEMON_COMMAND_RE.test("bun /repo/bin/hq2.mjs daemon")).toBe(true);
+    expect(HQ2_DAEMON_COMMAND_RE.test("bun /repo/src/daemon/entry.ts")).toBe(true);
+
+    const tmp = makeTempDir("hq2-pid-failsafe-");
+    const hq2Home = join(tmp, ".hq2");
+    mkdirSync(hq2Home, { recursive: true });
+    const pidPath = join(hq2Home, "hq2d.pid");
+
+    const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      stdio: "ignore",
+    });
+    cleanups.push(() => {
+      try {
+        unrelated.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    });
+    writeFileSync(pidPath, `${unrelated.pid}\n`, "utf8");
+
+    // 1. When ps throws (e.g. permission error / timeout / missing binary), keep hq2d.pid and report alive: true
+    const onPsError = await detectVerifiedRunningDaemon({
+      hq2Home,
+      execFile: async () => {
+        throw new Error("ps EPERM");
+      },
+    });
+    expect(onPsError).toEqual({ pid: unrelated.pid, alive: true });
+    expect(existsSync(pidPath)).toBe(true);
+
+    // 2. When inspectExistingDaemonPid reports sandboxBlocked: true, keep hq2d.pid and report alive: true
+    const onSandboxBlocked = await detectVerifiedRunningDaemon({
+      hq2Home,
+      inspectPid: () => ({ pid: unrelated.pid!, alive: true, sandboxBlocked: true }),
+      execFile: async () => {
+        throw new Error("should not even need ps when sandboxBlocked");
+      },
+    });
+    expect(onSandboxBlocked).toEqual({ pid: unrelated.pid, alive: true });
+    expect(existsSync(pidPath)).toBe(true);
+
+    // 3. When ps cleanly reports an unrelated command like "vim hq2-daemon-notes.md", unlink stale hq2d.pid
+    const onUnrelatedCmd = await detectVerifiedRunningDaemon({
+      hq2Home,
+      execFile: async () => ({ stdout: "vim hq2-daemon-notes.md\n", stderr: "" }),
+    });
+    expect(onUnrelatedCmd).toEqual({ pid: null, alive: false });
+    expect(existsSync(pidPath)).toBe(false);
+  });
 });
 
 describe("F9 & F6: Skill linking clarity, ensureHarnessSkillLinks, and hq2 uninstall", () => {
@@ -1005,7 +1062,7 @@ exit 0
     mkdirSync(hq2Home, { recursive: true });
     writeFileSync(join(hq2Home, "hq2d.pid"), `${process.pid}\n`, "utf8");
 
-    const stalePidRun = runMac({ HQ2_SKIP_BOOT: "1", FAKE_PS_CMD: "/bin/sleep 3600" });
+    const stalePidRun = runMac({ HQ2_SKIP_BOOT: "1", FAKE_PS_CMD: "vim hq2-daemon-notes.md" });
     expect(stalePidRun.status).toBe(0);
     expect(stalePidRun.stderr).not.toContain("HQ2_SKIP_BOOT=1");
 
