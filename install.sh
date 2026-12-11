@@ -5,13 +5,22 @@ set -euo pipefail
 # Usage:
 #   ./install.sh                                # Install from current checkout
 #   curl -fsSL https://raw.githubusercontent.com/expect2/hq2/main/install.sh | bash
+# Optional env vars:
+#   HQ2_HOME             Data directory (default: $HOME/.hq2)
+#   HQ2_BIN_DIR          Symlink directory (default: $HOME/.local/bin)
+#   HQ2_REPO_URL         Git remote URL (default: https://github.com/expect2/hq2.git)
+#   HQ2_REF              Optional branch, tag, or commit SHA to install
+#   HQ2_SKIP_BOOT=1      Skip launchd/systemd boot service setup
+#   HQ2_NO_MODIFY_PATH=1 Skip updating ~/.zprofile or ~/.profile when BIN_DIR is not on PATH
 
 HQ2_HOME="${HQ2_HOME:-$HOME/.hq2}"
 INSTALL_DIR="$HQ2_HOME/app"
 BIN_DIR="${HQ2_BIN_DIR:-$HOME/.local/bin}"
 REPO_URL="${HQ2_REPO_URL:-https://github.com/expect2/hq2.git}"
+HQ2_REF="${HQ2_REF:-}"
 
 say() { printf "\033[1m[hq2]\033[0m %s\n" "$*"; }
+warn() { printf "\033[33m[hq2] warning:\033[0m %s\n" "$*" >&2; }
 die() { printf "\033[31m[hq2] error:\033[0m %s\n" "$*" >&2; exit 1; }
 
 OS_NAME="$(uname -s 2>/dev/null || echo unknown)"
@@ -63,6 +72,9 @@ BUN_VERSION=""
 if ! command -v bun >/dev/null 2>&1; then
   BUN_STATUS="missing"
   MISSING_DEPS+=("bun")
+  if [ "$OS_NAME" = "Linux" ] && ! command -v unzip >/dev/null 2>&1; then
+    MISSING_DEPS+=("unzip")
+  fi
 else
   BUN_VERSION="$(bun --version 2>/dev/null || echo "0.0.0")"
   if version_lt "$BUN_VERSION" "1.4.4"; then
@@ -111,6 +123,13 @@ if [ "${#MISSING_DEPS[@]}" -gt 0 ]; then
           fi
         fi
         ;;
+      unzip)
+        printf "  • \033[1munzip\033[0m is not installed (required by the Bun installer).\n" >&2
+        printf "    Install with:\n" >&2
+        printf "      Ubuntu/Debian: sudo apt update && sudo apt install -y unzip\n" >&2
+        printf "      Fedora/RHEL:   sudo dnf install -y unzip\n" >&2
+        printf "      Arch:          sudo pacman -S unzip\n\n" >&2
+        ;;
     esac
   done
 
@@ -131,10 +150,60 @@ if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/package.json" ] && [ -f "$SCRIPT_DI
 else
   say "Cloning/updating hq2 into $INSTALL_DIR"
   if [ -d "$INSTALL_DIR/.git" ]; then
-    git -C "$INSTALL_DIR" pull --ff-only
+    if [ -n "$HQ2_REF" ]; then
+      say "Updating $INSTALL_DIR to ref: $HQ2_REF"
+      if git -C "$INSTALL_DIR" fetch --tags origin "+refs/heads/$HQ2_REF:refs/remotes/origin/$HQ2_REF" 2>/dev/null; then
+        git -C "$INSTALL_DIR" checkout -B "$HQ2_REF" "refs/remotes/origin/$HQ2_REF"
+      else
+        if ! git -C "$INSTALL_DIR" fetch --tags origin "$HQ2_REF" 2>/dev/null; then
+          if [ -f "$INSTALL_DIR/.git/shallow" ]; then
+            git -C "$INSTALL_DIR" fetch --unshallow --tags origin
+          else
+            git -C "$INSTALL_DIR" fetch --tags origin
+          fi
+        fi
+        if git -C "$INSTALL_DIR" rev-parse --verify --quiet "${HQ2_REF}^{commit}" >/dev/null; then
+          git -C "$INSTALL_DIR" checkout --detach "${HQ2_REF}^{commit}"
+        else
+          git -C "$INSTALL_DIR" checkout --detach FETCH_HEAD
+        fi
+      fi
+    else
+      CURRENT_BRANCH="$(git -C "$INSTALL_DIR" symbolic-ref --short -q HEAD || true)"
+      if [ -n "$CURRENT_BRANCH" ]; then
+        git -C "$INSTALL_DIR" pull --ff-only
+      else
+        git -C "$INSTALL_DIR" fetch origin
+        DEFAULT_BRANCH="$(git -C "$INSTALL_DIR" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || true)"
+        if [ -z "$DEFAULT_BRANCH" ]; then
+          git -C "$INSTALL_DIR" remote set-head origin -a >/dev/null 2>&1 || true
+          DEFAULT_BRANCH="$(git -C "$INSTALL_DIR" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || true)"
+        fi
+        if [ -z "$DEFAULT_BRANCH" ]; then
+          if git -C "$INSTALL_DIR" show-ref --verify --quiet refs/remotes/origin/main; then
+            DEFAULT_BRANCH="main"
+          elif git -C "$INSTALL_DIR" show-ref --verify --quiet refs/remotes/origin/master; then
+            DEFAULT_BRANCH="master"
+          else
+            die "Unable to determine default branch for $INSTALL_DIR (currently on detached HEAD). Set HQ2_REF=<branch|tag|sha> to select a ref."
+          fi
+        fi
+        say "Checkout in $INSTALL_DIR was on detached HEAD; switching to $DEFAULT_BRANCH"
+        git -C "$INSTALL_DIR" checkout -B "$DEFAULT_BRANCH" "refs/remotes/origin/$DEFAULT_BRANCH"
+      fi
+    fi
   else
     rm -rf "$INSTALL_DIR"
-    git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
+    if [ -n "$HQ2_REF" ]; then
+      say "Cloning hq2 at ref: $HQ2_REF"
+      if ! git clone --depth 1 --branch "$HQ2_REF" "$REPO_URL" "$INSTALL_DIR" 2>/dev/null; then
+        rm -rf "$INSTALL_DIR"
+        git clone "$REPO_URL" "$INSTALL_DIR"
+        git -C "$INSTALL_DIR" checkout --detach "$HQ2_REF"
+      fi
+    else
+      git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
+    fi
   fi
   SRC_DIR="$INSTALL_DIR"
 fi
@@ -148,17 +217,93 @@ ln -sf "$SRC_DIR/bin/hq2.mjs" "$BIN_DIR/hq2"
 
 say "Installed hq2 -> $BIN_DIR/hq2"
 
-if ! command -v hq2 >/dev/null 2>&1; then
-  say "Add $BIN_DIR to your PATH:"
-  echo "  export PATH=\"$BIN_DIR:\$PATH\""
+path_contains() {
+  case ":$PATH:" in
+    *":$1:"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+if ! path_contains "$BIN_DIR"; then
+  if [ "${HQ2_NO_MODIFY_PATH:-0}" != "1" ]; then
+    RC_FILE=""
+    if [ "$OS_NAME" = "Darwin" ]; then
+      case "${SHELL:-/bin/zsh}" in
+        */bash) RC_FILE="$HOME/.bash_profile" ;;
+        *) RC_FILE="$HOME/.zprofile" ;;
+      esac
+    elif [ "$OS_NAME" = "Linux" ]; then
+      RC_FILE="$HOME/.profile"
+    fi
+
+    if [ -n "$RC_FILE" ]; then
+      if [ -f "$RC_FILE" ] && grep -Fq "# Added by hq2 installer" "$RC_FILE" 2>/dev/null; then
+        : # Already added by hq2 installer
+      else
+        RC_WRITABLE=0
+        if [ -e "$RC_FILE" ]; then
+          [ -w "$RC_FILE" ] && RC_WRITABLE=1
+        else
+          [ -w "$(dirname "$RC_FILE")" ] && RC_WRITABLE=1
+        fi
+
+        if [ "$RC_WRITABLE" -eq 1 ]; then
+          if [ "$BIN_DIR" = "$HOME/.local/bin" ]; then
+            PATH_EXPORT_ENTRY='$HOME/.local/bin'
+          else
+            PATH_EXPORT_ENTRY="$BIN_DIR"
+          fi
+          {
+            printf '\n# Added by hq2 installer\n'
+            printf 'export PATH="%s:$PATH"\n' "$PATH_EXPORT_ENTRY"
+          } >> "$RC_FILE"
+          say "Added $BIN_DIR to PATH in $RC_FILE"
+        else
+          say "Add $BIN_DIR to your PATH:"
+          echo "  export PATH=\"$BIN_DIR:\$PATH\""
+        fi
+      fi
+    fi
+  else
+    say "Add $BIN_DIR to your PATH:"
+    echo "  export PATH=\"$BIN_DIR:\$PATH\""
+  fi
 fi
 
+INSTALL_WARNINGS=0
+
 say "Installing hq2 agent coordination skill..."
-"$BIN_DIR/hq2" install-skill || true
+SKILL_OUT=""
+SKILL_RC=0
+SKILL_OUT="$("$BIN_DIR/hq2" install-skill 2>&1)" || SKILL_RC=$?
+if [ -n "$SKILL_OUT" ]; then
+  printf "%s\n" "$SKILL_OUT"
+fi
+if [ "$SKILL_RC" -ne 0 ]; then
+  warn "hq2 install-skill failed (exit $SKILL_RC); run '$BIN_DIR/hq2 install-skill' to retry."
+  INSTALL_WARNINGS=$((INSTALL_WARNINGS + 1))
+fi
 
 if [ "${HQ2_SKIP_BOOT:-0}" != "1" ]; then
   say "Configuring user-space hq2d boot persistence..."
-  "$BIN_DIR/hq2" internal install-boot || true
+  BOOT_OUT=""
+  BOOT_RC=0
+  BOOT_OUT="$("$BIN_DIR/hq2" internal install-boot 2>&1)" || BOOT_RC=$?
+  if [ -n "$BOOT_OUT" ]; then
+    printf "%s\n" "$BOOT_OUT"
+  fi
+  if [ "$BOOT_RC" -ne 0 ]; then
+    warn "hq2 internal install-boot failed (exit $BOOT_RC); run '$BIN_DIR/hq2 internal install-boot' to retry."
+    INSTALL_WARNINGS=$((INSTALL_WARNINGS + 1))
+  fi
+else
+  if [ -f "$HQ2_HOME/hq2d.pid" ]; then
+    RUNNING_PID="$(tr -d '[:space:]' < "$HQ2_HOME/hq2d.pid" 2>/dev/null || true)"
+    if [ -n "$RUNNING_PID" ] && kill -0 "$RUNNING_PID" 2>/dev/null; then
+      warn "An unmanaged hq2d process (pid $RUNNING_PID) is already running and boot setup was skipped (HQ2_SKIP_BOOT=1). Restart it (e.g. 'hq2 down && hq2') so it picks up the new build."
+      INSTALL_WARNINGS=$((INSTALL_WARNINGS + 1))
+    fi
+  fi
 fi
 
 if ! command -v vercel >/dev/null 2>&1; then
@@ -167,4 +312,16 @@ else
   say "Tip: run 'hq2 board setup' (or press 'B' inside hq2) to connect your Vercel Board."
 fi
 
-say "Done! Run 'hq2' to open the cockpit."
+if ! command -v hq2 >/dev/null 2>&1; then
+  if [ "$INSTALL_WARNINGS" -gt 0 ]; then
+    say "Done (with $INSTALL_WARNINGS warning(s) above). Open a new terminal (or run: export PATH=\"$BIN_DIR:\$PATH\"), then run: hq2"
+  else
+    say "Done! Open a new terminal (or run: export PATH=\"$BIN_DIR:\$PATH\"), then run: hq2"
+  fi
+else
+  if [ "$INSTALL_WARNINGS" -gt 0 ]; then
+    say "Done (with $INSTALL_WARNINGS warning(s) above). Run 'hq2' to open the cockpit."
+  else
+    say "Done! Run 'hq2' to open the cockpit."
+  fi
+fi

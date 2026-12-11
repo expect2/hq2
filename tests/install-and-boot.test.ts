@@ -1,0 +1,933 @@
+import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  assertSafePurgeTarget,
+  performUninstall,
+  printDiagnosticsSummary,
+  runCli,
+} from "../src/cli/index.js";
+import {
+  type BootExecFile,
+  checkLinuxLingerStatus,
+  installBootPersistence,
+  MACOS_LAUNCH_AGENT_LABEL,
+  renderLaunchdPlist,
+  renderSystemdUnit,
+  uninstallBootPersistence,
+} from "../src/daemon/boot.js";
+import {
+  ensureHarnessSkillLinks,
+  ensureHq2AgentSkills,
+  uninstallHq2Skill,
+} from "../src/daemon/skill-install.js";
+import { buildUserPathEnv, ensureStandardUserPath } from "../src/shared/paths.js";
+
+const REPO_ROOT = resolve(import.meta.dirname, "..");
+const INSTALL_SH = join(REPO_ROOT, "install.sh");
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) {
+    await fn();
+  }
+});
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function writeExecutable(filePath: string, content: string): void {
+  writeFileSync(filePath, content, "utf8");
+  chmodSync(filePath, 0o755);
+}
+
+describe("N8: Platform-aware PATH & non-frozen boot service units", () => {
+  it("excludes /opt/homebrew on Linux and includes it on macOS", () => {
+    const tmp = makeTempDir("hq2-path-n8-");
+    const homeDir = join(tmp, "home");
+    for (const sub of [".local/bin", ".bun/bin", ".npm-global/bin", ".cargo/bin"]) {
+      mkdirSync(join(homeDir, sub), { recursive: true });
+    }
+
+    const linuxPath = buildUserPathEnv({
+      platform: "linux",
+      homeDir,
+      basePath: "/usr/bin:/bin",
+      probeLoginShell: false,
+    });
+    const linuxParts = linuxPath.split(":");
+    expect(linuxParts).not.toContain("/opt/homebrew/bin");
+    expect(linuxParts).not.toContain("/opt/homebrew/sbin");
+    expect(linuxParts).toContain(join(homeDir, ".local", "bin"));
+    expect(linuxParts).toContain(join(homeDir, ".bun", "bin"));
+    expect(linuxParts).toContain(join(homeDir, ".npm-global", "bin"));
+    expect(linuxParts).toContain(join(homeDir, ".cargo", "bin"));
+    // User tool dirs take precedence over /usr/bin
+    expect(linuxParts.indexOf(join(homeDir, ".local", "bin"))).toBeLessThan(
+      linuxParts.indexOf("/usr/bin"),
+    );
+
+    const darwinPath = buildUserPathEnv({
+      platform: "darwin",
+      homeDir,
+      basePath: "/usr/bin:/bin",
+      probeLoginShell: false,
+    });
+    const darwinParts = darwinPath.split(":");
+    expect(darwinParts).toContain("/opt/homebrew/bin");
+    expect(darwinParts).toContain("/opt/homebrew/sbin");
+    expect(darwinParts).toContain(join(homeDir, ".local", "bin"));
+  });
+
+  it("ensureStandardUserPath picks up newly created user tool dirs dynamically", () => {
+    const tmp = makeTempDir("hq2-path-refresh-");
+    const homeDir = join(tmp, "home");
+    mkdirSync(homeDir, { recursive: true });
+    const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin" };
+
+    const first = ensureStandardUserPath(env, {
+      platform: "linux",
+      homeDir,
+      probeLoginShell: false,
+    });
+    expect(first.split(":")).not.toContain(join(homeDir, ".cargo", "bin"));
+
+    mkdirSync(join(homeDir, ".cargo", "bin"), { recursive: true });
+    const second = ensureStandardUserPath(env, {
+      platform: "linux",
+      homeDir,
+      probeLoginShell: false,
+    });
+    expect(second.split(":")).toContain(join(homeDir, ".cargo", "bin"));
+    expect(second.split(":")).not.toContain("/opt/homebrew/bin");
+  });
+
+  it("renderSystemdUnit omits /opt/homebrew and does not freeze stale install-time PATH", () => {
+    const tmp = makeTempDir("hq2-unit-");
+    const homeDir = join(tmp, "home");
+    const prevPath = process.env.PATH;
+    process.env.PATH = `/tmp/ephemeral-install-only-venv/bin:/opt/homebrew/bin:${prevPath ?? ""}`;
+    try {
+      const unit = renderSystemdUnit({
+        hq2Bin: join(homeDir, ".local", "bin", "hq2"),
+        homeDir,
+        runtimeBinDir: join(homeDir, ".bun", "bin"),
+      });
+      expect(unit).toContain(`ExecStart=${join(homeDir, ".local", "bin", "hq2")} daemon`);
+      expect(unit).not.toContain("/opt/homebrew");
+      expect(unit).not.toContain("/tmp/ephemeral-install-only-venv/bin");
+      expect(unit).toContain(join(homeDir, ".local", "bin"));
+      expect(unit).toContain(join(homeDir, ".bun", "bin"));
+      expect(unit).toContain(join(homeDir, ".npm-global", "bin"));
+      expect(unit).toContain(join(homeDir, ".cargo", "bin"));
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
+
+  it("renderLaunchdPlist includes macOS Homebrew + user dirs without freezing stale install-time PATH", () => {
+    const tmp = makeTempDir("hq2-plist-");
+    const homeDir = join(tmp, "home");
+    const prevPath = process.env.PATH;
+    process.env.PATH = `/tmp/ephemeral-install-only-venv/bin:${prevPath ?? ""}`;
+    try {
+      const plist = renderLaunchdPlist({
+        hq2Bin: join(homeDir, ".local", "bin", "hq2"),
+        hq2Home: join(homeDir, ".hq2"),
+        homeDir,
+        runtimeBinDir: "/opt/homebrew/bin",
+      });
+      expect(plist).toContain(`<string>${MACOS_LAUNCH_AGENT_LABEL}</string>`);
+      expect(plist).toContain("/opt/homebrew/bin");
+      expect(plist).toContain(join(homeDir, ".local", "bin"));
+      expect(plist).toContain(join(homeDir, ".bun", "bin"));
+      expect(plist).not.toContain("/tmp/ephemeral-install-only-venv/bin");
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
+});
+
+describe("F5 & F10: Linux linger, diag reporting, and managed/unmanaged upgrade restarts", () => {
+  it("checks Linux linger via loginctl and falls back to /var/lib/systemd/linger/<user>", async () => {
+    const tmp = makeTempDir("hq2-linger-");
+    const lingerDir = join(tmp, "linger");
+    mkdirSync(lingerDir, { recursive: true });
+
+    const enabledRes = await checkLinuxLingerStatus({
+      username: "alice",
+      lingerDir,
+      execFile: async () => ({ stdout: "yes\n", stderr: "" }),
+    });
+    expect(enabledRes).toEqual({ username: "alice", enabled: true, source: "loginctl" });
+
+    writeFileSync(join(lingerDir, "bob"), "", "utf8");
+    const fileRes = await checkLinuxLingerStatus({
+      username: "bob",
+      lingerDir,
+      execFile: async () => {
+        throw new Error("loginctl unavailable");
+      },
+    });
+    expect(fileRes).toEqual({ username: "bob", enabled: true, source: "file" });
+
+    const disabledRes = await checkLinuxLingerStatus({
+      username: "carol",
+      lingerDir,
+      execFile: async () => {
+        throw new Error("loginctl unavailable");
+      },
+    });
+    expect(disabledRes).toEqual({ username: "carol", enabled: false, source: "file" });
+  });
+
+  it("attempts enable-linger on Linux and emits ONE actionable warning if polkit/sudo denies it", async () => {
+    const tmp = makeTempDir("hq2-boot-linger-");
+    const homeDir = join(tmp, "home");
+    const calls: string[] = [];
+
+    const mockExec: BootExecFile = async (file, args) => {
+      calls.push(`${file} ${args.join(" ")}`);
+      if (file === "systemctl" && args[1] === "is-active") {
+        throw new Error("inactive");
+      }
+      if (file === "loginctl" && args[0] === "show-user") {
+        return { stdout: "no\n", stderr: "" };
+      }
+      if (file === "loginctl" && args[0] === "enable-linger") {
+        throw new Error("Access denied");
+      }
+      return { stdout: "", stderr: "" };
+    };
+
+    const res = await installBootPersistence({
+      hq2Bin: join(homeDir, ".local", "bin", "hq2"),
+      hq2Home: join(homeDir, ".hq2"),
+      homeDir,
+      platform: "linux",
+      username: "ubuntu",
+      lingerDir: join(tmp, "empty-linger"),
+      execFile: mockExec,
+      detectRunningDaemon: () => ({ pid: null, alive: false }),
+    });
+
+    expect(res.method).toBe("systemd");
+    expect(res.activated).toBe(true);
+    expect(res.restarted).toBe(false);
+    expect(res.lingerEnabled).toBe(false);
+    expect(res.lingerWarning).toBeDefined();
+    expect(res.lingerWarning).toContain("~10s after logout");
+    expect(res.lingerWarning).toContain("sudo loginctl enable-linger ubuntu");
+    expect(res.lingerWarning!.split("\n")).toHaveLength(1);
+    expect(calls).toContain("systemctl --user enable --now hq2d.service");
+    expect(calls).toContain("loginctl enable-linger ubuntu");
+  });
+
+  it("reports Linux linger status clearly in hq2 diag summary", () => {
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((...args) => {
+      lines.push(args.join(" "));
+    });
+    try {
+      printDiagnosticsSummary({
+        daemonPid: 4242,
+        hostAlias: "linux-box",
+        hq2Home: "/home/ubuntu/.hq2",
+        socketPath: "/home/ubuntu/.hq2/hq2d.sock",
+        harnesses: [],
+        sessionsSummary: [],
+        linuxLinger: { username: "ubuntu", enabled: false, source: "loginctl" },
+      });
+      const out = lines.join("\n");
+      expect(out).toContain("linger:");
+      expect(out).toContain("disabled (ubuntu)");
+      expect(out).toContain("sudo loginctl enable-linger ubuntu");
+
+      lines.length = 0;
+      printDiagnosticsSummary({
+        daemonPid: 4242,
+        hostAlias: "linux-box",
+        hq2Home: "/home/ubuntu/.hq2",
+        socketPath: "/home/ubuntu/.hq2/hq2d.sock",
+        harnesses: [],
+        sessionsSummary: [],
+        linuxLinger: { username: "ubuntu", enabled: true, source: "loginctl" },
+      });
+      expect(lines.join("\n")).toContain("linger:      enabled (ubuntu)");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("restarts already-running systemd hq2d cleanly on upgrade and preserves running session process across two distinct builds", async () => {
+    const tmp = makeTempDir("hq2-upgrade-v1-v2-");
+    const homeDir = join(tmp, "home");
+    const hq2Home = join(homeDir, ".hq2");
+    mkdirSync(join(homeDir, ".local", "bin"), { recursive: true });
+    mkdirSync(hq2Home, { recursive: true });
+
+    const hq2Bin = join(homeDir, ".local", "bin", "hq2");
+    const versionFile = join(tmp, "running-version.txt");
+
+    // Simulate an independent tmux/agent process that must survive hq2d restart
+    const fakeSession = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      stdio: "ignore",
+    });
+    cleanups.push(() => {
+      try {
+        fakeSession.kill("SIGKILL");
+      } catch {
+        // already dead
+      }
+    });
+
+    const writeFakeDaemonBuild = (version: string) => {
+      writeExecutable(
+        hq2Bin,
+        `#!/usr/bin/env bash
+set -euo pipefail
+printf "%s:%s" "${version}" "$$" > "${versionFile}"
+trap 'exit 0' TERM INT
+while true; do sleep 0.1; done
+`,
+      );
+    };
+
+    const waitForVersion = async (expectedPrefix: string) => {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        if (existsSync(versionFile)) {
+          const content = readFileSync(versionFile, "utf8").trim();
+          if (content.startsWith(expectedPrefix)) return content;
+        }
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      throw new Error(`Timed out waiting for ${expectedPrefix}`);
+    };
+
+    let managedChild: ChildProcess | null = null;
+    const stopManaged = async () => {
+      if (!managedChild) return;
+      const child = managedChild;
+      managedChild = null;
+      await new Promise<void>((resolveStop) => {
+        child.once("exit", () => resolveStop());
+        child.kill("SIGTERM");
+        setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+          resolveStop();
+        }, 2_000);
+      });
+    };
+    cleanups.push(stopManaged);
+
+    const startManaged = () => {
+      managedChild = spawn(hq2Bin, ["daemon"], { stdio: "ignore" });
+    };
+
+    const calls: string[] = [];
+    const systemdMock: BootExecFile = async (file, args) => {
+      calls.push(`${file} ${args.join(" ")}`);
+      if (file === "systemctl" && args[1] === "is-active") {
+        if (managedChild && managedChild.exitCode === null) {
+          return { stdout: "active\n", stderr: "" };
+        }
+        throw new Error("inactive");
+      }
+      if (file === "systemctl" && args[1] === "enable" && args[2] === "--now") {
+        startManaged();
+        return { stdout: "", stderr: "" };
+      }
+      if (file === "systemctl" && args[1] === "restart") {
+        await stopManaged();
+        startManaged();
+        return { stdout: "", stderr: "" };
+      }
+      if (file === "loginctl" && args[0] === "show-user") {
+        return { stdout: "yes\n", stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    };
+
+    // 1. Fresh install with build v1
+    writeFakeDaemonBuild("build-v1");
+    const firstInstall = await installBootPersistence({
+      hq2Bin,
+      hq2Home,
+      homeDir,
+      platform: "linux",
+      username: "tester",
+      execFile: systemdMock,
+      detectRunningDaemon: () => ({ pid: null, alive: false }),
+    });
+    expect(firstInstall.activated).toBe(true);
+    expect(firstInstall.restarted).toBe(false);
+    expect(firstInstall.lingerEnabled).toBe(true);
+
+    const v1Running = await waitForVersion("build-v1:");
+    const v1Pid = v1Running.split(":")[1];
+
+    // 2. Upgrade binary to build v2 and rerun installBootPersistence
+    writeFakeDaemonBuild("build-v2");
+    const upgradeInstall = await installBootPersistence({
+      hq2Bin,
+      hq2Home,
+      homeDir,
+      platform: "linux",
+      username: "tester",
+      execFile: systemdMock,
+      detectRunningDaemon: () => ({ pid: managedChild?.pid ?? null, alive: Boolean(managedChild) }),
+    });
+    expect(upgradeInstall.activated).toBe(true);
+    expect(upgradeInstall.restarted).toBe(true);
+    expect(upgradeInstall.message).toContain("restarted");
+    expect(calls).toContain("systemctl --user restart hq2d.service");
+
+    const v2Running = await waitForVersion("build-v2:");
+    const v2Pid = v2Running.split(":")[1];
+    expect(v2Pid).not.toBe(v1Pid);
+
+    // Simulated tmux/agent process survived the daemon upgrade restart untouched!
+    expect(fakeSession.exitCode).toBeNull();
+    expect(() => process.kill(fakeSession.pid!, 0)).not.toThrow();
+  });
+
+  it("restarts loaded macOS LaunchAgent via kickstart -k (and falls back to unload+load)", async () => {
+    const tmp = makeTempDir("hq2-darwin-upgrade-");
+    const homeDir = join(tmp, "home");
+    const calls: string[] = [];
+
+    const res = await installBootPersistence({
+      hq2Bin: join(homeDir, ".local", "bin", "hq2"),
+      hq2Home: join(homeDir, ".hq2"),
+      homeDir,
+      platform: "darwin",
+      uid: 501,
+      execFile: async (file, args) => {
+        calls.push(`${file} ${args.join(" ")}`);
+        return { stdout: "", stderr: "" };
+      },
+      detectRunningDaemon: () => ({ pid: null, alive: false }),
+    });
+
+    expect(res.method).toBe("launchd");
+    expect(res.activated).toBe(true);
+    expect(res.restarted).toBe(true);
+    expect(calls).toContain(`launchctl print gui/501/${MACOS_LAUNCH_AGENT_LABEL}`);
+    expect(calls).toContain(`launchctl kickstart -k gui/501/${MACOS_LAUNCH_AGENT_LABEL}`);
+
+    // Fallback when kickstart -k fails
+    const fallbackCalls: string[] = [];
+    const fallbackRes = await installBootPersistence({
+      hq2Bin: join(homeDir, ".local", "bin", "hq2"),
+      hq2Home: join(homeDir, ".hq2"),
+      homeDir,
+      platform: "darwin",
+      uid: 501,
+      execFile: async (file, args) => {
+        fallbackCalls.push(`${file} ${args.join(" ")}`);
+        if (args[0] === "kickstart") throw new Error("kickstart unsupported");
+        return { stdout: "", stderr: "" };
+      },
+      detectRunningDaemon: () => ({ pid: null, alive: false }),
+    });
+    expect(fallbackRes.activated).toBe(true);
+    expect(fallbackRes.restarted).toBe(true);
+    expect(fallbackCalls.some((c) => c.startsWith("launchctl load -w "))).toBe(true);
+  });
+
+  it("warns instead of claiming 'started' when an unmanaged hq2d is already running", async () => {
+    const tmp = makeTempDir("hq2-unmanaged-");
+    const homeDir = join(tmp, "home");
+
+    const linuxRes = await installBootPersistence({
+      hq2Bin: join(homeDir, ".local", "bin", "hq2"),
+      hq2Home: join(homeDir, ".hq2"),
+      homeDir,
+      platform: "linux",
+      username: "dev",
+      execFile: async (file, args) => {
+        if (file === "systemctl" && args[1] === "is-active") throw new Error("inactive");
+        if (file === "loginctl" && args[0] === "show-user") return { stdout: "yes\n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      detectRunningDaemon: () => ({ pid: 99999, alive: true }),
+    });
+    expect(linuxRes.activated).toBe(false);
+    expect(linuxRes.restarted).toBe(false);
+    expect(linuxRes.message).not.toContain("started systemd");
+    expect(linuxRes.unmanagedDaemonWarning).toContain("99999");
+    expect(linuxRes.unmanagedDaemonWarning).toContain("restart");
+
+    const darwinRes = await installBootPersistence({
+      hq2Bin: join(homeDir, ".local", "bin", "hq2"),
+      hq2Home: join(homeDir, ".hq2"),
+      homeDir,
+      platform: "darwin",
+      uid: 501,
+      execFile: async (file, args) => {
+        if (file === "launchctl" && args[0] === "print") throw new Error("not loaded");
+        return { stdout: "", stderr: "" };
+      },
+      detectRunningDaemon: () => ({ pid: 88888, alive: true }),
+    });
+    expect(darwinRes.activated).toBe(false);
+    expect(darwinRes.restarted).toBe(false);
+    expect(darwinRes.unmanagedDaemonWarning).toContain("88888");
+    expect(darwinRes.unmanagedDaemonWarning).toContain("restart");
+  });
+});
+
+describe("F9 & F6: Skill linking clarity, ensureHarnessSkillLinks, and hq2 uninstall", () => {
+  it("reports missing harness config dirs and links them idempotently later via ensureHarnessSkillLinks", () => {
+    const tmp = makeTempDir("hq2-skill-links-");
+    const homeDir = join(tmp, "home");
+    const hq2Home = join(homeDir, ".hq2");
+    mkdirSync(join(homeDir, ".claude"), { recursive: true });
+
+    const first = ensureHq2AgentSkills({ homeDir, hq2Home });
+    expect(first.linkedPaths).toEqual([join(homeDir, ".claude", "skills", "hq2")]);
+    expect(first.skippedHarnessRoots).toEqual([
+      join(homeDir, ".codex"),
+      join(homeDir, ".grok"),
+    ]);
+
+    // Later, user installs codex and ~/.codex appears
+    mkdirSync(join(homeDir, ".codex"), { recursive: true });
+    const later = ensureHarnessSkillLinks({ homeDir });
+    expect(later.linkedPaths).toContain(join(homeDir, ".claude", "skills", "hq2"));
+    expect(later.linkedPaths).toContain(join(homeDir, ".codex", "skills", "hq2"));
+    expect(later.skippedHarnessRoots).toEqual([join(homeDir, ".grok")]);
+    expect(lstatSync(join(homeDir, ".codex", "skills", "hq2")).isSymbolicLink()).toBe(true);
+
+    // Uninstalling skills removes hq2 links & primary dir without touching unrelated skills
+    const unrelated = join(homeDir, ".claude", "skills", "other-skill");
+    mkdirSync(unrelated, { recursive: true });
+    writeFileSync(join(unrelated, "SKILL.md"), "---\nname: other\n---\n", "utf8");
+
+    const removed = uninstallHq2Skill({ homeDir });
+    expect(removed.removedPaths).toContain(join(homeDir, ".agents", "skills", "hq2"));
+    expect(removed.removedPaths).toContain(join(homeDir, ".claude", "skills", "hq2"));
+    expect(removed.removedPaths).toContain(join(homeDir, ".codex", "skills", "hq2"));
+    expect(existsSync(join(homeDir, ".agents", "skills", "hq2"))).toBe(false);
+    expect(existsSync(unrelated)).toBe(true);
+  });
+
+  it("hq2 uninstall keeps ~/.hq2 by default, removes boot unit/symlink/skills, and --purge deletes ~/.hq2 safely", async () => {
+    const tmp = makeTempDir("hq2-uninstall-");
+    const homeDir = join(tmp, "home");
+    const hq2Home = join(homeDir, ".hq2");
+    const binDir = join(homeDir, ".local", "bin");
+    const appBin = join(hq2Home, "app", "bin", "hq2.mjs");
+
+    mkdirSync(join(hq2Home, "app", "bin"), { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(join(homeDir, ".claude"), { recursive: true });
+    writeFileSync(appBin, "#!/usr/bin/env bun\n", "utf8");
+    writeFileSync(join(hq2Home, "state.json"), '{"keep":true}', "utf8");
+    symlinkSync(appBin, join(binDir, "hq2"));
+
+    ensureHq2AgentSkills({ homeDir, hq2Home });
+
+    // Create a systemd unit file
+    const unitPath = join(homeDir, ".config", "systemd", "user", "hq2d.service");
+    mkdirSync(join(homeDir, ".config", "systemd", "user"), { recursive: true });
+    writeFileSync(unitPath, "[Unit]\nDescription=hq2\n", "utf8");
+
+    const bootCalls: string[] = [];
+    const resKeep = await performUninstall({
+      purge: false,
+      homeDir,
+      hq2Home,
+      binDir,
+      platform: "linux",
+      stopDaemon: async () => true,
+      execFile: async (file, args) => {
+        bootCalls.push(`${file} ${args.join(" ")}`);
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    expect(resKeep.daemonStopped).toBe(true);
+    expect(resKeep.removedBootPaths).toEqual([unitPath]);
+    expect(bootCalls).toContain("systemctl --user disable --now hq2d.service");
+    expect(existsSync(unitPath)).toBe(false);
+    expect(resKeep.removedBinPath).toBe(join(binDir, "hq2"));
+    expect(existsSync(join(binDir, "hq2"))).toBe(false);
+    expect(resKeep.removedSkillPaths).toContain(join(homeDir, ".agents", "skills", "hq2"));
+    expect(resKeep.removedSkillPaths).toContain(join(homeDir, ".claude", "skills", "hq2"));
+    expect(resKeep.keptHq2Home).toBe(hq2Home);
+    expect(existsSync(join(hq2Home, "state.json"))).toBe(true);
+
+    // Non-hq2 symlink in binDir must NOT be removed
+    const unrelatedBin = join(tmp, "other-tool");
+    writeFileSync(unrelatedBin, "#!/bin/sh\n", "utf8");
+    symlinkSync(unrelatedBin, join(binDir, "hq2"));
+
+    // Purge removes ~/.hq2 cleanly while keeping unrelated symlink
+    const resPurge = await performUninstall({
+      purge: true,
+      homeDir,
+      hq2Home,
+      binDir,
+      platform: "linux",
+      stopDaemon: async () => false,
+      execFile: async () => ({ stdout: "", stderr: "" }),
+    });
+    expect(resPurge.keptBinPath).toBe(join(binDir, "hq2"));
+    expect(lstatSync(join(binDir, "hq2")).isSymbolicLink()).toBe(true);
+    expect(resPurge.purgedHq2Home).toBe(hq2Home);
+    expect(existsSync(hq2Home)).toBe(false);
+  });
+
+  it("refuses unsafe --purge targets and blocks hq2 uninstall inside managed agent/work sessions", async () => {
+    const tmp = makeTempDir("hq2-uninstall-guard-");
+    const homeDir = join(tmp, "home");
+
+    expect(() => assertSafePurgeTarget("", homeDir)).toThrow(/empty/i);
+    expect(() => assertSafePurgeTarget(join(homeDir, ".hq2"), homeDir, "")).toThrow(/empty/i);
+    expect(() => assertSafePurgeTarget(homeDir, homeDir)).toThrow(/home directory/i);
+    expect(() => assertSafePurgeTarget("/", homeDir)).toThrow(/filesystem root/i);
+
+    const prevSid = process.env.HQ2_SESSION_ID;
+    const prevKind = process.env.HQ2_SESSION_KIND;
+    try {
+      process.env.HQ2_SESSION_ID = "sess-123";
+      delete process.env.HQ2_SESSION_KIND;
+      await expect(runCli(["uninstall"])).rejects.toThrow(
+        /Refused to run `hq2 uninstall` from inside an agent session/,
+      );
+
+      delete process.env.HQ2_SESSION_ID;
+      process.env.HQ2_SESSION_KIND = "work";
+      await expect(runCli(["uninstall"])).rejects.toThrow(/Refused to run `hq2 uninstall`/);
+
+      process.env.HQ2_SESSION_KIND = "assistant";
+      await expect(runCli(["uninstall"])).rejects.toThrow(
+        /Refused to run `hq2 uninstall` from inside the hq2 Assistant session/,
+      );
+    } finally {
+      if (prevSid === undefined) delete process.env.HQ2_SESSION_ID;
+      else process.env.HQ2_SESSION_ID = prevSid;
+      if (prevKind === undefined) delete process.env.HQ2_SESSION_KIND;
+      else process.env.HQ2_SESSION_KIND = prevKind;
+    }
+
+    // uninstallBootPersistence also works cleanly on darwin
+    const plistPath = join(
+      homeDir,
+      "Library",
+      "LaunchAgents",
+      `${MACOS_LAUNCH_AGENT_LABEL}.plist`,
+    );
+    mkdirSync(join(homeDir, "Library", "LaunchAgents"), { recursive: true });
+    writeFileSync(plistPath, "<plist/>", "utf8");
+    const bootRemoved = await uninstallBootPersistence({
+      platform: "darwin",
+      homeDir,
+      uid: 501,
+      execFile: async () => ({ stdout: "", stderr: "" }),
+    });
+    expect(bootRemoved.removedPaths).toEqual([plistPath]);
+    expect(existsSync(plistPath)).toBe(false);
+  });
+});
+
+describe("install.sh: syntax, F11b unzip check, F8 PATH rc, F9 warnings, and HQ2_REF/detached HEAD", () => {
+  it("passes bash -n syntax validation", () => {
+    const res = spawnSync("bash", ["-n", INSTALL_SH], { encoding: "utf8" });
+    expect(res.status).toBe(0);
+    expect(res.stderr).toBe("");
+  });
+
+  it("F11b: reports missing unzip on Linux when bun is missing (and ignores unzip when bun is installed)", () => {
+    const tmp = makeTempDir("hq2-f11b-");
+    const stubBin = join(tmp, "stub-bin");
+    mkdirSync(stubBin, { recursive: true });
+
+    // Symlink essential coreutils needed by install.sh, plus fake uname=Linux, git, tmux (NO bun, NO unzip)
+    writeExecutable(stubBin + "/uname", "#!/bin/sh\necho Linux\n");
+    writeExecutable(stubBin + "/git", "#!/bin/sh\necho 'git version 2.40.0'\n");
+    writeExecutable(stubBin + "/tmux", "#!/bin/sh\necho 'tmux 3.4'\n");
+    for (const tool of ["grep", "mkdir", "chmod", "ln", "rm", "tr", "sed", "dirname", "cat"]) {
+      const found = spawnSync("which", [tool], { encoding: "utf8" }).stdout.trim();
+      if (found) symlinkSync(found, join(stubBin, tool));
+    }
+
+    const resMissing = spawnSync("/bin/bash", [INSTALL_SH], {
+      encoding: "utf8",
+      env: {
+        HOME: join(tmp, "home"),
+        PATH: stubBin,
+      },
+    });
+    expect(resMissing.status).toBe(1);
+    const strippedStderr = resMissing.stderr.replace(/\x1b\[[0-9;]*m/g, "");
+    expect(strippedStderr).toContain("Missing required prerequisite(s): bun unzip");
+    expect(strippedStderr).toContain("sudo apt install -y unzip");
+    expect(strippedStderr).toContain("sudo dnf install -y unzip");
+    expect(strippedStderr).toContain("sudo pacman -S unzip");
+
+    // When bun >= 1.4.4 IS installed on Linux without unzip, unzip is NOT required
+    const fakeCheckout = join(tmp, "checkout-with-bun");
+    mkdirSync(join(fakeCheckout, "bin"), { recursive: true });
+    copyFileSync(INSTALL_SH, join(fakeCheckout, "install.sh"));
+    writeFileSync(join(fakeCheckout, "package.json"), '{"name":"hq2"}\n', "utf8");
+    writeExecutable(join(fakeCheckout, "bin", "hq2.mjs"), "#!/bin/sh\nexit 0\n");
+    writeExecutable(
+      stubBin + "/bun",
+      '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "1.4.4"; fi\nexit 0\n',
+    );
+    const resWithBun = spawnSync("/bin/bash", [join(fakeCheckout, "install.sh")], {
+      encoding: "utf8",
+      env: {
+        HOME: join(tmp, "home-with-bun"),
+        PATH: stubBin,
+        HQ2_SKIP_BOOT: "1",
+        HQ2_NO_MODIFY_PATH: "1",
+      },
+    });
+    expect(resWithBun.status).toBe(0);
+    expect(resWithBun.stderr).not.toContain("unzip");
+  });
+
+  it("F8 & F9: updates ~/.zprofile (macOS) and ~/.profile (Linux) idempotently, shows non-PATH hint, and surfaces warnings instead of swallowing errors", () => {
+    const tmp = makeTempDir("hq2-f8-f9-");
+    const fakeCheckout = join(tmp, "checkout");
+    const stubBin = join(tmp, "stub-bin");
+    mkdirSync(join(fakeCheckout, "bin"), { recursive: true });
+    mkdirSync(stubBin, { recursive: true });
+
+    copyFileSync(INSTALL_SH, join(fakeCheckout, "install.sh"));
+    writeFileSync(join(fakeCheckout, "package.json"), '{"name":"hq2"}\n', "utf8");
+    writeExecutable(
+      join(fakeCheckout, "bin", "hq2.mjs"),
+      `#!/usr/bin/env bash
+if [ "$1" = "install-skill" ]; then
+  if [ "\${FAKE_FAIL_SKILL:-0}" = "1" ]; then
+    echo "simulated skill failure" >&2
+    exit 2
+  fi
+  echo "Installed hq2 agent skill"
+  exit 0
+fi
+if [ "$1" = "internal" ] && [ "$2" = "install-boot" ]; then
+  if [ "\${FAKE_FAIL_BOOT:-0}" = "1" ]; then
+    echo "simulated boot failure" >&2
+    exit 3
+  fi
+  echo "Installed boot persistence"
+  exit 0
+fi
+exit 0
+`,
+    );
+
+    writeExecutable(stubBin + "/uname", '#!/bin/sh\necho "${FAKE_OS:-Darwin}"\n');
+    writeExecutable(stubBin + "/git", "#!/bin/sh\nexit 0\n");
+    writeExecutable(stubBin + "/tmux", "#!/bin/sh\nexit 0\n");
+    writeExecutable(
+      stubBin + "/bun",
+      '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "1.4.4"; fi\nexit 0\n',
+    );
+    for (const tool of ["bash", "grep", "mkdir", "chmod", "ln", "rm", "tr", "sed", "dirname", "cat", "kill"]) {
+      const found = spawnSync("which", [tool], { encoding: "utf8" }).stdout.trim();
+      if (found && !existsSync(join(stubBin, tool))) symlinkSync(found, join(stubBin, tool));
+    }
+
+    // 1. macOS zsh: adds marker to ~/.zprofile, idempotent on rerun, prints Open a new terminal hint
+    const macHome = join(tmp, "mac-home");
+    mkdirSync(macHome, { recursive: true });
+    const runMac = (extraEnv?: Record<string, string>) =>
+      spawnSync("bash", [join(fakeCheckout, "install.sh")], {
+        encoding: "utf8",
+        env: {
+          HOME: macHome,
+          SHELL: "/bin/zsh",
+          PATH: stubBin,
+          FAKE_OS: "Darwin",
+          ...extraEnv,
+        },
+      });
+
+    const macRun1 = runMac();
+    expect(macRun1.status).toBe(0);
+    expect(macRun1.stdout).toContain("Open a new terminal");
+    expect(macRun1.stdout).toContain(`export PATH="${join(macHome, ".local", "bin")}:$PATH"`);
+
+    const zprofilePath = join(macHome, ".zprofile");
+    expect(existsSync(zprofilePath)).toBe(true);
+    const zprofile1 = readFileSync(zprofilePath, "utf8");
+    expect(zprofile1).toContain("# Added by hq2 installer");
+    expect(zprofile1).toContain('export PATH="$HOME/.local/bin:$PATH"');
+
+    // Rerun is idempotent (no duplicate entry)
+    const macRun2 = runMac();
+    expect(macRun2.status).toBe(0);
+    const zprofile2 = readFileSync(zprofilePath, "utf8");
+    expect(zprofile2.match(/# Added by hq2 installer/g)?.length).toBe(1);
+
+    // 2. Linux: adds marker to ~/.profile, respects HQ2_NO_MODIFY_PATH=1
+    const linuxNoModHome = join(tmp, "linux-nomod-home");
+    mkdirSync(linuxNoModHome, { recursive: true });
+    const linuxNoMod = spawnSync("bash", [join(fakeCheckout, "install.sh")], {
+      encoding: "utf8",
+      env: {
+        HOME: linuxNoModHome,
+        SHELL: "/bin/bash",
+        PATH: stubBin,
+        FAKE_OS: "Linux",
+        HQ2_NO_MODIFY_PATH: "1",
+      },
+    });
+    expect(linuxNoMod.status).toBe(0);
+    expect(existsSync(join(linuxNoModHome, ".profile"))).toBe(false);
+
+    const linuxHome = join(tmp, "linux-home");
+    mkdirSync(linuxHome, { recursive: true });
+    const linuxRun = spawnSync("bash", [join(fakeCheckout, "install.sh")], {
+      encoding: "utf8",
+      env: {
+        HOME: linuxHome,
+        SHELL: "/bin/bash",
+        PATH: stubBin,
+        FAKE_OS: "Linux",
+      },
+    });
+    expect(linuxRun.status).toBe(0);
+    expect(readFileSync(join(linuxHome, ".profile"), "utf8")).toContain("# Added by hq2 installer");
+
+    // 3. F9: non-silent warnings when install-skill or internal install-boot fail
+    const failRun = runMac({ FAKE_FAIL_SKILL: "1", FAKE_FAIL_BOOT: "1" });
+    expect(failRun.status).toBe(0);
+    expect(failRun.stderr).toContain("[hq2] warning:");
+    expect(failRun.stderr).toContain("install-skill failed (exit 2)");
+    expect(failRun.stderr).toContain("internal install-boot failed (exit 3)");
+    expect(failRun.stdout).toContain("2 warning(s)");
+
+    // 4. F10: HQ2_SKIP_BOOT=1 warns when an unmanaged hq2d PID is alive
+    const hq2Home = join(macHome, ".hq2");
+    mkdirSync(hq2Home, { recursive: true });
+    writeFileSync(join(hq2Home, "hq2d.pid"), `${process.pid}\n`, "utf8");
+    const skipBootRun = runMac({ HQ2_SKIP_BOOT: "1" });
+    expect(skipBootRun.status).toBe(0);
+    expect(skipBootRun.stderr).toContain("[hq2] warning:");
+    expect(skipBootRun.stderr).toContain("HQ2_SKIP_BOOT=1");
+    expect(skipBootRun.stderr).toContain(String(process.pid));
+  });
+
+  it("HQ2_REF: clones/updates by commit SHA, branch, and tag, and upgrades cleanly from detached HEAD", () => {
+    const tmp = makeTempDir("hq2-ref-");
+    const remoteRepo = join(tmp, "remote-repo");
+    const standaloneScript = join(tmp, "install.sh");
+    const stubBin = join(tmp, "stub-bin");
+    const homeDir = join(tmp, "home");
+
+    mkdirSync(join(remoteRepo, "bin"), { recursive: true });
+    mkdirSync(stubBin, { recursive: true });
+    mkdirSync(homeDir, { recursive: true });
+    copyFileSync(INSTALL_SH, standaloneScript);
+
+    const git = (args: string[], cwd = remoteRepo) =>
+      execFileSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      }).trim();
+
+    git(["init", "-b", "main"]);
+    writeFileSync(join(remoteRepo, "package.json"), '{"name":"hq2"}\n', "utf8");
+    writeFileSync(join(remoteRepo, "VERSION"), "v1\n", "utf8");
+    writeExecutable(join(remoteRepo, "bin", "hq2.mjs"), "#!/usr/bin/env bash\nexit 0\n");
+    git(["add", "."]);
+    git(["commit", "-m", "v1"]);
+    const sha1 = git(["rev-parse", "HEAD"]);
+    git(["tag", "v0.1.0"]);
+
+    writeFileSync(join(remoteRepo, "VERSION"), "v2\n", "utf8");
+    git(["add", "."]);
+    git(["commit", "-m", "v2"]);
+    const sha2 = git(["rev-parse", "HEAD"]);
+
+    git(["checkout", "-b", "feat/test"]);
+    writeFileSync(join(remoteRepo, "VERSION"), "v3-feat\n", "utf8");
+    git(["add", "."]);
+    git(["commit", "-m", "v3-feat"]);
+    const sha3 = git(["rev-parse", "HEAD"]);
+    git(["checkout", "main"]);
+
+    writeExecutable(
+      stubBin + "/bun",
+      '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "1.4.4"; fi\nexit 0\n',
+    );
+    writeExecutable(stubBin + "/tmux", "#!/bin/sh\nexit 0\n");
+
+    const installDir = join(homeDir, ".hq2", "app");
+    const runInstall = (hq2Ref?: string) =>
+      spawnSync("/bin/bash", [standaloneScript], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: homeDir,
+          HQ2_HOME: join(homeDir, ".hq2"),
+          HQ2_BIN_DIR: join(homeDir, ".local", "bin"),
+          PATH: `${stubBin}:${process.env.PATH ?? ""}`,
+          HQ2_REPO_URL: remoteRepo,
+          HQ2_SKIP_BOOT: "1",
+          HQ2_NO_MODIFY_PATH: "1",
+          ...(hq2Ref !== undefined ? { HQ2_REF: hq2Ref } : { HQ2_REF: "" }),
+        },
+      });
+
+    // 1. Fresh clone by commit SHA -> detached HEAD at sha1
+    const r1 = runInstall(sha1);
+    expect(r1.status).toBe(0);
+    expect(git(["rev-parse", "HEAD"], installDir)).toBe(sha1);
+    expect(readFileSync(join(installDir, "VERSION"), "utf8").trim()).toBe("v1");
+
+    // 2. Upgrade WITHOUT HQ2_REF while on detached HEAD -> switches cleanly to main (sha2)
+    const r2 = runInstall("");
+    expect(r2.status).toBe(0);
+    expect(git(["rev-parse", "HEAD"], installDir)).toBe(sha2);
+    expect(git(["symbolic-ref", "--short", "HEAD"], installDir)).toBe("main");
+    expect(readFileSync(join(installDir, "VERSION"), "utf8").trim()).toBe("v2");
+
+    // 3. Switch to feature branch via HQ2_REF=feat/test -> sha3
+    const r3 = runInstall("feat/test");
+    expect(r3.status).toBe(0);
+    expect(git(["rev-parse", "HEAD"], installDir)).toBe(sha3);
+    expect(readFileSync(join(installDir, "VERSION"), "utf8").trim()).toBe("v3-feat");
+
+    // 4. Switch to tag via HQ2_REF=v0.1.0 -> sha1
+    const r4 = runInstall("v0.1.0");
+    expect(r4.status).toBe(0);
+    expect(git(["rev-parse", "HEAD"], installDir)).toBe(sha1);
+    expect(readFileSync(join(installDir, "VERSION"), "utf8").trim()).toBe("v1");
+  });
+});

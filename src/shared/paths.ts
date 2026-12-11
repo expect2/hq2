@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 /** Effective user home directory (respects runtime `$HOME` overrides consistently across Node & Bun). */
 export function getEffectiveHomeDir(): string {
@@ -58,17 +58,101 @@ export function getTmuxSocketName(): string {
   return process.env.HQ2_TMUX_SOCKET?.trim() || "hq2";
 }
 
+const POSIX_BASE_SYSTEM_DIRS = [
+  "/usr/local/bin",
+  "/usr/bin",
+  "/bin",
+  "/usr/sbin",
+  "/sbin",
+] as const;
+
+const DARWIN_HOMEBREW_DIRS = [
+  "/opt/homebrew/bin",
+  "/opt/homebrew/sbin",
+] as const;
+
+export function getStandardSystemPathDirs(platform: NodeJS.Platform = process.platform): string[] {
+  return platform === "darwin"
+    ? [...DARWIN_HOMEBREW_DIRS, ...POSIX_BASE_SYSTEM_DIRS]
+    : [...POSIX_BASE_SYSTEM_DIRS];
+}
+
+export function getStandardUserPathDirs(
+  homeDir: string = getEffectiveHomeDir(),
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  return [
+    ...(platform === "darwin" ? [join(homeDir, "Library", "pnpm")] : []),
+    join(homeDir, ".local", "bin"),
+    join(homeDir, ".bun", "bin"),
+    join(homeDir, ".local", "share", "pnpm"),
+    join(homeDir, ".pnpm"),
+    join(homeDir, ".volta", "bin"),
+    join(homeDir, ".fnm", "current", "bin"),
+    join(homeDir, ".npm-global", "bin"),
+    join(homeDir, ".yarn", "bin"),
+    join(homeDir, ".cargo", "bin"),
+  ];
+}
+
 /**
- * Builds a complete user PATH suitable for `launchd`/`systemd` background daemons,
- * merging the current PATH, login-shell PATH (when available), and standard user
- * toolchain directories (pnpm, bun, local/bin, volta, fnm, nvm, npm-global, cargo, homebrew).
+ * Builds a clean, deterministic bootstrap PATH for `launchd`/`systemd` service
+ * definitions without freezing an ephemeral install-time `process.env.PATH` snapshot.
+ * `hq2d` refreshes its live PATH at daemon startup via `ensureStandardUserPath()`.
+ */
+export function buildBootServicePathEnv(options: {
+  platform: NodeJS.Platform;
+  homeDir?: string;
+  hq2Bin?: string;
+  runtimeBinDir?: string;
+}): string {
+  const { platform } = options;
+  const home = options.homeDir ?? getEffectiveHomeDir();
+  const entries: string[] = [];
+  const seen = new Set<string>();
+  const isDisallowedForPlatform = (dir: string) =>
+    platform !== "darwin" && (dir === "/opt/homebrew/bin" || dir === "/opt/homebrew/sbin");
+
+  const add = (dir?: string) => {
+    const trimmed = dir?.trim();
+    if (!trimmed || seen.has(trimmed) || isDisallowedForPlatform(trimmed)) return;
+    seen.add(trimmed);
+    entries.push(trimmed);
+  };
+
+  if (options.hq2Bin && isAbsolute(options.hq2Bin)) {
+    add(dirname(options.hq2Bin));
+  }
+  if (options.runtimeBinDir && isAbsolute(options.runtimeBinDir)) {
+    add(options.runtimeBinDir);
+  }
+  for (const dir of getStandardUserPathDirs(home, platform)) {
+    add(dir);
+  }
+  for (const sysDir of getStandardSystemPathDirs(platform)) {
+    add(sysDir);
+  }
+
+  return entries.join(":");
+}
+
+/**
+ * Builds a complete user PATH suitable for `hq2d` background daemons,
+ * merging non-system current PATH entries, fresh login-shell PATH (when available),
+ * standard user toolchain directories (`~/.local/bin`, `~/.bun/bin`, `~/.npm-global/bin`,
+ * `~/.cargo/bin`, pnpm, volta, fnm, nvm, yarn), and platform-appropriate system directories
+ * (Homebrew paths are included on macOS only, never on Linux).
  */
 export function buildUserPathEnv(options?: {
   basePath?: string;
   homeDir?: string;
   probeLoginShell?: boolean;
+  platform?: NodeJS.Platform;
 }): string {
-  const home = options?.homeDir ?? homedir();
+  const platform = options?.platform ?? process.platform;
+  const home = options?.homeDir ?? getEffectiveHomeDir();
+  const sysDirs = getStandardSystemPathDirs(platform);
+  const sysDirSet = new Set<string>(sysDirs);
   const entries: string[] = [];
   const seen = new Set<string>();
   const add = (dir?: string) => {
@@ -78,12 +162,30 @@ export function buildUserPathEnv(options?: {
     entries.push(trimmed);
   };
 
-  for (const part of (options?.basePath ?? process.env.PATH ?? "").split(":")) {
-    add(part);
+  const rawBasePath =
+    options?.basePath !== undefined
+      ? options.basePath
+      : platform === process.platform
+        ? (process.env.PATH ?? "")
+        : "";
+
+  const baseNonSys: string[] = [];
+  const baseSys: string[] = [];
+  for (const part of rawBasePath.split(":")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    if (sysDirSet.has(trimmed)) {
+      baseSys.push(trimmed);
+    } else {
+      baseNonSys.push(trimmed);
+    }
   }
 
+  const loginNonSys: string[] = [];
+  const loginSys: string[] = [];
   if (options?.probeLoginShell) {
-    const shell = process.env.SHELL?.trim() || (process.platform === "darwin" ? "/bin/zsh" : "/bin/bash");
+    const shell =
+      process.env.SHELL?.trim() || (platform === "darwin" ? "/bin/zsh" : "/bin/bash");
     try {
       const out = execFileSync(shell, ["-lc", 'printf "%s" "$PATH"'], {
         encoding: "utf8",
@@ -91,26 +193,23 @@ export function buildUserPathEnv(options?: {
         stdio: ["ignore", "pipe", "ignore"],
       });
       for (const part of out.split(":")) {
-        add(part);
+        const trimmed = part.trim();
+        if (!trimmed) continue;
+        if (sysDirSet.has(trimmed)) {
+          loginSys.push(trimmed);
+        } else {
+          loginNonSys.push(trimmed);
+        }
       }
     } catch {
       // Fall back cleanly to filesystem candidate discovery below
     }
   }
 
-  const userCandidates = [
-    join(home, "Library", "pnpm"),
-    join(home, ".local", "share", "pnpm"),
-    join(home, ".pnpm"),
-    join(home, ".local", "bin"),
-    join(home, ".bun", "bin"),
-    join(home, ".volta", "bin"),
-    join(home, ".fnm", "current", "bin"),
-    join(home, ".npm-global", "bin"),
-    join(home, ".yarn", "bin"),
-    join(home, ".cargo", "bin"),
-  ];
-  for (const dir of userCandidates) {
+  for (const dir of baseNonSys) add(dir);
+  for (const dir of loginNonSys) add(dir);
+
+  for (const dir of getStandardUserPathDirs(home, platform)) {
     if (existsSync(dir)) add(dir);
   }
 
@@ -130,27 +229,21 @@ export function buildUserPathEnv(options?: {
     }
   }
 
-  for (const sysDir of [
-    "/opt/homebrew/bin",
-    "/opt/homebrew/sbin",
-    "/usr/local/bin",
-    "/usr/bin",
-    "/bin",
-    "/usr/sbin",
-    "/sbin",
-  ]) {
-    add(sysDir);
-  }
+  for (const dir of baseSys) add(dir);
+  for (const dir of loginSys) add(dir);
+  for (const sysDir of sysDirs) add(sysDir);
 
   return entries.join(":");
 }
 
 export function ensureStandardUserPath(
   env: NodeJS.ProcessEnv = process.env,
-  options?: { probeLoginShell?: boolean },
+  options?: { probeLoginShell?: boolean; platform?: NodeJS.Platform; homeDir?: string },
 ): string {
   const merged = buildUserPathEnv({
     basePath: env.PATH,
+    homeDir: options?.homeDir,
+    platform: options?.platform,
     probeLoginShell: options?.probeLoginShell ?? !process.env.VITEST,
   });
   env.PATH = merged;
