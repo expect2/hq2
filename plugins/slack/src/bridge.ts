@@ -37,6 +37,7 @@ export const MAX_THREAD_BINDINGS = 500;
 export const MAX_PROCESSED_SLACK_EVENTS = 1_000;
 export const MAX_INBOUND_DELIVERIES = 1_000;
 export const MAX_OUTBOUND_DELIVERIES = 1_000;
+export const MAX_DELIVERED_AFTER_WATERMARK_IDS = 2_000;
 export const MAX_PRIVATE_ASSIGNMENTS = 500;
 export const MAX_PENDING_OUTBOUND_VERDICTS = 500;
 export const PAIRING_CHALLENGE_TTL_MS = 5 * 60 * 1000;
@@ -2681,57 +2682,15 @@ export class SlackChannelBridge {
     binding: SlackThreadBinding,
     reply: SlackBoardMessage,
   ): void {
-    const replyCreatedAt = reply.createdAt?.trim();
-    if (!replyCreatedAt || !reply.id) return;
-
-    const hasEarlierPendingRetry = Boolean(
-      binding.pendingRetryFloorCreatedAt &&
-        (compareIsoTimestamps(replyCreatedAt, binding.pendingRetryFloorCreatedAt) > 0 ||
-          (compareIsoTimestamps(replyCreatedAt, binding.pendingRetryFloorCreatedAt) === 0 &&
-            binding.pendingRetryFloorMessageId &&
-            reply.id !== binding.pendingRetryFloorMessageId)),
-    );
-
-    const watermarkReachedReplayFloor = Boolean(
-      !binding.replayFloorCreatedAt ||
-        (binding.deliveredThroughCreatedAt &&
-          compareIsoTimestamps(binding.deliveredThroughCreatedAt, binding.replayFloorCreatedAt) >= 0),
-    );
-    const isStrictlyAfterReplayFloor = Boolean(
-      binding.replayFloorCreatedAt &&
-        (compareIsoTimestamps(replyCreatedAt, binding.replayFloorCreatedAt) > 0 ||
-          (compareIsoTimestamps(replyCreatedAt, binding.replayFloorCreatedAt) === 0 &&
-            binding.replayFloorMessageId &&
-            reply.id !== binding.replayFloorMessageId)),
-    );
-
-    if (hasEarlierPendingRetry || (!watermarkReachedReplayFloor && isStrictlyAfterReplayFloor)) {
-      const existing = new Set<string>(binding.deliveredAfterWatermarkIds ?? []);
-      existing.add(reply.id);
-      binding.deliveredAfterWatermarkIds = [...existing].slice(-200);
-      return;
-    }
-
-    const cmpCurrent = binding.deliveredThroughCreatedAt
-      ? compareIsoTimestamps(replyCreatedAt, binding.deliveredThroughCreatedAt)
-      : 1;
-    if (cmpCurrent >= 0) {
-      binding.deliveredThroughCreatedAt = replyCreatedAt;
-      binding.deliveredThroughMessageId = reply.id;
-      if (binding.deliveredAfterWatermarkIds?.includes(reply.id)) {
-        binding.deliveredAfterWatermarkIds = binding.deliveredAfterWatermarkIds.filter(
-          (id) => id !== reply.id,
-        );
-        if (binding.deliveredAfterWatermarkIds.length === 0) {
-          delete binding.deliveredAfterWatermarkIds;
-        }
-      }
-    }
-
-    if (binding.pendingRetryFloorMessageId && binding.pendingRetryFloorMessageId === reply.id) {
-      delete binding.pendingRetryFloorCreatedAt;
-      delete binding.pendingRetryFloorMessageId;
-    }
+    if (!reply?.id) return;
+    // ONLY verified ordered Board history (`backfillTeam` and `replayOutboundBoundThreads`)
+    // may advance `deliveredThroughCreatedAt` / `deliveredThroughMessageId`!
+    // A single live notification never proves earlier offline replies were delivered, so it
+    // records only its own message ID into `deliveredAfterWatermarkIds` until ordered catch-up
+    // compacts the contiguous prefix.
+    const existing = new Set<string>(binding.deliveredAfterWatermarkIds ?? []);
+    existing.add(reply.id);
+    binding.deliveredAfterWatermarkIds = [...existing].slice(-MAX_DELIVERED_AFTER_WATERMARK_IDS);
   }
 
   private recordPendingRetryFloor(

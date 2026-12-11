@@ -3084,4 +3084,134 @@ describe("Part 2: On-Demand Pre-Link Thread Materialization & Bounded Backfill",
       expect(replayed[0]!.thread_ts).toBe("90.000001");
     }
   });
+
+  it("never advances contiguous delivery cursor from a single live notification so offline replies still replay under both replay-first and live-first ordering", async () => {
+    const linkedAt = new Date(50_000).toISOString();
+    const makeMsg = (id: string, tick: number, threadId?: string): SlackBoardMessage => ({
+      id,
+      channel: "hq/demo",
+      text: id,
+      createdAt: new Date(tick * 1000).toISOString(),
+      ...(threadId ? { threadId, parentId: threadId } : {}),
+      by: { name: "neon", profile: "demo-neon" },
+    });
+
+    const { SlackChannelBridge } = await import("../plugins/slack/src/bridge.js");
+
+    for (const liveFirst of [false, true]) {
+      const root = makeMsg("design", 10);
+      const older = makeMsg("older", 30, root.id);
+      const thread: SlackBoardThread = { root, replies: [older] };
+      const threads = new Map<string, SlackBoardThread>([[root.id, thread]]);
+      const posts: Array<{ text: string; thread_ts?: string }> = [];
+      let tsSeq = 1;
+
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-gap",
+        appToken: "xapp-1-hub-gap",
+      });
+      const api = new SlackApiClient({
+        fetchImpl: (async (input: string | URL, init?: RequestInit) => {
+          const method = String(input).split("/").pop() ?? "";
+          const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+          if (method === "chat.postMessage") {
+            posts.push({
+              text: String(body.text).split("\n")[0]!,
+              thread_ts: typeof body.thread_ts === "string" ? body.thread_ts : undefined,
+            });
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                channel: body.channel,
+                ts: `90.${String(tsSeq++).padStart(6, "0")}`,
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/gap", messages: [] }), {
+            status: 200,
+          });
+        }) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({ threads });
+      let durableCfg: import("../plugins/slack/src/types.js").SlackPluginConfig = {
+        channelMappings: [],
+        activeCards: {},
+        digestEnabled: false,
+        teamLinks: {
+          demo: {
+            teamId: "demo",
+            teamName: "demo",
+            boardChannel: "hq/demo",
+            slackChannelId: "C_GAP",
+            linkedAt,
+            identityMode: "hub_only",
+            transport: "local_socket",
+          },
+        },
+      };
+      let liveCfg = structuredClone(durableCfg);
+      const restartBridge = () => {
+        liveCfg = structuredClone(durableCfg);
+        return new SlackChannelBridge({
+          ctx: host.ctx,
+          api,
+          secretStore,
+          now: () => 90_000,
+          sleep: async () => {},
+          getConfig: () => liveCfg,
+          saveConfig: async () => {
+            durableCfg = structuredClone(liveCfg);
+          },
+        });
+      };
+
+      // 1. Bind & backfill initial thread (`design` + `older`)
+      let b = restartBridge();
+      await b.backfillTeam({
+        teamId: "demo",
+        threadIds: ["design"],
+        maxRepliesPerThread: 10,
+        delayMs: 0,
+      });
+
+      // 2. Reply written while disconnected, then restart
+      const offline = makeMsg("written-while-offline", 60, "design");
+      thread.replies.push(offline);
+      b = restartBridge();
+
+      // 3. Either replay first OR live notification first!
+      const live = makeMsg("written-after-restart", 70, "design");
+      if (!liveFirst) {
+        await b.replayOutboundBoundThreads();
+      }
+      thread.replies.push(live);
+      await b.handleOutboundBoardMessage("design", live);
+
+      if (liveFirst) {
+        // Lone live notification must NOT advance deliveredThroughMessageId past `older`!
+        const binding = Object.values(liveCfg.threadBindings ?? {})[0]!;
+        expect(binding.deliveredThroughMessageId).toBe("older");
+        expect(binding.deliveredAfterWatermarkIds).toContain("written-after-restart");
+      }
+
+      // 4. Catch-up replay delivers `written-while-offline` cleanly and compacts the watermark!
+      await b.replayOutboundBoundThreads();
+      // 5. Subsequent cold restart replay produces ZERO duplicates!
+      await restartBridge().replayOutboundBoundThreads();
+
+      const actual = posts.map((p) => p.text);
+      const expected = ["design", "older", offline.id, live.id];
+      expect(actual).toHaveLength(expected.length);
+      for (const id of expected) {
+        expect(actual).toContain(id);
+      }
+
+      // After ordered replay, contiguous watermark reached `written-after-restart` and pruned deliveredAfterWatermarkIds!
+      const finalBinding = Object.values(durableCfg.threadBindings ?? {})[0]!;
+      expect(finalBinding.deliveredThroughMessageId).toBe("written-after-restart");
+      expect(finalBinding.deliveredAfterWatermarkIds).toBeUndefined();
+    }
+  });
 });
