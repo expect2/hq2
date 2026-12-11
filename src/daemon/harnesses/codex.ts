@@ -160,8 +160,8 @@ export class CodexHarnessAdapter implements HarnessAdapter {
 
   constructor(private readonly homeDir = homedir()) {}
 
-  probe(): Promise<HarnessProbeResult> {
-    return probeBinary({ id: this.id, name: this.name, binary: this.binary });
+  probe(options?: { force?: boolean }): Promise<HarnessProbeResult> {
+    return probeBinary({ id: this.id, name: this.name, binary: this.binary, force: options?.force });
   }
 
   buildStartCommand(ctx: HarnessBuildContext): BuiltHarnessCommand {

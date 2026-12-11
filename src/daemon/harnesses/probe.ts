@@ -73,6 +73,18 @@ export function resolveHarnessBinary(
   return null;
 }
 
+export interface ProbeBinaryCacheEntry {
+  resolvedPath: string;
+  mtimeMs: number;
+  version?: string;
+}
+
+const versionProbeCache = new Map<string, ProbeBinaryCacheEntry>();
+
+export function clearHarnessProbeCache(): void {
+  versionProbeCache.clear();
+}
+
 export async function probeBinary(params: {
   id: HarnessId;
   name: string;
@@ -80,10 +92,14 @@ export async function probeBinary(params: {
   versionArgs?: string[];
   source?: "builtin" | "plugin";
   pluginId?: string;
+  force?: boolean;
 }): Promise<HarnessProbeResult> {
   const installHint = getHarnessInstallHint(params.id, params.binary);
+  const versionArgs = params.versionArgs ?? ["--version"];
+  const cacheKey = `${params.id}\0${params.binary}\0${versionArgs.join("\0")}`;
   const resolved = resolveHarnessBinary(params.binary);
   if (!resolved) {
+    versionProbeCache.delete(cacheKey);
     return {
       id: params.id,
       name: params.name,
@@ -94,16 +110,39 @@ export async function probeBinary(params: {
       pluginId: params.pluginId,
     };
   }
+
+  let mtimeMs = -1;
   try {
-    const { stdout, stderr } = await execFileAsync(
-      resolved,
-      params.versionArgs ?? ["--version"],
-      { timeout: 5_000 },
-    );
+    mtimeMs = statSync(resolved).mtimeMs;
+  } catch {
+    mtimeMs = -1;
+  }
+
+  if (!params.force && mtimeMs >= 0) {
+    const cached = versionProbeCache.get(cacheKey);
+    if (cached && cached.resolvedPath === resolved && cached.mtimeMs === mtimeMs) {
+      return {
+        id: params.id,
+        name: params.name,
+        available: true,
+        binary: params.binary,
+        version: cached.version,
+        installHint,
+        source: params.source ?? "builtin",
+        pluginId: params.pluginId,
+      };
+    }
+  }
+
+  try {
+    const { stdout, stderr } = await execFileAsync(resolved, versionArgs, { timeout: 5_000 });
     const firstLine = `${stdout}\n${stderr}`
       .split(/\r?\n/)
       .map((s) => s.trim())
       .find(Boolean);
+    if (mtimeMs >= 0) {
+      versionProbeCache.set(cacheKey, { resolvedPath: resolved, mtimeMs, version: firstLine });
+    }
     return {
       id: params.id,
       name: params.name,
@@ -115,6 +154,9 @@ export async function probeBinary(params: {
       pluginId: params.pluginId,
     };
   } catch {
+    if (mtimeMs >= 0) {
+      versionProbeCache.set(cacheKey, { resolvedPath: resolved, mtimeMs, version: undefined });
+    }
     return {
       id: params.id,
       name: params.name,

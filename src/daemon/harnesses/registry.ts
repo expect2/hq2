@@ -5,6 +5,7 @@ import { CodexHarnessAdapter } from "./codex.js";
 import { GrokHarnessAdapter } from "./grok.js";
 import {
   BUILTIN_HARNESS_INSTALL_HINTS,
+  clearHarnessProbeCache,
   formatMissingHarnessError,
   getHarnessInstallHint,
   resolveHarnessBinary,
@@ -13,6 +14,7 @@ import type { HarnessAdapter } from "./types.js";
 
 export {
   BUILTIN_HARNESS_INSTALL_HINTS,
+  clearHarnessProbeCache,
   formatMissingHarnessError,
   getHarnessInstallHint,
   resolveHarnessBinary,
@@ -82,8 +84,8 @@ export class HarnessRegistry {
     return resolveHarnessBinary(adapter.binary, pathEnv);
   }
 
-  async probeAll(): Promise<HarnessProbeResult[]> {
-    const results = await Promise.all(this.list().map((adapter) => adapter.probe()));
+  async probeAll(options?: { force?: boolean }): Promise<HarnessProbeResult[]> {
+    const results = await Promise.all(this.list().map((adapter) => adapter.probe(options)));
     return results.map((res) => ({
       ...res,
       installHint: res.installHint ?? getHarnessInstallHint(res.id, res.binary),

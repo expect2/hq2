@@ -1,5 +1,5 @@
 import { findSessionTarget } from "../shared/session-target.js";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
@@ -352,8 +352,51 @@ export interface Hq2DaemonOptions {
   macosNotify?: MacosNotifyFn;
   /** Optional injected Living Pages authority store (defaults to `<hq2Home>/pages`). */
   pageStore?: PageAuthorityStore;
-  /** Interval for periodic live re-detection of installed coding CLIs (ms; default 15s). */
+  /** Interval for periodic live re-detection of installed coding CLIs (ms; default 5 min). */
   harnessRefreshIntervalMs?: number;
+  /** Optional injectable PID ownership verifier (for testing stale/unrelated PID handling). */
+  isPidHq2Daemon?: (pid: number) => boolean;
+  /** Optional injectable PID file probe (for testing EPERM/stale PID handling). */
+  inspectExistingPid?: (pidPath: string) => {
+    pid: number | null;
+    alive: boolean;
+    sandboxBlocked: boolean;
+  };
+}
+
+/**
+ * Positively verifies that `pid` is actually a running `hq2d` process (by inspecting its command
+ * line via `ps`) so a stale `hq2d.pid` recycled by an unrelated process or other user after a
+ * crash/reboot never wedges startup and never receives `SIGTERM`.
+ */
+export function isPidHq2Daemon(
+  pid: number,
+  readCommandLine?: (pid: number) => string | null,
+): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  let cmdLine: string | null = null;
+  if (readCommandLine) {
+    cmdLine = readCommandLine(pid);
+  } else if (process.platform !== "win32") {
+    try {
+      const res = spawnSync("ps", ["-p", String(pid), "-o", "command="], {
+        encoding: "utf8",
+        timeout: 1_500,
+      });
+      if (res.status === 0 && typeof res.stdout === "string") {
+        cmdLine = res.stdout.trim();
+      }
+    } catch {
+      return false;
+    }
+  }
+  if (!cmdLine) return false;
+  const lower = cmdLine.toLowerCase();
+  return (
+    /\bhq2d\b/.test(lower) ||
+    /\bhq2(?:\.mjs)?\b[^\n]*\bdaemon\b/.test(lower) ||
+    /daemon[/\\]entry(?:-cli)?\.(?:ts|js|mjs)\b/.test(lower)
+  );
 }
 
 /**
@@ -397,6 +440,12 @@ export class Hq2Daemon {
   private readonly wakeupFlushDelayMs: number;
   private readonly harnessRefreshIntervalMs: number;
   private readonly hasCustomProtocolSpawner: boolean;
+  private readonly checkPidIsHq2Daemon: (pid: number) => boolean;
+  private readonly inspectPidOverride?: (pidPath: string) => {
+    pid: number | null;
+    alive: boolean;
+    sandboxBlocked: boolean;
+  };
   private readonly enableBoardPolling: boolean;
   private readonly enablePlugins: boolean;
   private readonly installGlobalHooks: boolean;
@@ -559,8 +608,10 @@ export class Hq2Daemon {
     }
     this.watchdogIntervalMs = options?.watchdogIntervalMs ?? 2_000;
     this.wakeupFlushDelayMs = options?.wakeupFlushDelayMs ?? WAKEUP_FLUSH_DELAY_MS;
-    this.harnessRefreshIntervalMs = options?.harnessRefreshIntervalMs ?? 15_000;
+    this.harnessRefreshIntervalMs = options?.harnessRefreshIntervalMs ?? 300_000;
     this.hasCustomProtocolSpawner = Boolean(options?.spawnProtocolProcess);
+    this.checkPidIsHq2Daemon = options?.isPidHq2Daemon ?? isPidHq2Daemon;
+    this.inspectPidOverride = options?.inspectExistingPid;
     this.enableBoardPolling = options?.enableBoardPolling ?? true;
     this.enablePlugins = options?.enablePlugins ?? true;
     this.previewMode = isPreviewHq2Home(this.hq2Home);
@@ -2543,72 +2594,114 @@ export class Hq2Daemon {
     });
   }
 
+  private readExistingPidStatus(pidPath: string): {
+    pid: number | null;
+    alive: boolean;
+    sandboxBlocked: boolean;
+  } {
+    if (this.inspectPidOverride) {
+      return this.inspectPidOverride(pidPath);
+    }
+    if (!existsSync(pidPath)) {
+      return { pid: null, alive: false, sandboxBlocked: false };
+    }
+    try {
+      const parsedPid = Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10);
+      if (!Number.isFinite(parsedPid) || parsedPid <= 0 || parsedPid === process.pid) {
+        return { pid: null, alive: false, sandboxBlocked: false };
+      }
+      try {
+        process.kill(parsedPid, 0);
+        return { pid: parsedPid, alive: true, sandboxBlocked: false };
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EPERM") {
+          return { pid: parsedPid, alive: true, sandboxBlocked: true };
+        }
+        return { pid: parsedPid, alive: false, sandboxBlocked: false };
+      }
+    } catch {
+      return { pid: null, alive: false, sandboxBlocked: false };
+    }
+  }
+
   async start(options?: { listenSocket?: boolean; replace?: boolean }): Promise<void> {
     if (this.started) return;
     const bootStartedAt = Date.now();
     let replacedExistingDaemon = false;
     const paths = getHq2Paths(this.hq2Home);
     if (options?.listenSocket !== false) {
-      let existingPid: number | null = null;
-      let alive = false;
-      if (existsSync(paths.pidPath)) {
-        try {
-          const parsedPid = Number.parseInt(readFileSync(paths.pidPath, "utf8").trim(), 10);
-          if (Number.isFinite(parsedPid) && parsedPid > 0 && parsedPid !== process.pid) {
-            existingPid = parsedPid;
-            try {
-              process.kill(parsedPid, 0);
-              alive = true;
-            } catch (err) {
-              if ((err as NodeJS.ErrnoException).code === "EPERM") {
-                throw new Error(
-                  `Refusing to start sandboxed hq2d over live unsandboxed hq2d (pid ${parsedPid}).`,
-                );
-              }
-            }
-          }
-        } catch (err) {
-          if (err instanceof Error && err.message.startsWith("Refusing to start sandboxed hq2d")) {
-            throw err;
-          }
-        }
-      }
-
+      // 1. Decide "already running" from the live socket handshake FIRST.
       const socketProbe = await this.probeExistingSocket(paths.socketPath);
+      const pidStatus = this.readExistingPidStatus(paths.pidPath);
+
       if (socketProbe.sandboxBlocked) {
         throw new Error(
-          `Refusing to start sandboxed hq2d over live unsandboxed hq2d (${existingPid ? `pid ${existingPid}` : "active socket"}).`,
+          `Refusing to start sandboxed hq2d over live unsandboxed hq2d (${pidStatus.pid ? `pid ${pidStatus.pid}` : "active socket"}).`,
         );
       }
 
-      const livePid = socketProbe.pid ?? (alive ? existingPid : null);
-      if (socketProbe.healthy && !options?.replace) {
-        const pidLabel = livePid ? `pid ${livePid}` : "active socket";
-        throw new Error(
-          `hq2d is already running (${pidLabel}); pass --replace to take over or run hq2 restart`,
-        );
-      }
-
-      if (alive && existingPid && existingPid !== process.pid) {
+      if (socketProbe.healthy) {
+        const livePid = socketProbe.pid ?? (pidStatus.alive ? pidStatus.pid : null);
         if (!options?.replace) {
+          const pidLabel = livePid ? `pid ${livePid}` : "active socket";
           throw new Error(
-            `hq2d is already running (pid ${existingPid}); pass --replace to take over or run hq2 restart`,
+            `hq2d is already running (${pidLabel}); pass --replace to take over or run hq2 restart`,
           );
         }
-        replacedExistingDaemon = true;
-        try {
-          process.kill(existingPid, "SIGTERM");
-        } catch {
-          // ignore
-        }
-        const deadline = Date.now() + 3_000;
-        while (Date.now() < deadline) {
+        // Only send SIGTERM when the target PID is positively confirmed to be hq2d.
+        if (livePid && livePid !== process.pid && this.checkPidIsHq2Daemon(livePid)) {
+          replacedExistingDaemon = true;
           try {
-            process.kill(existingPid, 0);
+            process.kill(livePid, "SIGTERM");
           } catch {
-            break;
+            // ignore
           }
-          await new Promise((r) => setTimeout(r, 50));
+          const deadline = Date.now() + 3_000;
+          while (Date.now() < deadline) {
+            try {
+              process.kill(livePid, 0);
+            } catch {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 50));
+          }
+        }
+      } else if (pidStatus.pid && (pidStatus.alive || pidStatus.sandboxBlocked)) {
+        // 2. Socket is dead or absent while hq2d.pid points to a live/EPERM PID:
+        //    verify whether that PID actually belongs to hq2d before treating it as running!
+        const confirmedHq2d = this.checkPidIsHq2Daemon(pidStatus.pid);
+        if (!confirmedHq2d) {
+          // Stale recycled PID or unrelated process (including EPERM from another user):
+          // unlink stale PID file and start cleanly WITHOUT signalling the unrelated process.
+          try {
+            if (existsSync(paths.pidPath)) unlinkSync(paths.pidPath);
+          } catch {
+            // ignore
+          }
+        } else if (pidStatus.sandboxBlocked) {
+          throw new Error(
+            `Refusing to start sandboxed hq2d over live unsandboxed hq2d (pid ${pidStatus.pid}).`,
+          );
+        } else if (!options?.replace) {
+          throw new Error(
+            `hq2d is already running (pid ${pidStatus.pid}); pass --replace to take over or run hq2 restart`,
+          );
+        } else {
+          replacedExistingDaemon = true;
+          try {
+            process.kill(pidStatus.pid, "SIGTERM");
+          } catch {
+            // ignore
+          }
+          const deadline = Date.now() + 3_000;
+          while (Date.now() < deadline) {
+            try {
+              process.kill(pidStatus.pid, 0);
+            } catch {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 50));
+          }
         }
       }
     }
@@ -20065,6 +20158,7 @@ export class Hq2Daemon {
     this.broadcast({ type: "session.updated", session });
     this.broadcast({ type: "notice", level: "error", text: missingMsg });
     this.broadcastSnapshot();
+    void this.refreshHarnesses({ reason: "missing-binary" }).catch(() => {});
   }
 
   private getAllHeldRoleMessages(): HeldRoleMessage[] {
@@ -20192,6 +20286,7 @@ export class Hq2Daemon {
   async refreshHarnesses(options?: {
     probeLoginShell?: boolean;
     reason?: string;
+    force?: boolean;
   }): Promise<HarnessProbeResult[]> {
     if (this.harnessRefreshInFlight) {
       return this.harnessRefreshInFlight;
@@ -20209,7 +20304,7 @@ export class Hq2Daemon {
         });
       }
       const prev = this.cachedProbes;
-      const next = await this.registry.probeAll();
+      const next = await this.registry.probeAll({ force: options?.force });
       this.cachedProbes = next;
 
       this.maybeLazilyLinkSkillsForNewHarnessDirs();

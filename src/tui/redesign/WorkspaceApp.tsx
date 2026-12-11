@@ -5324,6 +5324,22 @@ export function WorkspaceApp({
     snapshot.sessions.filter((s) => s.kind !== "assistant" && s.kind !== "work").length === 0 &&
     activePosts.length === 0;
 
+  useEffect(() => {
+    if (!isWorkspaceEmpty || !backend.refreshHarnesses) return;
+    let cancelled = false;
+    void backend
+      .refreshHarnesses()
+      .then((harnesses) => {
+        if (!cancelled && Array.isArray(harnesses)) {
+          setSnapshot((prev) => ({ ...prev, harnesses }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isWorkspaceEmpty, backend]);
+
   // Active thread object + thread guests — MUST stay above ANY early return so React hook count
   // never changes across terminal resize (fixes React Error #300 on 80x24 -> 79x23; reviews 477, 478)!
   const activeThreadObj = useMemo<BoardThread | null>(() => {

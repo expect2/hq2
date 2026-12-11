@@ -1,5 +1,16 @@
-import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -12,8 +23,9 @@ import {
 } from "../src/cli/index.js";
 import { BoardRouter } from "../src/daemon/board-router.js";
 import { Hq2Client } from "../src/daemon/client.js";
-import { parseDaemonCliArgs, runDaemonCli } from "../src/daemon/entry.js";
+import { isPidHq2Daemon, parseDaemonCliArgs, runDaemonCli } from "../src/daemon/entry.js";
 import {
+  clearHarnessProbeCache,
   formatMissingHarnessError,
   HarnessRegistry,
   resolveHarnessBinary,
@@ -380,7 +392,19 @@ describe("N1 — Safe `hq2 daemon` CLI flags & never kill a healthy running daem
     }
 
     const home = makeTempDir("hq2-n13-dist-cli-");
-    const childEnv: NodeJS.ProcessEnv = { ...process.env, HQ2_HOME: home };
+    const tmuxSocket = `hq2-test-n13-${randomUUID().slice(0, 8)}`;
+    cleanups.push(() => {
+      try {
+        spawnSync("tmux", ["-L", tmuxSocket, "kill-server"], { stdio: "ignore" });
+      } catch {
+        // ignore
+      }
+    });
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HQ2_HOME: home,
+      HQ2_TMUX_SOCKET: tmuxSocket,
+    };
     delete childEnv.HQ2_SOCKET;
 
     const res = spawnSync(process.execPath, [cliDist, "--version"], {
@@ -394,6 +418,87 @@ describe("N1 — Safe `hq2 daemon` CLI flags & never kill a healthy running daem
     expect(res.stdout.trim()).toBe("hq2 0.1.0");
     expect(existsSync(join(home, "hq2d.pid"))).toBe(false);
     expect(existsSync(join(home, "hq2d.sock"))).toBe(false);
+  });
+
+  it("recovers cleanly from a stale non-hq2d PID in hq2d.pid (live sleep process and EPERM) without signalling unrelated PIDs", async () => {
+    expect(isPidHq2Daemon(123, () => "hq2d")).toBe(true);
+    expect(isPidHq2Daemon(123, () => "/usr/local/bin/bun /repo/dist/hq2d.mjs")).toBe(true);
+    expect(isPidHq2Daemon(123, () => "bun bin/hq2.mjs daemon --replace")).toBe(true);
+    expect(isPidHq2Daemon(123, () => "bun src/daemon/entry.ts --stdio")).toBe(true);
+    expect(isPidHq2Daemon(123, () => "sleep 30")).toBe(false);
+    expect(isPidHq2Daemon(123, () => "/sbin/launchd")).toBe(false);
+
+    // 1. Live unrelated `sleep 30` PID in hq2d.pid with NO socket -> daemon starts cleanly AND sleep stays alive
+    const home1 = makeTempDir("hq2-stale-pid-sleep-");
+    const sleeper = spawn("sleep", ["30"], { stdio: "ignore" });
+    expect(sleeper.pid).toBeDefined();
+    cleanups.push(() => {
+      try {
+        sleeper.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    });
+    writeFileSync(join(home1, "hq2d.pid"), `${sleeper.pid}\n`, "utf8");
+
+    const daemon1 = new Hq2Daemon({
+      hq2Home: home1,
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+    });
+    cleanups.push(() => daemon1.shutdown());
+    await daemon1.start({ listenSocket: true });
+
+    // Sleeper is STILL alive (never received SIGTERM!) and daemon took over cleanly
+    expect(() => process.kill(sleeper.pid!, 0)).not.toThrow();
+    expect(readFileSync(join(home1, "hq2d.pid"), "utf8").trim()).toBe(String(process.pid));
+
+    // 2. EPERM-simulated non-hq2d stale PID (e.g. recycled root/other-user PID after reboot) starts cleanly
+    const home2 = makeTempDir("hq2-stale-pid-eperm-");
+    writeFileSync(join(home2, "hq2d.pid"), "1\n", "utf8");
+    const daemon2 = new Hq2Daemon({
+      hq2Home: home2,
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+      inspectExistingPid: () => ({ pid: 1, alive: true, sandboxBlocked: true }),
+      isPidHq2Daemon: () => false,
+    });
+    cleanups.push(() => daemon2.shutdown());
+    await daemon2.start({ listenSocket: true });
+    expect(readFileSync(join(home2, "hq2d.pid"), "utf8").trim()).toBe(String(process.pid));
+  });
+
+  it("blocks `hq2 daemon --replace` inside managed agent and ephemeral work sessions", async () => {
+    const home = makeTempDir("hq2-replace-blocked-");
+    const pidFile = join(home, "hq2d.pid");
+    writeFileSync(pidFile, "999999\n", "utf8");
+
+    for (const envCase of [
+      { HQ2_SESSION_ID: "sess-123" },
+      { HQ2_BOARD_PROFILE: "core-fable" },
+      { HQ2_SESSION_KIND: "work" },
+    ]) {
+      const out = captureStream();
+      const err = captureStream();
+      const res = await runDaemonCli(["--replace"], {
+        hq2Home: home,
+        env: envCase,
+        stdout: out.stream,
+        stderr: err.stream,
+        setProcessExitCode: false,
+      });
+      expect(res.exitCode).toBe(1);
+      expect(err.read()).toContain("Refused to run `hq2 daemon --replace`");
+      expect(readFileSync(pidFile, "utf8")).toBe("999999\n");
+    }
   });
 });
 
@@ -797,6 +902,72 @@ describe("N4 & N5 — Dynamic CLI re-detection, lazy skill linking, Assistant au
         probeSocket: async () => ({ healthy: false, pid: null, sandboxBlocked: false }),
       }),
     ).rejects.toThrow(/Timed out.*waiting for supervised hq2d/);
+  });
+
+  it("caches harness --version probes by (resolvedPath, mtimeMs) and re-runs immediately when binary appears or mtime changes", async () => {
+    clearHarnessProbeCache();
+    const binDir = makeTempDir("hq2-probe-cache-bin-");
+    const counterPath = join(binDir, "version-calls.log");
+    const prevPath = process.env.PATH;
+    process.env.PATH = binDir;
+    cleanups.push(() => {
+      process.env.PATH = prevPath;
+      clearHarnessProbeCache();
+    });
+
+    const registry = new HarnessRegistry(binDir);
+    const readCount = () =>
+      existsSync(counterPath)
+        ? readFileSync(counterPath, "utf8").split("\n").filter(Boolean).length
+        : 0;
+
+    // 1. Initially missing -> available: false, zero --version calls
+    const firstMissing = await registry.probeAll();
+    expect(firstMissing.find((p) => p.id === "codex")?.available).toBe(false);
+    expect(readCount()).toBe(0);
+
+    // 2. Binary appears -> runs --version once and caches by (resolvedPath, mtimeMs)
+    const fakeCodex = join(binDir, "codex");
+    writeFileSync(
+      fakeCodex,
+      `#!/bin/sh\necho tick >> ${JSON.stringify(counterPath)}\necho "codex 1.0.0"\n`,
+      "utf8",
+    );
+    chmodSync(fakeCodex, 0o755);
+
+    const p1 = await registry.probeAll();
+    expect(p1.find((p) => p.id === "codex")).toMatchObject({ available: true, version: "codex 1.0.0" });
+    expect(readCount()).toBe(1);
+
+    // 3. Repeated probeAll() with unchanged path + mtime SKIPS --version execution!
+    const p2 = await registry.probeAll();
+    expect(p2.find((p) => p.id === "codex")).toMatchObject({ available: true, version: "codex 1.0.0" });
+    expect(readCount()).toBe(1);
+
+    // 4. Updating binary + mtime invalidates cache and re-runs --version immediately
+    writeFileSync(
+      fakeCodex,
+      `#!/bin/sh\necho tick >> ${JSON.stringify(counterPath)}\necho "codex 2.0.0"\n`,
+      "utf8",
+    );
+    chmodSync(fakeCodex, 0o755);
+    const futureSec = Math.floor(Date.now() / 1000) + 60;
+    utimesSync(fakeCodex, futureSec, futureSec);
+
+    const p3 = await registry.probeAll();
+    expect(p3.find((p) => p.id === "codex")).toMatchObject({ available: true, version: "codex 2.0.0" });
+    expect(readCount()).toBe(2);
+
+    // 5. Force probe bypasses cache
+    const p4 = await registry.probeAll({ force: true });
+    expect(p4.find((p) => p.id === "codex")).toMatchObject({ available: true, version: "codex 2.0.0" });
+    expect(readCount()).toBe(3);
+
+    // 6. Disappearing binary clears cache cleanly
+    unlinkSync(fakeCodex);
+    const p5 = await registry.probeAll();
+    expect(p5.find((p) => p.id === "codex")?.available).toBe(false);
+    expect(readCount()).toBe(3);
   });
 });
 

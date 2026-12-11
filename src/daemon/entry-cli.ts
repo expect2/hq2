@@ -1,3 +1,4 @@
+import { existsSync, unlinkSync } from "node:fs";
 import { createConnection } from "node:net";
 import type { Readable, Writable } from "node:stream";
 import { ensureStandardUserPath, getHq2Paths } from "../shared/paths.js";
@@ -6,7 +7,9 @@ import {
   connectOrStartDaemonSocket,
   inspectExistingDaemonPid,
 } from "./client.js";
-import { Hq2Daemon } from "./index.js";
+import { Hq2Daemon, isPidHq2Daemon } from "./index.js";
+
+export { isPidHq2Daemon };
 
 export const DAEMON_CLI_USAGE = [
   "hq2 daemon — run the hq2d background supervisor daemon",
@@ -279,8 +282,17 @@ export interface RunDaemonCliOptions {
   hq2Home?: string;
   stdout?: Writable;
   stderr?: Writable;
+  env?: NodeJS.ProcessEnv;
   /** When false, return exitCode without mutating process.exitCode (useful for tests). */
   setProcessExitCode?: boolean;
+  /** Optional injectable PID ownership verifier (for tests). */
+  isPidHq2Daemon?: (pid: number) => boolean;
+  /** Optional injectable PID inspector (for tests). */
+  inspectExistingPid?: (pidPath: string) => {
+    pid: number | null;
+    alive: boolean;
+    sandboxBlocked: boolean;
+  };
 }
 
 export async function runDaemonCli(
@@ -289,6 +301,7 @@ export async function runDaemonCli(
 ): Promise<{ exitCode: number }> {
   const stdout = options?.stdout ?? process.stdout;
   const stderr = options?.stderr ?? process.stderr;
+  const env = options?.env ?? process.env;
   const setExitCode = (code: number) => {
     if (options?.setProcessExitCode !== false && code !== 0) {
       process.exitCode = code;
@@ -310,17 +323,54 @@ export async function runDaemonCli(
   const hostAlias = parsed.hostAlias;
   const ide2Bin = parsed.ide2Bin;
 
+  // Block `hq2 daemon --replace` inside managed agent or ephemeral work sessions
+  // BEFORE touching socket, PID, or daemon (plain `hq2 daemon` and `--stdio` stay allowed).
+  if (parsed.replace) {
+    const inManagedSession = Boolean(
+      env.HQ2_SESSION_ID?.trim() ||
+        env.HQ2_BOARD_PROFILE?.trim() ||
+        env.HQ2_SESSION_KIND?.trim().toLowerCase() === "work",
+    );
+    if (inManagedSession) {
+      stderr.write(
+        "Error: Refused to run `hq2 daemon --replace` inside a managed agent or work session. Replacing hq2d is reserved for the human operator.\n",
+      );
+      return setExitCode(1);
+    }
+  }
+
+  const checkIsHq2Daemon = options?.isPidHq2Daemon ?? isPidHq2Daemon;
+  const inspectPid = options?.inspectExistingPid ?? inspectExistingDaemonPid;
+
   if (!isStdio && !parsed.replace) {
     const paths = getHq2Paths(options?.hq2Home);
-    const pidInfo = inspectExistingDaemonPid(paths.pidPath);
+    // 1. Decide "already running" from the live socket handshake FIRST.
     const socketProbe = await probeHealthyDaemonSocket(paths.socketPath);
-    if (socketProbe.healthy || pidInfo.alive || pidInfo.sandboxBlocked) {
-      const livePid = socketProbe.pid ?? pidInfo.pid;
+    const pidInfo = inspectPid(paths.pidPath);
+
+    if (socketProbe.healthy) {
+      const livePid = socketProbe.pid ?? (pidInfo.alive ? pidInfo.pid : null);
       const pidLabel = livePid ? `pid ${livePid}` : "active socket";
       stdout.write(
         `hq2d is already running (${pidLabel}); pass --replace to take over or run hq2 restart\n`,
       );
       return { exitCode: 0 };
+    }
+
+    if (pidInfo.pid && (pidInfo.alive || pidInfo.sandboxBlocked)) {
+      // 2. Socket is dead/absent: only treat the PID as running if positively confirmed to be hq2d.
+      if (checkIsHq2Daemon(pidInfo.pid)) {
+        stdout.write(
+          `hq2d is already running (pid ${pidInfo.pid}); pass --replace to take over or run hq2 restart\n`,
+        );
+        return { exitCode: 0 };
+      }
+      // Stale recycled PID or unrelated EPERM process: unlink stale PID file and start cleanly!
+      try {
+        if (existsSync(paths.pidPath)) unlinkSync(paths.pidPath);
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -343,6 +393,8 @@ export async function runDaemonCli(
     hq2Home: options?.hq2Home,
     hostAlias,
     ide2Bin,
+    isPidHq2Daemon: options?.isPidHq2Daemon,
+    inspectExistingPid: options?.inspectExistingPid,
   });
 
   await daemon.start({ listenSocket: true, replace: parsed.replace });
