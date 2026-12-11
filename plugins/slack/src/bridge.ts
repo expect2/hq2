@@ -37,7 +37,10 @@ export const MAX_THREAD_BINDINGS = 500;
 export const MAX_PROCESSED_SLACK_EVENTS = 1_000;
 export const MAX_INBOUND_DELIVERIES = 1_000;
 export const MAX_OUTBOUND_DELIVERIES = 1_000;
+/** Legacy export retained for compatibility; unretired IDs are never silently truncated. */
 export const MAX_DELIVERED_AFTER_WATERMARK_IDS = 2_000;
+/** Compact `deliveredAfterWatermarkIds` against verified ordered Board history every N live deliveries. */
+export const WATERMARK_COMPACT_THRESHOLD = 250;
 export const MAX_PRIVATE_ASSIGNMENTS = 500;
 export const MAX_PENDING_OUTBOUND_VERDICTS = 500;
 export const PAIRING_CHALLENGE_TTL_MS = 5 * 60 * 1000;
@@ -966,6 +969,7 @@ export class SlackChannelBridge {
     Promise<SlackThreadBinding | null>
   >();
   private readonly inFlightPrivateVerdicts = new Map<string, Promise<void>>();
+  private readonly lastWatermarkCompactSize = new Map<string, number>();
   private catchUpPromise: Promise<void> | null = null;
 
   constructor(deps: SlackBridgeDeps) {
@@ -2683,14 +2687,70 @@ export class SlackChannelBridge {
     reply: SlackBoardMessage,
   ): void {
     if (!reply?.id) return;
-    // ONLY verified ordered Board history (`backfillTeam` and `replayOutboundBoundThreads`)
-    // may advance `deliveredThroughCreatedAt` / `deliveredThroughMessageId`!
+    // ONLY verified ordered Board history (`backfillTeam`, `replayOutboundBoundThreads`,
+    // and read-only `compactBindingWatermarkFromBoard`) may advance
+    // `deliveredThroughCreatedAt` / `deliveredThroughMessageId`!
     // A single live notification never proves earlier offline replies were delivered, so it
-    // records only its own message ID into `deliveredAfterWatermarkIds` until ordered catch-up
-    // compacts the contiguous prefix.
+    // records only its own message ID into `deliveredAfterWatermarkIds` and NEVER silently
+    // truncates/drops unretired IDs before ordered Board history retires them.
     const existing = new Set<string>(binding.deliveredAfterWatermarkIds ?? []);
     existing.add(reply.id);
-    binding.deliveredAfterWatermarkIds = [...existing].slice(-MAX_DELIVERED_AFTER_WATERMARK_IDS);
+    binding.deliveredAfterWatermarkIds = [...existing];
+  }
+
+  /**
+   * Read-only watermark compaction against verified ordered Board history.
+   * Advances `deliveredThroughCreatedAt` / `deliveredThroughMessageId` ONLY through the
+   * contiguous delivered/settled prefix (stopping strictly before any missing/offline reply!)
+   * and prunes retired IDs from `deliveredAfterWatermarkIds`. Never posts to Slack.
+   */
+  private async compactBindingWatermarkFromBoard(
+    binding: SlackThreadBinding,
+  ): Promise<boolean> {
+    if (!this.ctx.boardReadThread) return false;
+    try {
+      const thread = await this.ctx.boardReadThread(binding.hq2ThreadId);
+      if (!thread) return false;
+      const sortedReplies = [...(thread.replies ?? [])].sort((a, b) =>
+        compareIsoTimestamps(a.createdAt, b.createdAt),
+      );
+      return this.advanceContiguousWatermark(
+        binding,
+        sortedReplies,
+        this.getConfig().outboundDeliveries ?? {},
+        binding.slackChannelId,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.ctx.log(
+        `Slack watermark compaction read failed for thread ${binding.hq2ThreadId}: ${redactSecretsInText(msg)}`,
+      );
+      return false;
+    }
+  }
+
+  private async maybeCompactBindingWatermark(
+    binding: SlackThreadBinding,
+  ): Promise<boolean> {
+    if (!this.ctx.boardReadThread) return false;
+    const size = binding.deliveredAfterWatermarkIds?.length ?? 0;
+    if (size < WATERMARK_COMPACT_THRESHOLD) {
+      this.lastWatermarkCompactSize.delete(binding.hq2ThreadId);
+      return false;
+    }
+    const prev = this.lastWatermarkCompactSize.get(binding.hq2ThreadId) ?? 0;
+    const baseline = size < prev ? 0 : prev;
+    if (size - baseline < WATERMARK_COMPACT_THRESHOLD) {
+      return false;
+    }
+    const dirty = await this.compactBindingWatermarkFromBoard(binding);
+    const remaining = binding.deliveredAfterWatermarkIds?.length ?? 0;
+    if (remaining < WATERMARK_COMPACT_THRESHOLD) {
+      this.lastWatermarkCompactSize.delete(binding.hq2ThreadId);
+    } else {
+      this.lastWatermarkCompactSize.set(binding.hq2ThreadId, remaining);
+    }
+    return dirty;
   }
 
   private recordPendingRetryFloor(
@@ -2936,6 +2996,9 @@ export class SlackChannelBridge {
       }
       this.markProcessedSlackEvent(`${targetSlackChannelId}:${selfSlackSource.ts}`);
       await this.saveConfig();
+      if (existingBinding && (await this.maybeCompactBindingWatermark(existingBinding))) {
+        await this.saveConfig();
+      }
       return false;
     }
 
@@ -3026,6 +3089,9 @@ export class SlackChannelBridge {
       // Belt-and-suspenders echo suppression on the newly posted Slack message ts
       this.markProcessedSlackEvent(`${targetSlackChannelId}:${posted.ts}`);
       await this.saveConfig();
+      if (existingBinding && (await this.maybeCompactBindingWatermark(existingBinding))) {
+        await this.saveConfig();
+      }
       return true;
     } catch (err) {
       const deliveries = cfg.outboundDeliveries ?? (cfg.outboundDeliveries = {});
@@ -3814,6 +3880,9 @@ export class SlackChannelBridge {
             binding.slackChannelId,
           )
         ) {
+          if ((binding.deliveredAfterWatermarkIds?.length ?? 0) < WATERMARK_COMPACT_THRESHOLD) {
+            this.lastWatermarkCompactSize.delete(binding.hq2ThreadId);
+          }
           await this.saveConfig();
         }
       } catch (err) {

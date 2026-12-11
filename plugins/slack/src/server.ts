@@ -13,7 +13,6 @@ import {
   type SlackCardPayload,
 } from "./cards.js";
 import {
-  MAX_DELIVERED_AFTER_WATERMARK_IDS,
   MAX_INBOUND_DELIVERIES,
   MAX_OUTBOUND_DELIVERIES,
   MAX_PENDING_OUTBOUND_VERDICTS,
@@ -353,7 +352,7 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
                       (id): id is string => typeof id === "string" && id.trim().length > 0,
                     ),
                   ),
-                ].slice(-MAX_DELIVERED_AFTER_WATERMARK_IDS),
+                ],
               }
             : {}),
           ...(typeof item.pendingRetryFloorCreatedAt === "string"

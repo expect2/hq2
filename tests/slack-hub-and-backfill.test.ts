@@ -3214,4 +3214,275 @@ describe("Part 2: On-Demand Pre-Link Thread Materialization & Bounded Backfill",
       expect(finalBinding.deliveredAfterWatermarkIds).toBeUndefined();
     }
   });
+
+  it("compacts deliveredAfterWatermarkIds periodically, preserves all 2,001 unretired IDs if boardReadThread throws, and never skips an offline gap", async () => {
+    const { SlackChannelBridge, WATERMARK_COMPACT_THRESHOLD } = await import(
+      "../plugins/slack/src/bridge.js"
+    );
+    const linkedAt = new Date(50_000).toISOString();
+    const makeMsg = (id: string, tick: number, threadId?: string): SlackBoardMessage => ({
+      id,
+      text: id,
+      channel: "hq/demo",
+      createdAt: new Date(tick * 1_000).toISOString(),
+      ...(threadId ? { threadId, parentId: threadId } : {}),
+    });
+
+    // Subcase A: 2,001 live replies with healthy boardReadThread -> compacts periodically, cold replay posts ONLY `offline`
+    // Subcase B: 2,001 live replies while boardReadThread throws -> preserves all 2,001 IDs durably (including across normalizeConfig!), zero duplicates on recovery
+    for (const failReadsDuringLive of [false, true]) {
+      const root = makeMsg("design", 10);
+      const older = makeMsg("older", 30, root.id);
+      const thread: SlackBoardThread = { root, replies: [older] };
+      const threads = new Map<string, SlackBoardThread>([[root.id, thread]]);
+      const posts: Array<{ text: string; thread_ts?: string }> = [];
+      let tsSeq = 1;
+      let boardReadThrows = false;
+      let boardReadCalls = 0;
+
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-retain",
+        appToken: "xapp-1-hub-retain",
+      });
+      const api = new SlackApiClient({
+        fetchImpl: (async (input: string | URL, init?: RequestInit) => {
+          const method = String(input).split("/").pop() ?? "";
+          const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+          if (method === "chat.postMessage") {
+            posts.push({
+              text: String(body.text).split("\n")[0]!,
+              thread_ts: typeof body.thread_ts === "string" ? body.thread_ts : undefined,
+            });
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                channel: body.channel,
+                ts: `90.${String(tsSeq++).padStart(6, "0")}`,
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/retain", messages: [] }), {
+            status: 200,
+          });
+        }) as unknown as typeof fetch,
+      });
+
+      const baseHost = createFakeHost({ threads });
+      const ctxWithFlakyRead: SlackPluginHostContext = {
+        ...baseHost.ctx,
+        async boardReadThread(id: string) {
+          boardReadCalls++;
+          if (boardReadThrows) {
+            throw new Error("transient board read outage");
+          }
+          return threads.get(id) ?? null;
+        },
+      };
+
+      let durableCfg: import("../plugins/slack/src/types.js").SlackPluginConfig = {
+        channelMappings: [],
+        activeCards: {},
+        digestEnabled: false,
+        teamLinks: {
+          demo: {
+            teamId: "demo",
+            teamName: "demo",
+            boardChannel: "hq/demo",
+            slackChannelId: "C_RETAIN",
+            linkedAt,
+            identityMode: "hub_only",
+            transport: "local_socket",
+          },
+        },
+      };
+      let liveCfg = structuredClone(durableCfg);
+      const restartBridge = () => {
+        liveCfg = structuredClone(durableCfg);
+        return new SlackChannelBridge({
+          ctx: ctxWithFlakyRead,
+          api,
+          secretStore,
+          now: () => 90_000,
+          sleep: async () => {},
+          getConfig: () => liveCfg,
+          saveConfig: async () => {
+            durableCfg = structuredClone(liveCfg);
+          },
+        });
+      };
+
+      const b = restartBridge();
+      await b.backfillTeam({
+        teamId: "demo",
+        threadIds: ["design"],
+        maxRepliesPerThread: 10,
+        delayMs: 0,
+      });
+
+      boardReadThrows = failReadsDuringLive;
+      const liveCount = 2_001;
+      let maxObservedUnretired = 0;
+      for (let i = 0; i < liveCount; i++) {
+        const reply = makeMsg(`live-${i}`, 100 + i, root.id);
+        thread.replies.push(reply);
+        await b.handleOutboundBoardMessage(root.id, reply);
+        const curLen = Object.values(liveCfg.threadBindings ?? {})[0]?.deliveredAfterWatermarkIds?.length ?? 0;
+        if (curLen > maxObservedUnretired) maxObservedUnretired = curLen;
+      }
+
+      const preReplayBinding = Object.values(durableCfg.threadBindings ?? {})[0]!;
+      if (!failReadsDuringLive) {
+        // Healthy boardReadThread compacts every WATERMARK_COMPACT_THRESHOLD deliveries!
+        expect(maxObservedUnretired).toBeLessThan(WATERMARK_COMPACT_THRESHOLD);
+        expect(preReplayBinding.deliveredThroughMessageId).toBe("live-1999");
+        expect(preReplayBinding.deliveredAfterWatermarkIds).toEqual(["live-2000"]);
+      } else {
+        // Outage during live traffic MUST preserve all 2,001 unretired IDs without lossy truncation!
+        expect(preReplayBinding.deliveredAfterWatermarkIds).toHaveLength(liveCount);
+        expect(preReplayBinding.deliveredAfterWatermarkIds?.[0]).toBe("live-0");
+        expect(preReplayBinding.deliveredAfterWatermarkIds?.[liveCount - 1]).toBe("live-2000");
+        // Verify server.ts `normalizeConfig` preserves all 2,001 unretired IDs across plugin reload!
+        const reloadHost = createFakeHost({
+          initialStorage: { "slack:config:v1": structuredClone(durableCfg) },
+          threads,
+        });
+        const reloadedRuntime = createSlackPluginRuntime(reloadHost.ctx, {
+          secretStore: new MemorySecretStore({}),
+          api,
+          sleep: async () => {},
+        });
+        await reloadedRuntime.activate();
+        cleanups.push(() => reloadedRuntime.dispose());
+        const normalizedCfg = reloadedRuntime.getConfig();
+        expect(
+          Object.values(normalizedCfg.threadBindings ?? {})[0]?.deliveredAfterWatermarkIds,
+        ).toHaveLength(liveCount);
+        expect(
+          Object.values(normalizedCfg.threadBindings ?? {})[0]?.deliveredAfterWatermarkIds?.[0],
+        ).toBe("live-0");
+        // Also ensure bounded retry cadence during outage (~8 attempts over 2,001 messages, not 1,750!)
+        expect(boardReadCalls).toBeLessThan(20);
+      }
+
+      // Recover boardReadThread, append one offline reply, and run cold replay after restart!
+      boardReadThrows = false;
+      const beforeReplayCount = posts.length;
+      expect(beforeReplayCount).toBe(liveCount + 2);
+      const offline = makeMsg("offline", 100 + liveCount, root.id);
+      thread.replies.push(offline);
+
+      await restartBridge().replayOutboundBoundThreads();
+      const replayedTexts = posts.slice(beforeReplayCount).map((p) => p.text);
+      expect(replayedTexts).toEqual(["offline"]);
+
+      const finalBinding = Object.values(durableCfg.threadBindings ?? {})[0]!;
+      expect(finalBinding.deliveredThroughMessageId).toBe("offline");
+      expect(finalBinding.deliveredAfterWatermarkIds).toBeUndefined();
+    }
+
+    // Subcase C: Offline gap before >= WATERMARK_COMPACT_THRESHOLD live replies MUST NOT be skipped by compaction!
+    {
+      const root = makeMsg("design-gap", 10);
+      const older = makeMsg("older", 30, root.id);
+      const thread: SlackBoardThread = { root, replies: [older] };
+      const threads = new Map<string, SlackBoardThread>([[root.id, thread]]);
+      const posts: Array<{ text: string; thread_ts?: string }> = [];
+      let tsSeq = 1;
+
+      const secretStore = new MemorySecretStore({
+        botToken: "xoxb-hub-gap-compact",
+        appToken: "xapp-1-hub-gap-compact",
+      });
+      const api = new SlackApiClient({
+        fetchImpl: (async (input: string | URL, init?: RequestInit) => {
+          const method = String(input).split("/").pop() ?? "";
+          const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+          if (method === "chat.postMessage") {
+            posts.push({
+              text: String(body.text).split("\n")[0]!,
+              thread_ts: typeof body.thread_ts === "string" ? body.thread_ts : undefined,
+            });
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                channel: body.channel,
+                ts: `91.${String(tsSeq++).padStart(6, "0")}`,
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/gapc", messages: [] }), {
+            status: 200,
+          });
+        }) as unknown as typeof fetch,
+      });
+
+      const host = createFakeHost({ threads });
+      let durableCfg: import("../plugins/slack/src/types.js").SlackPluginConfig = {
+        channelMappings: [],
+        activeCards: {},
+        digestEnabled: false,
+        teamLinks: {
+          demo: {
+            teamId: "demo",
+            teamName: "demo",
+            boardChannel: "hq/demo",
+            slackChannelId: "C_GAPC",
+            linkedAt,
+            identityMode: "hub_only",
+            transport: "local_socket",
+          },
+        },
+      };
+      let liveCfg = structuredClone(durableCfg);
+      const restartBridge = () => {
+        liveCfg = structuredClone(durableCfg);
+        return new SlackChannelBridge({
+          ctx: host.ctx,
+          api,
+          secretStore,
+          now: () => 91_000,
+          sleep: async () => {},
+          getConfig: () => liveCfg,
+          saveConfig: async () => {
+            durableCfg = structuredClone(liveCfg);
+          },
+        });
+      };
+
+      const b = restartBridge();
+      await b.backfillTeam({
+        teamId: "demo",
+        threadIds: [root.id],
+        maxRepliesPerThread: 10,
+        delayMs: 0,
+      });
+
+      // An unseen offline reply sits at tick 60, followed by > WATERMARK_COMPACT_THRESHOLD live replies!
+      const offlineGap = makeMsg("offline-gap", 60, root.id);
+      thread.replies.push(offlineGap);
+
+      const burstCount = WATERMARK_COMPACT_THRESHOLD + 10;
+      for (let i = 0; i < burstCount; i++) {
+        const reply = makeMsg(`burst-${i}`, 100 + i, root.id);
+        thread.replies.push(reply);
+        await b.handleOutboundBoardMessage(root.id, reply);
+      }
+
+      // Compaction ran at WATERMARK_COMPACT_THRESHOLD but stopped strictly before `offline-gap`!
+      const midBinding = Object.values(durableCfg.threadBindings ?? {})[0]!;
+      expect(midBinding.deliveredThroughMessageId).toBe("older");
+      expect(midBinding.deliveredAfterWatermarkIds).toHaveLength(burstCount);
+
+      // Replay delivers ONLY `offline-gap`, duplicates 0 of the burst replies, and then compacts completely!
+      const beforeReplay = posts.length;
+      await restartBridge().replayOutboundBoundThreads();
+      expect(posts.slice(beforeReplay).map((p) => p.text)).toEqual(["offline-gap"]);
+
+      const afterBinding = Object.values(durableCfg.threadBindings ?? {})[0]!;
+      expect(afterBinding.deliveredThroughMessageId).toBe(`burst-${burstCount - 1}`);
+      expect(afterBinding.deliveredAfterWatermarkIds).toBeUndefined();
+    }
+  });
 });
