@@ -5262,6 +5262,14 @@ export async function performUninstall(options?: UninstallOptions): Promise<Unin
     assertSafePurgeTarget(hq2Home, homeDir, rawEnvHq2Home);
   }
 
+  // Unload/disable boot persistence BEFORE stopping hq2d to avoid launchd KeepAlive
+  // or systemd respawn races while tearing down the daemon.
+  const bootRes = await uninstallBootPersistence({
+    platform: options?.platform,
+    homeDir,
+    execFile: options?.execFile,
+  });
+
   let daemonStopped = false;
   if (options?.stopDaemon) {
     daemonStopped = await options.stopDaemon();
@@ -5279,12 +5287,6 @@ export async function performUninstall(options?: UninstallOptions): Promise<Unin
       }
     }
   }
-
-  const bootRes = await uninstallBootPersistence({
-    platform: options?.platform,
-    homeDir,
-    execFile: options?.execFile,
-  });
 
   const binPath = join(binDir, "hq2");
   let removedBinPath: string | undefined;

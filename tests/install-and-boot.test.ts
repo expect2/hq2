@@ -412,9 +412,15 @@ while true; do sleep 0.1; done
     expect(() => process.kill(fakeSession.pid!, 0)).not.toThrow();
   });
 
-  it("restarts loaded macOS LaunchAgent via kickstart -k (and falls back to unload+load)", async () => {
+  it("reloads loaded macOS LaunchAgent via bootout + bootstrap (with unload+load and kickstart fallbacks)", async () => {
     const tmp = makeTempDir("hq2-darwin-upgrade-");
     const homeDir = join(tmp, "home");
+    const plistPath = join(
+      homeDir,
+      "Library",
+      "LaunchAgents",
+      `${MACOS_LAUNCH_AGENT_LABEL}.plist`,
+    );
     const calls: string[] = [];
 
     const res = await installBootPersistence({
@@ -433,10 +439,13 @@ while true; do sleep 0.1; done
     expect(res.method).toBe("launchd");
     expect(res.activated).toBe(true);
     expect(res.restarted).toBe(true);
-    expect(calls).toContain(`launchctl print gui/501/${MACOS_LAUNCH_AGENT_LABEL}`);
-    expect(calls).toContain(`launchctl kickstart -k gui/501/${MACOS_LAUNCH_AGENT_LABEL}`);
+    expect(calls).toEqual([
+      `launchctl print gui/501/${MACOS_LAUNCH_AGENT_LABEL}`,
+      `launchctl bootout gui/501 ${plistPath}`,
+      `launchctl bootstrap gui/501 ${plistPath}`,
+    ]);
 
-    // Fallback when kickstart -k fails
+    // Fallback 1: bootout/bootstrap fails -> unload + load -w
     const fallbackCalls: string[] = [];
     const fallbackRes = await installBootPersistence({
       hq2Bin: join(homeDir, ".local", "bin", "hq2"),
@@ -446,14 +455,39 @@ while true; do sleep 0.1; done
       uid: 501,
       execFile: async (file, args) => {
         fallbackCalls.push(`${file} ${args.join(" ")}`);
-        if (args[0] === "kickstart") throw new Error("kickstart unsupported");
+        if (args[0] === "bootout" || args[0] === "bootstrap") {
+          throw new Error("bootout/bootstrap unsupported");
+        }
         return { stdout: "", stderr: "" };
       },
       detectRunningDaemon: () => ({ pid: null, alive: false }),
     });
     expect(fallbackRes.activated).toBe(true);
     expect(fallbackRes.restarted).toBe(true);
-    expect(fallbackCalls.some((c) => c.startsWith("launchctl load -w "))).toBe(true);
+    expect(fallbackCalls).toContain(`launchctl unload ${plistPath}`);
+    expect(fallbackCalls).toContain(`launchctl load -w ${plistPath}`);
+    expect(fallbackCalls.some((c) => c.startsWith("launchctl kickstart"))).toBe(false);
+
+    // Fallback 2: bootstrap fails (job still loaded) and unload+load fails -> kickstart -k
+    const kickstartCalls: string[] = [];
+    const kickstartRes = await installBootPersistence({
+      hq2Bin: join(homeDir, ".local", "bin", "hq2"),
+      hq2Home: join(homeDir, ".hq2"),
+      homeDir,
+      platform: "darwin",
+      uid: 501,
+      execFile: async (file, args) => {
+        kickstartCalls.push(`${file} ${args.join(" ")}`);
+        if (args[0] === "bootstrap" || args[0] === "load") {
+          throw new Error("service already loaded");
+        }
+        return { stdout: "", stderr: "" };
+      },
+      detectRunningDaemon: () => ({ pid: null, alive: false }),
+    });
+    expect(kickstartRes.activated).toBe(true);
+    expect(kickstartRes.restarted).toBe(true);
+    expect(kickstartCalls).toContain(`launchctl kickstart -k gui/501/${MACOS_LAUNCH_AGENT_LABEL}`);
   });
 
   it("warns instead of claiming 'started' when an unmanaged hq2d is already running", async () => {
@@ -555,19 +589,27 @@ describe("F9 & F6: Skill linking clarity, ensureHarnessSkillLinks, and hq2 unins
     writeFileSync(unitPath, "[Unit]\nDescription=hq2\n", "utf8");
 
     const bootCalls: string[] = [];
+    const eventOrder: string[] = [];
     const resKeep = await performUninstall({
       purge: false,
       homeDir,
       hq2Home,
       binDir,
       platform: "linux",
-      stopDaemon: async () => true,
+      stopDaemon: async () => {
+        eventOrder.push("stopDaemon");
+        return true;
+      },
       execFile: async (file, args) => {
         bootCalls.push(`${file} ${args.join(" ")}`);
+        if (file === "systemctl" && args[1] === "disable") {
+          eventOrder.push("uninstallBootPersistence");
+        }
         return { stdout: "", stderr: "" };
       },
     });
 
+    expect(eventOrder).toEqual(["uninstallBootPersistence", "stopDaemon"]);
     expect(resKeep.daemonStopped).toBe(true);
     expect(resKeep.removedBootPaths).toEqual([unitPath]);
     expect(bootCalls).toContain("systemctl --user disable --now hq2d.service");

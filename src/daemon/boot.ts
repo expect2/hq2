@@ -232,18 +232,35 @@ export async function installBootPersistence(
       }
     }
 
-    if (managedByLaunchd && serviceTarget) {
+    if (managedByLaunchd && serviceTarget && uid !== undefined) {
+      const domainTarget = `gui/${uid}`;
       let activated = false;
+      let bootstrapFailed = false;
       try {
-        await exec("launchctl", ["kickstart", "-k", serviceTarget]);
-        activated = true;
+        await exec("launchctl", ["bootout", domainTarget, plistPath]);
+        try {
+          await exec("launchctl", ["bootstrap", domainTarget, plistPath]);
+          activated = true;
+        } catch {
+          bootstrapFailed = true;
+          throw new Error("launchctl bootstrap failed");
+        }
       } catch {
         try {
           await exec("launchctl", ["unload", plistPath]).catch(() => {});
           await exec("launchctl", ["load", "-w", plistPath]);
           activated = true;
         } catch {
-          activated = false;
+          if (bootstrapFailed) {
+            try {
+              await exec("launchctl", ["kickstart", "-k", serviceTarget]);
+              activated = true;
+            } catch {
+              activated = false;
+            }
+          } else {
+            activated = false;
+          }
         }
       }
       return {
@@ -253,7 +270,7 @@ export async function installBootPersistence(
         restarted: activated,
         message: activated
           ? `Updated & restarted macOS LaunchAgent (${plistPath})`
-          : `Wrote macOS LaunchAgent (${plistPath}); failed to restart — run launchctl kickstart -k ${serviceTarget}`,
+          : `Wrote macOS LaunchAgent (${plistPath}); failed to restart — run launchctl bootout ${domainTarget} ${plistPath} && launchctl bootstrap ${domainTarget} ${plistPath}`,
       };
     }
 
