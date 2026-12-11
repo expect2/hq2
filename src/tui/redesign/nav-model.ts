@@ -527,7 +527,8 @@ export function agentStateWord(
     return { word: "asks you", tone: "warn" };
   }
   if (session.desiredState !== "running" || status === "stopped") return { word: "stopped", tone: "muted" };
-  if (status === "crashed" || status === "error") return { word: "crashed", tone: "danger" };
+  if (status === "error") return { word: "error", tone: "danger" };
+  if (status === "crashed") return { word: "crashed", tone: "danger" };
   if (status === "quota_limited") return { word: "out of quota", tone: "warn" };
   if (opts.typing) return { word: "typing…", tone: "working" };
   if (status === "working") return { word: "working…", tone: "working" };

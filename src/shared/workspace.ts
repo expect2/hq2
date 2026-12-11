@@ -405,7 +405,7 @@ export function isSessionUnavailableForPointPerson(
   if (session.host !== "local" && opts?.disconnectedHosts?.has(session.host)) {
     return { unavailable: true, reason: "disconnected" };
   }
-  if (session.status === "crashed") {
+  if (session.status === "crashed" || session.status === "error") {
     return { unavailable: true, reason: "crashed" };
   }
   if (session.status === "quota_limited") {

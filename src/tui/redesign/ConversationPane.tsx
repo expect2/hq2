@@ -3,7 +3,10 @@ import { useRenderer } from "@opentui/react";
 import { memo, useMemo, useRef, type MutableRefObject, type ReactNode } from "react";
 import type {
   AgentSession,
+  AssistantStateSnapshot,
   BoardMessage,
+  HarnessId,
+  HarnessProbeResult,
   PendingInteraction,
 } from "../../shared/protocol.js";
 import {
@@ -13,6 +16,7 @@ import {
 } from "../../shared/artifacts.js";
 import { getActiveThemeName, T } from "../tokens.js";
 import { displayWidth, truncateToWidth } from "../text-wrap.js";
+import { KeyHints } from "../ui/KeyHints.js";
 import { Hq2CompactBadge, Hq2Wordmark } from "../wordmark.js";
 import {
   findArtifactForMessage,
@@ -124,6 +128,12 @@ export interface ConversationPaneProps {
   typingThreadIds?: ReadonlySet<string>;
   reducedMotion?: boolean;
   emptyWorkspace?: boolean;
+  harnesses?: readonly HarnessProbeResult[];
+  assistant?: AssistantStateSnapshot;
+  isAssistantTarget?: boolean;
+  undeliveredNotice?: string;
+  onOpenSettings?: () => void;
+  onEnableAssistant?: (harness: HarnessId) => void;
   boardDisconnected?: boolean;
   searchQuery?: string;
   textareaRef?: MutableRefObject<TextareaRenderable | null>;
@@ -397,6 +407,11 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
   selectedCardActionIndex: number;
   welcomeActionIndex: number;
   emptyWorkspace?: boolean;
+  harnesses?: readonly HarnessProbeResult[];
+  assistant?: AssistantStateSnapshot;
+  isAssistantTarget?: boolean;
+  onOpenSettings?: () => void;
+  onEnableAssistant?: (harness: HarnessId) => void;
   scrollboxRef?: MutableRefObject<ScrollBoxRenderable | null>;
   expandHistoryRef?: MutableRefObject<((targetIndex: number) => void) | null>;
   historyBridgeRef?: MutableRefObject<WindowedHistoryBridge | null>;
@@ -434,6 +449,9 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
     selectedCardActionIndex,
     welcomeActionIndex,
     emptyWorkspace,
+    harnesses,
+    assistant,
+    isAssistantTarget,
     scrollboxRef,
     expandHistoryRef,
     historyBridgeRef,
@@ -577,53 +595,162 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
       paddingTop={0}
     >
       {emptyWorkspace ? (
-        <box flexDirection="column" paddingLeft={2} paddingRight={2} paddingTop={1} gap={1}>
-          {totalHeight >= 18 && width >= 44 ? (
-            <Hq2Wordmark ground={T.paper} />
-          ) : (
-            <Hq2CompactBadge ground={T.paper} />
-          )}
-          <text fg={T.ink}>
-            <b>Welcome to hq2.</b>
-          </text>
-          <text fg={T.dim}>
-            Start a team or standalone agent, or connect Vercel Board for shared team conversations.
-          </text>
-          <box flexDirection="row" gap={2} marginTop={1}>
-            {[
-              { label: "New team", onRun: props.onCreateTeam },
-              { label: "New agent", onRun: props.onCreateAgent },
-              { label: "Connect Board", onRun: props.onConnectBoard },
-            ].map((act, idx) => {
-              const active = streamFocused && welcomeActionIndex === idx;
-              return (
-                <text
-                  key={act.label}
-                  fg={T.ink}
-                  bg={active ? T.selection : T.elevated}
-                  onMouseDown={act.onRun}
-                >
-                  {active ? <span fg={T.focus}>▸ </span> : "  "}
-                  <b>{act.label}</b>
-                  {"  "}
+        (() => {
+          const installedClis = (harnesses ?? []).filter((h) => h.available);
+          const noClisInstalled = harnesses !== undefined && installedClis.length === 0;
+          const compactWelcome = noClisInstalled && totalHeight <= 24;
+          const useBigWordmark = totalHeight >= (noClisInstalled ? 25 : 18) && width >= 44;
+          const hintWidth = Math.max(20, width - 4);
+          return (
+            <box
+              flexDirection="column"
+              paddingLeft={2}
+              paddingRight={2}
+              paddingTop={compactWelcome ? 0 : 1}
+              gap={compactWelcome ? 0 : 1}
+            >
+              {useBigWordmark ? (
+                <Hq2Wordmark ground={T.paper} />
+              ) : (
+                <Hq2CompactBadge ground={T.paper} />
+              )}
+              <box marginTop={compactWelcome ? 1 : 0} flexDirection="column">
+                <text fg={T.ink}>
+                  <b>Welcome to hq2.</b>
                 </text>
-              );
-            })}
-          </box>
-          <text fg={T.muted}>
-            {streamFocused
-              ? "←/→ choose  ↵ open  ↓ message box"
-              : "↑ setup actions  ·  /team  /agent  /board  ·  Ctrl+K commands"}
-          </text>
-        </box>
+                <text fg={T.dim}>
+                  Start a team or standalone agent, or connect Vercel Board for shared team conversations.
+                </text>
+              </box>
+              {installedClis.length > 0 ? (
+                <text fg={T.dim}>
+                  <span fg={T.working}>● </span>
+                  Detected CLIs:{" "}
+                  <span fg={T.ink}>{installedClis.map((h) => h.id).join(", ")}</span>
+                </text>
+              ) : noClisInstalled ? (
+                <box flexDirection="column" marginTop={compactWelcome ? 1 : 0}>
+                  <text fg={T.warn}>No coding CLIs detected on PATH.</text>
+                  <text fg={T.dim}>
+                    Supported: claude, codex, agy, grok — e.g. npm i -g @anthropic-ai/claude-code or @openai/codex.
+                  </text>
+                  <text fg={T.muted}>
+                    Install one and hq2 will detect it automatically.
+                  </text>
+                </box>
+              ) : null}
+              <box flexDirection="row" gap={2} marginTop={1}>
+                {[
+                  { label: "New team", onRun: props.onCreateTeam },
+                  { label: "New agent", onRun: props.onCreateAgent },
+                  { label: "Connect Board", onRun: props.onConnectBoard },
+                ].map((act, idx) => {
+                  const active = streamFocused && welcomeActionIndex === idx;
+                  return (
+                    <text
+                      key={act.label}
+                      fg={T.ink}
+                      bg={active ? T.selection : T.elevated}
+                      onMouseDown={act.onRun}
+                    >
+                      {active ? <span fg={T.focus}>▸ </span> : "  "}
+                      <b>{act.label}</b>
+                      {"  "}
+                    </text>
+                  );
+                })}
+              </box>
+              <box marginTop={compactWelcome ? 1 : 0} height={1}>
+                <KeyHints
+                  hints={
+                    streamFocused
+                      ? [
+                          { key: "←/→", label: "choose", priority: 4 },
+                          { key: "↵", label: "open", priority: 3 },
+                          { key: "↓", label: "message box", priority: 2 },
+                          { key: "S", label: "settings", priority: 1 },
+                        ]
+                      : [
+                          { key: "↑", label: "setup actions", priority: 4 },
+                          { key: "/team", label: "/agent /board", priority: 1 },
+                          { key: "^K", label: "commands", priority: 3 },
+                        ]
+                  }
+                  width={hintWidth}
+                />
+              </box>
+            </box>
+          );
+        })()
       ) : filterView ? (
         <FilteredLinesList filterView={filterView} itemPrefix="post-" ground={T.paper} padX={2} />
       ) : posts.length === 0 ? (
-        <box paddingLeft={2} paddingTop={1}>
-          <text fg={T.muted}>
-            No messages yet. Type below to start the conversation.
-          </text>
-        </box>
+        (() => {
+          const installedClis = (harnesses ?? []).filter((h) => h.available);
+          const noClisInstalled = harnesses !== undefined && installedClis.length === 0;
+          const assistantDisabled = isAssistantTarget && assistant?.config.enabled === false;
+          const assistantUnconfigured =
+            isAssistantTarget && !assistantDisabled && !assistant?.config.harness;
+          const firstInstalled = installedClis[0];
+          const hintWidth = Math.max(20, width - 4);
+          return (
+            <box flexDirection="column" paddingLeft={2} paddingRight={2} paddingTop={1} gap={1}>
+              {assistantDisabled ? (
+                <>
+                  <text fg={T.dim}>hq2 Assistant is disabled.</text>
+                  <box height={1}>
+                    <KeyHints
+                      hints={[{ key: "S", label: "settings", priority: 3 }]}
+                      width={hintWidth}
+                    />
+                  </box>
+                </>
+              ) : assistantUnconfigured && firstInstalled ? (
+                <>
+                  <text fg={T.ink}>
+                    hq2 Assistant is ready to enable using <b>{firstInstalled.id}</b>.
+                  </text>
+                  <box height={1}>
+                    <KeyHints
+                      hints={[
+                        { key: "↵", label: `enable (${firstInstalled.id})`, priority: 4 },
+                        { key: "S", label: "settings", priority: 3 },
+                      ]}
+                      width={hintWidth}
+                    />
+                  </box>
+                </>
+              ) : assistantUnconfigured && noClisInstalled ? (
+                <>
+                  <text fg={T.warn}>No coding CLIs detected on PATH for hq2 Assistant.</text>
+                  <text fg={T.dim}>
+                    Supported: claude, codex, agy, grok — install one and hq2 will detect it automatically.
+                  </text>
+                  <box height={1}>
+                    <KeyHints
+                      hints={[{ key: "S", label: "settings", priority: 3 }]}
+                      width={hintWidth}
+                    />
+                  </box>
+                </>
+              ) : (
+                <>
+                  <text fg={T.muted}>
+                    No messages yet. Type below to start the conversation.
+                  </text>
+                  {isAssistantTarget ? (
+                    <box height={1}>
+                      <KeyHints
+                        hints={[{ key: "S", label: "settings", priority: 2 }]}
+                        width={hintWidth}
+                      />
+                    </box>
+                  ) : null}
+                </>
+              )}
+            </box>
+          );
+        })()
       ) : (
         <box flexDirection="column" paddingBottom={0}>
           {history.hiddenAboveCount > 0 ? (
@@ -930,6 +1057,11 @@ export const ConversationPane = memo(function ConversationPane(props: Conversati
         selectedCardActionIndex={props.selectedCardActionIndex ?? 0}
         welcomeActionIndex={props.welcomeActionIndex ?? 0}
         emptyWorkspace={emptyWorkspace}
+        harnesses={props.harnesses}
+        assistant={props.assistant}
+        isAssistantTarget={props.isAssistantTarget}
+        onOpenSettings={props.onOpenSettings}
+        onEnableAssistant={props.onEnableAssistant}
         scrollboxRef={props.scrollboxRef}
         expandHistoryRef={props.expandHistoryRef}
         historyBridgeRef={props.historyBridgeRef}
@@ -966,6 +1098,20 @@ export const ConversationPane = memo(function ConversationPane(props: Conversati
       ) : null}
 
       {props.readerStatusSlot ?? null}
+
+      {props.undeliveredNotice ? (
+        <box
+          flexShrink={0}
+          width={width}
+          paddingLeft={2}
+          paddingRight={2}
+          backgroundColor={T.elevated}
+        >
+          <text fg={T.warn}>
+            ⚠ {props.undeliveredNotice}
+          </text>
+        </box>
+      ) : null}
 
       {props.typingNames && props.typingNames.length > 0 ? (
         <TypingIndicatorBar

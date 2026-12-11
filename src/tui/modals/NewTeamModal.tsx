@@ -7,6 +7,7 @@ import type {
   CreateSessionParams,
   CreateTeamParams,
   HarnessId,
+  HarnessProbeResult,
   HostRuntimeState,
   PermissionMode,
   Team,
@@ -38,6 +39,10 @@ export interface NewTeamModalProps {
   teams?: Team[];
   hosts: HostRuntimeState[];
   availableHarnesses: HarnessId[];
+  /** Full probe results (installed + missing) so the modal can distinguish installed vs uninstalled CLIs. */
+  harnesses?: HarnessProbeResult[];
+  /** Preferred default harness when installed. */
+  defaultHarness?: HarnessId;
   onCreateTeam(params: CreateTeamParams): Promise<void>;
   onCreateSession(params: CreateSessionParams): Promise<void>;
   onEditTemplate?(name: string): Promise<void>;
@@ -86,7 +91,30 @@ function expandUserPath(raw: string): string {
 export function NewTeamModal(props: NewTeamModalProps) {
   const app = useApp();
   const { columns } = useWindowSize();
-  const harnesses = props.availableHarnesses.length > 0 ? props.availableHarnesses : ["claude", "agy", "grok", "codex"];
+  const hasProbeInfo = Array.isArray(props.harnesses) && props.harnesses.length > 0;
+  const probeById = new Map((props.harnesses ?? []).map((p) => [p.id, p]));
+  const rawInstalled: HarnessId[] = hasProbeInfo
+    ? props.harnesses!.filter((h) => h.available).map((h) => h.id)
+    : props.availableHarnesses;
+  const installedHarnesses: HarnessId[] =
+    props.defaultHarness && rawInstalled.includes(props.defaultHarness)
+      ? [props.defaultHarness, ...rawInstalled.filter((id) => id !== props.defaultHarness)]
+      : rawInstalled;
+  const installedSet = new Set<HarnessId>(installedHarnesses);
+  const missingHarnesses: HarnessId[] = hasProbeInfo
+    ? props.harnesses!.filter((h) => !h.available).map((h) => h.id)
+    : [];
+  const harnesses: HarnessId[] =
+    installedHarnesses.length > 0 || missingHarnesses.length > 0
+      ? [...installedHarnesses, ...missingHarnesses]
+      : ["claude", "agy", "grok", "codex"];
+  const noInstalledHarnesses = installedHarnesses.length === 0;
+  const formatMissingCliErr = (id: HarnessId): string => {
+    const p = probeById.get(id);
+    const name = p?.name ?? id;
+    const hint = p?.installHint ?? `install "${p?.binary ?? id}" and add it to PATH`;
+    return `${name} isn’t installed — install with: ${hint}`;
+  };
   const teamsWithContext = (props.teams ?? []).filter((t) => Boolean(t.context?.trim()));
   const startChoices: TeamStartChoice[] = [
     { kind: "none" },
@@ -144,7 +172,9 @@ export function NewTeamModal(props: NewTeamModalProps) {
   const hasTemplate = selectedTemplate !== null;
   // Team fields: name, [agents, agent kind], cooperation, directory, [task], context.
   const withAgents = Boolean(props.withAgents);
-  const agentKinds: Array<HarnessId | "mixed"> = harnesses.length > 1 ? [...harnesses, "mixed"] : [...harnesses];
+  const mixPool = installedHarnesses.length > 1 ? installedHarnesses : [];
+  const agentKinds: Array<HarnessId | "mixed"> =
+    mixPool.length > 1 ? [...harnesses, "mixed"] : [...harnesses];
   const selectedAgentKind = agentKinds[agentKindIdx % agentKinds.length] ?? "claude";
   const fieldShift = withAgents ? 2 : 0;
   const agentsFieldIdx = withAgents ? 1 : -1;
@@ -191,6 +221,10 @@ export function NewTeamModal(props: NewTeamModalProps) {
         setError(`Template "${selectedTemplate.name}" requires a task prompt.`);
         return;
       }
+      if (withAgents && agentCount > 0 && selectedAgentKind !== "mixed" && !installedSet.has(selectedAgentKind) && (hasProbeInfo || noInstalledHarnesses)) {
+        setError(formatMissingCliErr(selectedAgentKind));
+        return;
+      }
       submittingRef.current = true;
       setSubmitting(true);
       try {
@@ -205,7 +239,12 @@ export function NewTeamModal(props: NewTeamModalProps) {
           context: finalContext,
           cwd: effectiveCwd,
           slots: withAgents
-            ? buildNewTeamSlots(agentCount, selectedAgentKind, harnesses, selectedTemplate?.suggestedRoles ?? [])
+            ? buildNewTeamSlots(
+                agentCount,
+                selectedAgentKind,
+                mixPool.length > 0 ? mixPool : harnesses,
+                selectedTemplate?.suggestedRoles ?? [],
+              )
             : [],
         });
         props.onClose();
@@ -216,6 +255,10 @@ export function NewTeamModal(props: NewTeamModalProps) {
         setSubmitting(false);
       }
     } else {
+      if (!installedSet.has(selectedHarness) && (hasProbeInfo || noInstalledHarnesses)) {
+        setError(formatMissingCliErr(selectedHarness));
+        return;
+      }
       submittingRef.current = true;
       setSubmitting(true);
       try {
@@ -523,11 +566,32 @@ export function NewTeamModal(props: NewTeamModalProps) {
               </FieldRow>
               <FieldRow focused={focusedField === agentKindFieldIdx} label="Agent kind" labelWidth={labelW}>
                 <CycleValue
-                  value={selectedAgentKind === "mixed" ? `mixed (${harnesses.join(", ")})` : selectedAgentKind}
+                  value={
+                    selectedAgentKind === "mixed"
+                      ? `mixed (${mixPool.join(", ")})`
+                      : selectedAgentKind
+                  }
+                  note={
+                    selectedAgentKind === "mixed"
+                      ? "(installed)"
+                      : installedSet.has(selectedAgentKind)
+                        ? "(installed)"
+                        : "(not installed)"
+                  }
                   focused={focusedField === agentKindFieldIdx}
                   width={valueW}
                 />
               </FieldRow>
+              {noInstalledHarnesses ? (
+                <box marginBottom={1} flexShrink={0}>
+                  <text fg={T.warn}>
+                    {truncateToWidth(
+                      "No coding CLIs detected on PATH — install claude, codex, agy, or grok first.",
+                      innerW,
+                    )}
+                  </text>
+                </box>
+              ) : null}
             </>
           ) : null}
           <FieldRow focused={focusedField === coopFieldIdx} label="Cooperation" labelWidth={labelW}>
@@ -603,8 +667,23 @@ export function NewTeamModal(props: NewTeamModalProps) {
       ) : (
         <box flexDirection="column" flexShrink={0}>
           <FieldRow focused={focusedField === 0} label="Harness" labelWidth={labelW}>
-            <CycleValue value={selectedHarness} focused={focusedField === 0} width={valueW} />
+            <CycleValue
+              value={selectedHarness}
+              note={installedSet.has(selectedHarness) ? "(installed)" : "(not installed)"}
+              focused={focusedField === 0}
+              width={valueW}
+            />
           </FieldRow>
+          {noInstalledHarnesses ? (
+            <box marginBottom={1} flexShrink={0}>
+              <text fg={T.warn}>
+                {truncateToWidth(
+                  "No coding CLIs detected on PATH — install claude, codex, agy, or grok first.",
+                  innerW,
+                )}
+              </text>
+            </box>
+          ) : null}
           <FieldRow focused={focusedField === 1} label="Host" labelWidth={labelW}>
             <CycleValue value={selectedHost} focused={focusedField === 1} width={valueW} />
           </FieldRow>

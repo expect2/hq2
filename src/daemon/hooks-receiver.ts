@@ -32,7 +32,7 @@ export function applyHookEventToSession(
 
   switch (payload.event) {
     case "SessionStart": {
-      if (session.status === "stopped" || session.status === "crashed") {
+      if (session.status === "stopped" || session.status === "crashed" || session.status === "error") {
         session.status = "completed";
       }
       session.statusDetail = undefined;

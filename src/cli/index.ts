@@ -6,7 +6,11 @@ import { join, resolve } from "node:path";
 import { createElement } from "react";
 import { normalizeChannel, parseBoardMessagesJson } from "../daemon/board-router.js";
 import { installBootPersistence } from "../daemon/boot.js";
-import { Hq2Client } from "../daemon/client.js";
+import {
+  connectOrStartDaemonSocket,
+  Hq2Client,
+  inspectExistingDaemonPid,
+} from "../daemon/client.js";
 import { loadHq2Config, loadRosterPresets, readGlobalConfigStrict, saveGlobalHq2Config } from "../daemon/config.js";
 import {
   clearAnalyticsData,
@@ -225,6 +229,11 @@ export async function runCli(argv: string[]): Promise<void> {
     return;
   }
 
+  if (cmd === "restart") {
+    await handleDaemonRestart(rest);
+    return;
+  }
+
   if (cmd === "internal") {
     await handleInternal(rest);
     return;
@@ -309,6 +318,7 @@ export async function runCli(argv: string[]): Promise<void> {
   const client = new Hq2Client();
   try {
     switch (cmd) {
+      case "doctor":
       case "diag": {
         const flags = parseFlags(rest);
         const diag = await client.call<Record<string, unknown>>("daemon.diag");
@@ -1113,6 +1123,8 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
         params,
       ),
     updateConfig: (params) => client.call<DaemonSnapshot>("config.update", params),
+    refreshHarnesses: () =>
+      client.call<import("../shared/protocol.js").HarnessProbeResult[]>("harnesses.refresh"),
     setPluginApprovals: (params) =>
       client.call<import("../shared/protocol.js").PluginApprovalConfig>(
         "config.setPluginApprovals",
@@ -4000,6 +4012,122 @@ async function handleAssistant(client: Hq2Client, args: string[]): Promise<void>
   );
 }
 
+async function waitForDaemonReadyPid(hq2Home: string, timeoutMs = 10_000): Promise<number | null> {
+  const { socket } = await connectOrStartDaemonSocket({
+    hq2Home,
+    autoStart: true,
+    allowStartInsideSession: false,
+    connectTimeoutMs: timeoutMs,
+  });
+  try {
+    socket.destroy();
+  } catch {
+    // ignore
+  }
+  const paths = getHq2Paths(hq2Home);
+  return inspectExistingDaemonPid(paths.pidPath).pid;
+}
+
+export async function handleDaemonRestart(args: string[]): Promise<void> {
+  const flags = parseFlags(args);
+  if (flags.has("help") || args.includes("-h")) {
+    console.log(
+      [
+        "hq2 restart — safely restart hq2d while preserving running tmux sessions",
+        "",
+        "Usage:",
+        "  hq2 restart",
+        "",
+        "Behavior:",
+        "  - Uses launchd (macOS) or systemd --user (Linux) when boot persistence is installed.",
+        "  - Otherwise sends SIGTERM to hq2d (preserving tmux -L hq2 sessions) and starts a fresh hq2d.",
+        "  - Operator-only (blocked inside agent sessions).",
+      ].join("\n"),
+    );
+    return;
+  }
+
+  if (process.env.HQ2_SESSION_KIND?.trim().toLowerCase() === "work") {
+    throw new Error(
+      "Refused to run `hq2 restart` from inside an ephemeral work session. Restart is reserved for the human operator.",
+    );
+  }
+  assertNotBlockedInAgentSession("restart");
+
+  const paths = getHq2Paths();
+  const isDefaultHome = !process.env.HQ2_HOME?.trim() && !isPreviewHq2Home(paths.home);
+
+  if (isDefaultHome && process.platform === "darwin") {
+    const plistPath = join(homedir(), "Library", "LaunchAgents", "dev.expect2.hq2d.plist");
+    if (existsSync(plistPath)) {
+      const uid = typeof process.getuid === "function" ? process.getuid() : null;
+      if (uid !== null) {
+        const target = `gui/${uid}/dev.expect2.hq2d`;
+        const check = spawnSync("launchctl", ["print", target], { encoding: "utf8" });
+        if (check.status === 0) {
+          const kick = spawnSync("launchctl", ["kickstart", "-k", target], { encoding: "utf8" });
+          if (kick.status !== 0) {
+            throw new Error(
+              `launchctl kickstart failed: ${(kick.stderr || kick.stdout || "").trim() || `exit ${kick.status}`}`,
+            );
+          }
+          const newPid = await waitForDaemonReadyPid(paths.home, 10_000);
+          console.log(
+            `Restarted hq2d via launchd (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
+          );
+          return;
+        }
+      }
+    }
+  } else if (isDefaultHome && process.platform === "linux") {
+    const unitPath = join(homedir(), ".config", "systemd", "user", "hq2d.service");
+    if (existsSync(unitPath)) {
+      const check = spawnSync("systemctl", ["--user", "is-enabled", "hq2d.service"], { encoding: "utf8" });
+      if (check.status === 0) {
+        const res = spawnSync("systemctl", ["--user", "restart", "hq2d.service"], { encoding: "utf8" });
+        if (res.status !== 0) {
+          throw new Error(
+            `systemctl restart failed: ${(res.stderr || res.stdout || "").trim() || `exit ${res.status}`}`,
+          );
+        }
+        const newPid = await waitForDaemonReadyPid(paths.home, 10_000);
+        console.log(
+          `Restarted hq2d via systemd (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
+        );
+        return;
+      }
+    }
+  }
+
+  const existing = inspectExistingDaemonPid(paths.pidPath);
+  if (existing.sandboxBlocked) {
+    throw new Error(
+      `Refusing to restart live unsandboxed hq2d (pid ${existing.pid ?? "?"}) from inside a sandbox.`,
+    );
+  }
+  if (existing.alive && existing.pid) {
+    try {
+      process.kill(existing.pid, "SIGTERM");
+    } catch {
+      // ignore if already exited
+    }
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(existing.pid, 0);
+      } catch {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+
+  const newPid = await waitForDaemonReadyPid(paths.home, 10_000);
+  console.log(
+    `Restarted hq2d (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
+  );
+}
+
 function printDiagnosticsSummary(diag: Record<string, unknown>): void {
   const logs = (diag.logs ?? {}) as Record<string, string>;
   const board = (diag.board ?? {}) as { configured?: boolean; target?: string };
@@ -4055,7 +4183,7 @@ Usage:
   hq2 team add <team> [name] [--role <r>] [--harness]  Add (or import) a teammate mid-flight
   hq2 assistant status | set-harness <h> | send | reset Manage the built-in hq2 Assistant
   hq2 bug-report --title "..." [--summary "..."]       Draft a redacted GitHub bug report for human review
-  hq2 diag [--json]                                    Full daemon, harness, Board, and log health summary
+  hq2 diag | doctor [--json]                           Full daemon, harness, Board, and log health summary
   hq2 config [show | ide2-bin [<path> | --clear]]      Inspect or update operator-owned viewer preference (~/.config/hq2/viewer.json)
   hq2 config viewer-surface [viewer | browser]         Open review pages in the hq2 viewer window (macOS) or the browser
   hq2 analytics report|status|on|off|clear [--days N]  Inspect or manage local-only privacy-strict analytics
@@ -4089,7 +4217,8 @@ Usage:
   hq2 slack setup | status | link | personas | test    Connect Slack channels, teammate identities & phone approvals
   hq2 x <subcommand> [args...]                         Run plugin-contributed agent CLI command
   hq2 logs [--tui | --stream <id>] [--grep <p>] [-n N] Show or filter hq2d, TUI, or session stream logs
-  hq2 daemon [--stdio] [--ide2-bin <path>]             Run the hq2d supervisor daemon
+  hq2 daemon [--replace] [--stdio] [--ide2-bin <path>] Run the hq2d supervisor daemon
+  hq2 restart                                          Restart hq2d safely while preserving tmux sessions
   hq2 down                                             Stop local sessions and shut down hq2d`);
 }
 

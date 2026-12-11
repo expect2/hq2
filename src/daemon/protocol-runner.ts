@@ -1080,6 +1080,16 @@ export class ProtocolSessionManager {
     }
   }
 
+  seedError(sessionId: string, message: string): void {
+    const store = this.getStore(sessionId);
+    store.push({
+      id: store.nextId("err"),
+      kind: "error",
+      text: message,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
   appendNotice(sessionId: string, message: string): void {
     const store = this.getStore(sessionId);
     store.push({
@@ -2111,16 +2121,18 @@ export class ProtocolSessionManager {
       extraEnv = res.env;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const isMissingBinary =
+        err instanceof Error && (err as Error & { code?: string }).code === "HQ2_MISSING_HARNESS_BINARY";
       entry.busy = false;
       entry.activeAction = undefined;
       entry.turnStartedAt = undefined;
       store.push({
         id: store.nextId("err"),
         kind: "error",
-        text: `Failed to launch protocol turn: ${msg}`,
+        text: isMissingBinary ? msg : `Failed to launch protocol turn: ${msg}`,
         timestamp: new Date().toISOString(),
       });
-      this.emitStatusChange(entry, "crashed", msg);
+      this.emitStatusChange(entry, isMissingBinary ? "error" : "crashed", msg);
       return "pre_prompt_failed";
     }
 

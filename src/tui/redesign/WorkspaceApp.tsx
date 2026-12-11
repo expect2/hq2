@@ -1740,6 +1740,7 @@ export function WorkspaceApp({
       if (w.work?.state === "interrupted" || w.desiredState !== "running" || w.status === "stopped") {
         return { word: "stopped", tone: "muted" };
       }
+      if (w.status === "error") return { word: "error", tone: "danger" };
       if (w.status === "crashed") return { word: "crashed", tone: "danger" };
       if (w.status === "quota_limited") return { word: "out of quota", tone: "warn" };
       return { word: w.work?.state ?? "idle", tone: "muted" };
@@ -7394,6 +7395,9 @@ export function WorkspaceApp({
           key.preventDefault();
           if (!layout.showSidebar) setSidebarRevealed(true);
           setFocusRegion("sidebar");
+        } else if (!key.ctrl && !key.meta && key.sequence === "S") {
+          key.preventDefault();
+          setLegacyModal({ kind: "settings", section: "appearance" });
         } else if (!key.ctrl && !key.meta && key.sequence === "?") {
           key.preventDefault();
           setDialog({ kind: "help" });
@@ -7465,6 +7469,12 @@ export function WorkspaceApp({
           key.preventDefault();
           key.stopPropagation();
           setFocusRegionSync("composer");
+        } else if (!key.ctrl && !key.meta && key.sequence === "S") {
+          key.preventDefault();
+          setLegacyModal({
+            kind: "settings",
+            section: target.kind === "assistant" ? "assistant" : "appearance",
+          });
         } else if (!key.ctrl && !key.meta && key.sequence === "?") {
           key.preventDefault();
           setDialog({ kind: "help" });
@@ -7510,6 +7520,9 @@ export function WorkspaceApp({
           key.preventDefault();
           if (!layout.showSidebar) setSidebarRevealed(true);
           setFocusRegion("sidebar");
+        } else if (letter === "S") {
+          key.preventDefault();
+          setLegacyModal({ kind: "settings", section: "appearance" });
         } else if (letter === "?" || letter === "h") {
           key.preventDefault();
           setDialog({ kind: "help" });
@@ -7519,6 +7532,36 @@ export function WorkspaceApp({
         }
       } else {
         // Conversation stream READER mode
+        if (!key.ctrl && !key.meta && key.sequence === "S") {
+          key.preventDefault();
+          setLegacyModal({
+            kind: "settings",
+            section: target.kind === "assistant" ? "assistant" : "appearance",
+          });
+          return;
+        }
+        if (
+          target.kind === "assistant" &&
+          displayedPosts.length === 0 &&
+          snapshot.assistant?.config.enabled !== false &&
+          !snapshot.assistant?.config.harness &&
+          (key.name === "return" || key.name === "kpenter")
+        ) {
+          const firstInstalled = snapshot.harnesses.find((h) => h.available);
+          if (firstInstalled && backend.updateConfig) {
+            key.preventDefault();
+            void backend
+              .updateConfig({ assistant: { enabled: true, harness: firstInstalled.id } })
+              .then((nextSnap) => {
+                setSnapshot(nextSnap);
+                pushToast("info", `Enabled hq2 Assistant (${firstInstalled.id})`);
+              })
+              .catch((err) => {
+                pushToast("error", err instanceof Error ? err.message : String(err));
+              });
+            return;
+          }
+        }
         if (handleLessScrollKey("stream", { arrowsSelectItems: true, enterOpensItem: true })) return;
         if (key.name === "up") {
           key.preventDefault();
@@ -8526,6 +8569,39 @@ export function WorkspaceApp({
               typingThreadIds={boardTyping.typingThreadIds}
               reducedMotion={reducedMotion}
               emptyWorkspace={isWorkspaceEmpty}
+              harnesses={snapshot.harnesses}
+              assistant={snapshot.assistant}
+              isAssistantTarget={target.kind === "assistant"}
+              undeliveredNotice={(() => {
+                if (!activeConvId) return undefined;
+                const heldInConv = (snapshot.heldRoleMessages ?? []).filter(
+                  (h) => h.conversationId === activeConvId,
+                );
+                if (heldInConv.length === 0 || !activePointPersonDetails?.waitingForPointPerson) {
+                  return undefined;
+                }
+                return heldInConv.length === 1
+                  ? "Undelivered: no available agent received your message (all teammates are unavailable or crashed). Message saved."
+                  : `Undelivered: ${heldInConv.length} messages could not be delivered (all teammates are unavailable or crashed). Messages saved.`;
+              })()}
+              onOpenSettings={() =>
+                setLegacyModal({
+                  kind: "settings",
+                  section: target.kind === "assistant" ? "assistant" : "appearance",
+                })
+              }
+              onEnableAssistant={(harness) => {
+                if (!backend.updateConfig) return;
+                void backend
+                  .updateConfig({ assistant: { enabled: true, harness } })
+                  .then((nextSnap) => {
+                    setSnapshot(nextSnap);
+                    pushToast("info", `Enabled hq2 Assistant (${harness})`);
+                  })
+                  .catch((err) => {
+                    pushToast("error", err instanceof Error ? err.message : String(err));
+                  });
+              }}
               boardDisconnected={boardDisconnected}
               textareaRef={mainComposerRef}
               promptControlRef={mainPromptRef}

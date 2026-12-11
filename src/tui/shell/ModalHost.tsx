@@ -101,10 +101,34 @@ export function ModalHost(props: ModalHostProps) {
   );
   const openedAtRef = useRef<number | null>(effectiveAnalyticsEnabled ? Date.now() : null);
   const actedRef = useRef<boolean>(false);
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
   useEffect(() => {
     openedAtRef.current = effectiveAnalyticsEnabled ? Date.now() : null;
     actedRef.current = false;
   }, [modal.kind]);
+  useEffect(() => {
+    if (
+      modal.kind !== "settings" &&
+      modal.kind !== "new" &&
+      modal.kind !== "add-member"
+    ) {
+      return;
+    }
+    if (!backend.refreshHarnesses) return;
+    let cancelled = false;
+    void backend
+      .refreshHarnesses()
+      .then((harnesses) => {
+        if (!cancelled && Array.isArray(harnesses)) {
+          setSnapshot({ ...snapshotRef.current, harnesses });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [modal.kind, backend, setSnapshot]);
   useEffect(() => {
     openedAtRef.current = effectiveAnalyticsEnabled ? Date.now() : null;
   }, [effectiveAnalyticsEnabled]);
@@ -141,6 +165,8 @@ export function ModalHost(props: ModalHostProps) {
           teams={snapshot.teams}
           hosts={snapshot.hosts}
           availableHarnesses={availableHarnesses}
+          harnesses={snapshot.harnesses}
+          defaultHarness={snapshot.defaultHarness}
           withAgents={newTeamWithAgents}
           onCreateTeam={async (p) => {
             markActed();
@@ -210,6 +236,8 @@ export function ModalHost(props: ModalHostProps) {
           }
           hosts={snapshot.hosts}
           availableHarnesses={availableHarnesses}
+          harnesses={snapshot.harnesses}
+          defaultHarness={snapshot.defaultHarness}
           onAdd={async (p) => {
             markActed();
             const session = await backend.addTeamMember(p);
@@ -371,6 +399,17 @@ export function ModalHost(props: ModalHostProps) {
             setSnapshot(nextSnap);
             setNotice({ level: "info", text: "Saved hq2 settings." });
           }}
+          onRefreshHarnesses={
+            backend.refreshHarnesses
+              ? async () => {
+                  const next = await backend.refreshHarnesses!();
+                  if (Array.isArray(next)) {
+                    setSnapshot({ ...snapshotRef.current, harnesses: next });
+                  }
+                  return next;
+                }
+              : undefined
+          }
           loadBoardStatus={() =>
             backend.checkBoardStatus
               ? backend.checkBoardStatus(true)

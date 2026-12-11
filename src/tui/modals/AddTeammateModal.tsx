@@ -3,6 +3,7 @@ import { useKeyboard } from "@opentui/react";
 import { useRef, useState } from "react";
 import type {
   HarnessId,
+  HarnessProbeResult,
   HostRuntimeState,
   PermissionMode,
   Team,
@@ -10,6 +11,8 @@ import type {
 } from "../../shared/protocol.js";
 import { sanitizePastedText } from "../clipboard.js";
 import { useApp, useTextPaste, useWindowSize } from "../session.js";
+import { truncateToWidth } from "../text-wrap.js";
+import { T } from "../tokens.js";
 import { insertTextAtCursor } from "../TextInputBox.js";
 import {
   CycleValue,
@@ -27,6 +30,8 @@ export interface AddTeammateModalProps {
   suggestedRoles?: string[];
   hosts: HostRuntimeState[];
   availableHarnesses: HarnessId[];
+  harnesses?: HarnessProbeResult[];
+  defaultHarness?: HarnessId;
   onAdd(params: TeamAddMemberParams): Promise<void>;
   onClose(): void;
 }
@@ -36,7 +41,24 @@ const PERM_CYCLE: PermissionMode[] = ["auto", "accept-edits", "plan", "bypass", 
 export function AddTeammateModal(props: AddTeammateModalProps) {
   const app = useApp();
   const { columns } = useWindowSize();
-  const harnesses = props.availableHarnesses.length > 0 ? props.availableHarnesses : ["claude", "agy", "grok", "codex"];
+  const hasProbeInfo = Array.isArray(props.harnesses) && props.harnesses.length > 0;
+  const probeById = new Map((props.harnesses ?? []).map((p) => [p.id, p]));
+  const rawInstalled: HarnessId[] = hasProbeInfo
+    ? props.harnesses!.filter((h) => h.available).map((h) => h.id)
+    : props.availableHarnesses;
+  const installedHarnesses: HarnessId[] =
+    props.defaultHarness && rawInstalled.includes(props.defaultHarness)
+      ? [props.defaultHarness, ...rawInstalled.filter((id) => id !== props.defaultHarness)]
+      : rawInstalled;
+  const installedSet = new Set<HarnessId>(installedHarnesses);
+  const missingHarnesses: HarnessId[] = hasProbeInfo
+    ? props.harnesses!.filter((h) => !h.available).map((h) => h.id)
+    : [];
+  const harnesses: HarnessId[] =
+    installedHarnesses.length > 0 || missingHarnesses.length > 0
+      ? [...installedHarnesses, ...missingHarnesses]
+      : ["claude", "agy", "grok", "codex"];
+  const noInstalledHarnesses = installedHarnesses.length === 0;
   const hostAliases = props.hosts.map((h) => h.alias);
   const roleChoices: Array<string | null> =
     props.suggestedRoles && props.suggestedRoles.length > 0
@@ -133,6 +155,13 @@ export function AddTeammateModal(props: AddTeammateModalProps) {
     }
     if (key.name === "return") {
       key.preventDefault();
+      if (!installedSet.has(harness) && (hasProbeInfo || noInstalledHarnesses)) {
+        const p = probeById.get(harness);
+        const name = p?.name ?? harness;
+        const hint = p?.installHint ?? `install "${p?.binary ?? harness}" and add it to PATH`;
+        setError(`${name} isn’t installed — install with: ${hint}`);
+        return;
+      }
       submittingRef.current = true;
       setSubmitting(true);
       setError(null);
@@ -203,8 +232,23 @@ export function AddTeammateModal(props: AddTeammateModalProps) {
         </FieldRow>
       ) : null}
       <FieldRow label="Harness" labelWidth={labelW} focused={focused === harnessFieldIdx}>
-        <CycleValue value={harness} focused={focused === harnessFieldIdx} width={valueW} />
+        <CycleValue
+          value={harness}
+          note={installedSet.has(harness) ? "(installed)" : "(not installed)"}
+          focused={focused === harnessFieldIdx}
+          width={valueW}
+        />
       </FieldRow>
+      {noInstalledHarnesses ? (
+        <box marginBottom={1} flexShrink={0}>
+          <text fg={T.warn}>
+            {truncateToWidth(
+              "No coding CLIs detected on PATH — install claude, codex, agy, or grok first.",
+              innerW,
+            )}
+          </text>
+        </box>
+      ) : null}
       <FieldRow label="Host" labelWidth={labelW} focused={focused === hostFieldIdx}>
         <CycleValue value={host} focused={focused === hostFieldIdx} width={valueW} />
       </FieldRow>
