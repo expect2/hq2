@@ -1,10 +1,15 @@
+import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { handleDaemonRestart, runCli } from "../src/cli/index.js";
+import {
+  handleDaemonRestart,
+  runCli,
+  waitForSupervisedDaemonReady,
+} from "../src/cli/index.js";
 import { BoardRouter } from "../src/daemon/board-router.js";
 import { Hq2Client } from "../src/daemon/client.js";
 import { parseDaemonCliArgs, runDaemonCli } from "../src/daemon/entry.js";
@@ -363,6 +368,33 @@ describe("N1 — Safe `hq2 daemon` CLI flags & never kill a healthy running daem
     const snap = await client.call<DaemonSnapshot>("snapshot");
     expect(snap.daemonPid).toBe(process.pid);
   });
+
+  it("N13: running `bun dist/cli.mjs --version` directly exits 0 and NEVER starts a rogue hq2d", () => {
+    const cliDist = resolve(process.cwd(), "dist", "cli.mjs");
+    if (!existsSync(cliDist)) {
+      const buildRes = spawnSync(process.execPath, ["run", "scripts/build.ts"], {
+        cwd: process.cwd(),
+        encoding: "utf8",
+      });
+      expect(buildRes.status).toBe(0);
+    }
+
+    const home = makeTempDir("hq2-n13-dist-cli-");
+    const childEnv: NodeJS.ProcessEnv = { ...process.env, HQ2_HOME: home };
+    delete childEnv.HQ2_SOCKET;
+
+    const res = spawnSync(process.execPath, [cliDist, "--version"], {
+      cwd: process.cwd(),
+      env: childEnv,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toBe("hq2 0.1.0");
+    expect(existsSync(join(home, "hq2d.pid"))).toBe(false);
+    expect(existsSync(join(home, "hq2d.sock"))).toBe(false);
+  });
 });
 
 describe("N2 — Validate installed CLI & surface missing-binary errors cleanly", () => {
@@ -645,6 +677,126 @@ describe("N4 & N5 — Dynamic CLI re-detection, lazy skill linking, Assistant au
     await runCli(["doctor", "--json"]);
     expect(callSpy).toHaveBeenCalledWith("daemon.diag");
     expect(logSpy.mock.calls.flat().join("\n")).toContain('"daemonPid": 1234');
+  });
+
+  it("supervised restart (launchd & systemd) polls without autoStart, waits for new PID, and detects systemd via is-active OR is-enabled", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    cleanups.push(() => logSpy.mockRestore());
+
+    const home = makeTempDir("hq2-supervised-restart-");
+    const hq2Home = join(home, ".hq2");
+
+    // 1. macOS launchd: waits through old PID -> brief downtime -> new PID, NEVER calls unmanaged autoStart
+    const launchdCmds: Array<{ cmd: string; args: string[] }> = [];
+    const waitUnmanagedLaunchd = vi.fn(async () => 9999);
+    const launchdProbes = [
+      { healthy: true, pid: 1111, sandboxBlocked: false },
+      { healthy: false, pid: null, sandboxBlocked: false },
+      { healthy: true, pid: 2222, sandboxBlocked: false },
+    ];
+    let launchdProbeIdx = 0;
+
+    await handleDaemonRestart([], {
+      platform: "darwin",
+      homeDir: home,
+      hq2Home,
+      getuid: () => 501,
+      exists: (p) => p.endsWith("dev.expect2.hq2d.plist"),
+      runCmd: (cmd, args) => {
+        launchdCmds.push({ cmd, args });
+        return { status: 0, stdout: "", stderr: "" };
+      },
+      readPid: () => ({ pid: 1111, alive: true, sandboxBlocked: false }),
+      probeSocket: async () =>
+        launchdProbes[Math.min(launchdProbeIdx++, launchdProbes.length - 1)]!,
+      waitForUnmanagedReady: waitUnmanagedLaunchd,
+      pollIntervalMs: 5,
+      timeoutMs: 2_000,
+    });
+
+    expect(launchdCmds).toEqual([
+      { cmd: "launchctl", args: ["print", "gui/501/dev.expect2.hq2d"] },
+      { cmd: "launchctl", args: ["kickstart", "-k", "gui/501/dev.expect2.hq2d"] },
+    ]);
+    expect(waitUnmanagedLaunchd).not.toHaveBeenCalled();
+    expect(launchdProbeIdx).toBe(3);
+    expect(logSpy.mock.calls.flat().join("\n")).toContain("Restarted hq2d via launchd (pid 2222");
+
+    // 2. Linux systemd: detected via `is-active` (even if disabled) AND never calls unmanaged autoStart
+    logSpy.mockClear();
+    const systemdActiveCmds: Array<{ cmd: string; args: string[] }> = [];
+    const waitUnmanagedSystemd1 = vi.fn(async () => 9999);
+    let systemdProbe1 = 0;
+
+    await handleDaemonRestart([], {
+      platform: "linux",
+      homeDir: home,
+      hq2Home,
+      exists: (p) => p.endsWith("hq2d.service"),
+      runCmd: (cmd, args) => {
+        systemdActiveCmds.push({ cmd, args });
+        if (args.includes("is-active")) return { status: 0, stdout: "active\n", stderr: "" };
+        if (args.includes("is-enabled")) return { status: 1, stdout: "disabled\n", stderr: "" };
+        return { status: 0, stdout: "", stderr: "" };
+      },
+      readPid: () => ({ pid: 3333, alive: true, sandboxBlocked: false }),
+      probeSocket: async () =>
+        systemdProbe1++ === 0
+          ? { healthy: false, pid: null, sandboxBlocked: false }
+          : { healthy: true, pid: 4444, sandboxBlocked: false },
+      waitForUnmanagedReady: waitUnmanagedSystemd1,
+      pollIntervalMs: 5,
+      timeoutMs: 2_000,
+    });
+
+    expect(systemdActiveCmds).toEqual([
+      { cmd: "systemctl", args: ["--user", "is-active", "hq2d.service"] },
+      { cmd: "systemctl", args: ["--user", "restart", "hq2d.service"] },
+    ]);
+    expect(waitUnmanagedSystemd1).not.toHaveBeenCalled();
+    expect(logSpy.mock.calls.flat().join("\n")).toContain("Restarted hq2d via systemd (pid 4444");
+
+    // 3. Linux systemd: detected via `is-enabled` when `is-active` is non-zero (e.g. inactive service)
+    logSpy.mockClear();
+    const systemdEnabledCmds: Array<{ cmd: string; args: string[] }> = [];
+    const waitUnmanagedSystemd2 = vi.fn(async () => 9999);
+
+    await handleDaemonRestart([], {
+      platform: "linux",
+      homeDir: home,
+      hq2Home,
+      exists: (p) => p.endsWith("hq2d.service"),
+      runCmd: (cmd, args) => {
+        systemdEnabledCmds.push({ cmd, args });
+        if (args.includes("is-active")) return { status: 3, stdout: "inactive\n", stderr: "" };
+        if (args.includes("is-enabled")) return { status: 0, stdout: "enabled\n", stderr: "" };
+        return { status: 0, stdout: "", stderr: "" };
+      },
+      readPid: () => ({ pid: null, alive: false, sandboxBlocked: false }),
+      probeSocket: async () => ({ healthy: true, pid: 5555, sandboxBlocked: false }),
+      waitForUnmanagedReady: waitUnmanagedSystemd2,
+      pollIntervalMs: 5,
+      timeoutMs: 2_000,
+    });
+
+    expect(systemdEnabledCmds).toEqual([
+      { cmd: "systemctl", args: ["--user", "is-active", "hq2d.service"] },
+      { cmd: "systemctl", args: ["--user", "is-enabled", "hq2d.service"] },
+      { cmd: "systemctl", args: ["--user", "restart", "hq2d.service"] },
+    ]);
+    expect(waitUnmanagedSystemd2).not.toHaveBeenCalled();
+    expect(logSpy.mock.calls.flat().join("\n")).toContain("Restarted hq2d via systemd (pid 5555");
+
+    // 4. waitForSupervisedDaemonReady throws cleanly on timeout without spawning anything
+    await expect(
+      waitForSupervisedDaemonReady({
+        hq2Home,
+        previousPid: 1111,
+        timeoutMs: 60,
+        pollIntervalMs: 10,
+        probeSocket: async () => ({ healthy: false, pid: null, sandboxBlocked: false }),
+      }),
+    ).rejects.toThrow(/Timed out.*waiting for supervised hq2d/);
   });
 });
 

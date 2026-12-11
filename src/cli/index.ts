@@ -19,7 +19,7 @@ import {
   getAnalyticsStatus,
   readAnalyticsEvents,
 } from "../shared/analytics.js";
-import { runDaemonCli } from "../daemon/entry.js";
+import { probeHealthyDaemonSocket, runDaemonCli } from "../daemon/entry-cli.js";
 import {
   probeIde2SupportsReview,
   resolveBinEntry,
@@ -4028,7 +4028,80 @@ async function waitForDaemonReadyPid(hq2Home: string, timeoutMs = 10_000): Promi
   return inspectExistingDaemonPid(paths.pidPath).pid;
 }
 
-export async function handleDaemonRestart(args: string[]): Promise<void> {
+export interface WaitForSupervisedDaemonOptions {
+  hq2Home: string;
+  previousPid: number | null;
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+  probeSocket?: (
+    socketPath: string,
+    timeoutMs?: number,
+  ) => Promise<{ healthy: boolean; pid: number | null; sandboxBlocked: boolean }>;
+  readPid?: (pidPath: string) => { pid: number | null; alive: boolean; sandboxBlocked: boolean };
+}
+
+/**
+ * Polls the supervised daemon's Unix socket until healthy without EVER passing `autoStart: true`
+ * (preventing a race against launchd / systemd that would spawn an unmanaged duplicate `hq2d`).
+ * When `previousPid` was running before restart, waits for a new PID to come up before returning.
+ */
+export async function waitForSupervisedDaemonReady(
+  options: WaitForSupervisedDaemonOptions,
+): Promise<number | null> {
+  const paths = getHq2Paths(options.hq2Home);
+  const timeoutMs = options.timeoutMs ?? 10_000;
+  const pollIntervalMs = options.pollIntervalMs ?? 100;
+  const probeSocket = options.probeSocket ?? probeHealthyDaemonSocket;
+  const readPid = options.readPid ?? inspectExistingDaemonPid;
+
+  const deadline = Date.now() + timeoutMs;
+  let lastHealthyPid: number | null = null;
+
+  while (Date.now() < deadline) {
+    const remaining = Math.max(50, deadline - Date.now());
+    const probe = await probeSocket(paths.socketPath, Math.min(500, remaining));
+    if (probe.healthy) {
+      const pid = probe.pid ?? readPid(paths.pidPath).pid;
+      lastHealthyPid = pid;
+      if (!options.previousPid || (pid !== null && pid !== options.previousPid)) {
+        return pid;
+      }
+    }
+    const sleepMs = Math.min(pollIntervalMs, Math.max(0, deadline - Date.now()));
+    if (sleepMs > 0) {
+      await new Promise((r) => setTimeout(r, sleepMs));
+    }
+  }
+
+  if (lastHealthyPid !== null) {
+    return lastHealthyPid;
+  }
+  throw new Error(
+    `Timed out after ${timeoutMs}ms waiting for supervised hq2d to become ready on ${paths.socketPath}.`,
+  );
+}
+
+export interface DaemonRestartDeps {
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  hq2Home?: string;
+  getuid?: () => number | null;
+  exists?: (p: string) => boolean;
+  runCmd?: (
+    cmd: string,
+    args: string[],
+  ) => { status: number | null; stdout?: string; stderr?: string };
+  probeSocket?: WaitForSupervisedDaemonOptions["probeSocket"];
+  readPid?: WaitForSupervisedDaemonOptions["readPid"];
+  waitForUnmanagedReady?: (hq2Home: string, timeoutMs?: number) => Promise<number | null>;
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+}
+
+export async function handleDaemonRestart(
+  args: string[],
+  deps?: DaemonRestartDeps,
+): Promise<void> {
   const flags = parseFlags(args);
   if (flags.has("help") || args.includes("-h")) {
     console.log(
@@ -4054,24 +4127,50 @@ export async function handleDaemonRestart(args: string[]): Promise<void> {
   }
   assertNotBlockedInAgentSession("restart");
 
-  const paths = getHq2Paths();
-  const isDefaultHome = !process.env.HQ2_HOME?.trim() && !isPreviewHq2Home(paths.home);
+  const paths = getHq2Paths(deps?.hq2Home);
+  const platform = deps?.platform ?? process.platform;
+  const userHome = deps?.homeDir ?? homedir();
+  const checkExists = deps?.exists ?? existsSync;
+  const runCmd =
+    deps?.runCmd ??
+    ((cmd: string, cmdArgs: string[]) => spawnSync(cmd, cmdArgs, { encoding: "utf8" }));
+  const readPid = deps?.readPid ?? inspectExistingDaemonPid;
+  const probeSocket = deps?.probeSocket ?? probeHealthyDaemonSocket;
+  const waitUnmanaged = deps?.waitForUnmanagedReady ?? waitForDaemonReadyPid;
+  const timeoutMs = deps?.timeoutMs ?? 10_000;
+  const pollIntervalMs = deps?.pollIntervalMs ?? 100;
 
-  if (isDefaultHome && process.platform === "darwin") {
-    const plistPath = join(homedir(), "Library", "LaunchAgents", "dev.expect2.hq2d.plist");
-    if (existsSync(plistPath)) {
-      const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const isDefaultHome =
+    deps?.hq2Home !== undefined ||
+    (!process.env.HQ2_HOME?.trim() && !isPreviewHq2Home(paths.home));
+  const previousPid = readPid(paths.pidPath).pid;
+
+  if (isDefaultHome && platform === "darwin") {
+    const plistPath = join(userHome, "Library", "LaunchAgents", "dev.expect2.hq2d.plist");
+    if (checkExists(plistPath)) {
+      const uid = deps?.getuid
+        ? deps.getuid()
+        : typeof process.getuid === "function"
+          ? process.getuid()
+          : null;
       if (uid !== null) {
         const target = `gui/${uid}/dev.expect2.hq2d`;
-        const check = spawnSync("launchctl", ["print", target], { encoding: "utf8" });
+        const check = runCmd("launchctl", ["print", target]);
         if (check.status === 0) {
-          const kick = spawnSync("launchctl", ["kickstart", "-k", target], { encoding: "utf8" });
+          const kick = runCmd("launchctl", ["kickstart", "-k", target]);
           if (kick.status !== 0) {
             throw new Error(
               `launchctl kickstart failed: ${(kick.stderr || kick.stdout || "").trim() || `exit ${kick.status}`}`,
             );
           }
-          const newPid = await waitForDaemonReadyPid(paths.home, 10_000);
+          const newPid = await waitForSupervisedDaemonReady({
+            hq2Home: paths.home,
+            previousPid,
+            timeoutMs,
+            pollIntervalMs,
+            probeSocket,
+            readPid,
+          });
           console.log(
             `Restarted hq2d via launchd (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
           );
@@ -4079,18 +4178,29 @@ export async function handleDaemonRestart(args: string[]): Promise<void> {
         }
       }
     }
-  } else if (isDefaultHome && process.platform === "linux") {
-    const unitPath = join(homedir(), ".config", "systemd", "user", "hq2d.service");
-    if (existsSync(unitPath)) {
-      const check = spawnSync("systemctl", ["--user", "is-enabled", "hq2d.service"], { encoding: "utf8" });
-      if (check.status === 0) {
-        const res = spawnSync("systemctl", ["--user", "restart", "hq2d.service"], { encoding: "utf8" });
+  } else if (isDefaultHome && platform === "linux") {
+    const unitPath = join(userHome, ".config", "systemd", "user", "hq2d.service");
+    if (checkExists(unitPath)) {
+      const activeCheck = runCmd("systemctl", ["--user", "is-active", "hq2d.service"]);
+      const enabledCheck =
+        activeCheck.status === 0
+          ? activeCheck
+          : runCmd("systemctl", ["--user", "is-enabled", "hq2d.service"]);
+      if (activeCheck.status === 0 || enabledCheck.status === 0) {
+        const res = runCmd("systemctl", ["--user", "restart", "hq2d.service"]);
         if (res.status !== 0) {
           throw new Error(
             `systemctl restart failed: ${(res.stderr || res.stdout || "").trim() || `exit ${res.status}`}`,
           );
         }
-        const newPid = await waitForDaemonReadyPid(paths.home, 10_000);
+        const newPid = await waitForSupervisedDaemonReady({
+          hq2Home: paths.home,
+          previousPid,
+          timeoutMs,
+          pollIntervalMs,
+          probeSocket,
+          readPid,
+        });
         console.log(
           `Restarted hq2d via systemd (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
         );
@@ -4099,7 +4209,7 @@ export async function handleDaemonRestart(args: string[]): Promise<void> {
     }
   }
 
-  const existing = inspectExistingDaemonPid(paths.pidPath);
+  const existing = readPid(paths.pidPath);
   if (existing.sandboxBlocked) {
     throw new Error(
       `Refusing to restart live unsandboxed hq2d (pid ${existing.pid ?? "?"}) from inside a sandbox.`,
@@ -4122,7 +4232,7 @@ export async function handleDaemonRestart(args: string[]): Promise<void> {
     }
   }
 
-  const newPid = await waitForDaemonReadyPid(paths.home, 10_000);
+  const newPid = await waitUnmanaged(paths.home, timeoutMs);
   console.log(
     `Restarted hq2d (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
   );
