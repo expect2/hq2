@@ -293,6 +293,23 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
     }
   }
 
+  // Upgrade-path inference: if a saved legacy teamLink has no explicit `identityMode`
+  // yet already has active/installed per-agent identities, infer `"per_agent"` so newly added
+  // teammates continue queueing for Identity App OAuth; otherwise keep Hub-only default.
+  for (const link of Object.values(teamLinks)) {
+    if (!link.identityMode) {
+      const hasLegacyIdentity = Object.values(agentIdentities).some(
+        (id) =>
+          id.teamId === link.teamId &&
+          id.status !== "deleting" &&
+          (id.status === "active" || id.status === "installed_needs_invite" || Boolean(id.appId)),
+      );
+      if (hasLegacyIdentity) {
+        link.identityMode = "per_agent";
+      }
+    }
+  }
+
   const rawThreadBindings: Record<string, SlackThreadBinding> = {};
   if (obj.threadBindings && typeof obj.threadBindings === "object" && !Array.isArray(obj.threadBindings)) {
     for (const [k, v] of Object.entries(obj.threadBindings as Record<string, unknown>)) {
@@ -569,6 +586,7 @@ function normalizeConfig(raw: unknown): SlackPluginConfig {
       }
     }
   }
+
   const pendingOutboundVerdicts = trimBoundedRecord(
     rawPendingVerdicts,
     MAX_PENDING_OUTBOUND_VERDICTS,
@@ -3106,7 +3124,23 @@ export function createSlackPluginRuntime(
   }
 
   async function activate(): Promise<void> {
-    config = normalizeConfig(await ctx.storage.get(CONFIG_STORAGE_KEY));
+    const rawStored = await ctx.storage.get(CONFIG_STORAGE_KEY);
+    config = normalizeConfig(rawStored);
+
+    // Persist any legacy teamLinks whose `identityMode` was inferred as `"per_agent"` on upgrade
+    const rawTeamLinks =
+      rawStored && typeof rawStored === "object" && !Array.isArray(rawStored)
+        ? ((rawStored as Record<string, unknown>).teamLinks as
+            | Record<string, Record<string, unknown>>
+            | undefined)
+        : undefined;
+    const inferredLegacyMode = Object.entries(config.teamLinks ?? {}).some(
+      ([k, link]) =>
+        link.identityMode === "per_agent" && rawTeamLinks?.[k]?.identityMode !== "per_agent",
+    );
+    if (inferredLegacyMode) {
+      await saveConfig();
+    }
 
     unsubscribeEvents = ctx.onSessionEvent(async (event) => {
       await handleEvent(event);

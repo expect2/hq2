@@ -608,6 +608,43 @@ function doesBoardChannelMatchTeamLink(
   return normChannel === normLink || normChannel === normLocalTeam;
 }
 
+const SLACK_TS_RE = /^\d+\.\d+$/;
+
+function parseSlackSourceForChannel(
+  message: SlackBoardMessage,
+  expectedSlackChannelId: string,
+): { channelId: string; ts: string } | null {
+  const raw = message.labels?.slack_source?.trim();
+  if (!raw) return null;
+  const colonIdx = raw.indexOf(":");
+  if (colonIdx <= 0 || colonIdx >= raw.length - 1) return null;
+  const channelId = raw.slice(0, colonIdx).trim();
+  const ts = raw.slice(colonIdx + 1).trim();
+  if (channelId !== expectedSlackChannelId.trim()) return null;
+  if (!SLACK_TS_RE.test(ts)) return null;
+  return { channelId, ts };
+}
+
+function isDefiniteRateLimitError(err: unknown): err is SlackApiError {
+  return (
+    err instanceof SlackApiError &&
+    (err.statusCode === 429 || err.slackError === "ratelimited")
+  );
+}
+
+function hasInstalledTeamIdentity(
+  agentIdentities: Record<string, SlackAgentIdentity>,
+  teamId: string,
+): boolean {
+  const cleanTeamId = teamId.trim();
+  return Object.values(agentIdentities).some(
+    (id) =>
+      id.teamId === cleanTeamId &&
+      id.status !== "deleting" &&
+      (id.status === "active" || id.status === "installed_needs_invite" || Boolean(id.appId)),
+  );
+}
+
 function compareIsoTimestamps(a?: string, b?: string): number {
   const cleanA = a?.trim() ?? "";
   const cleanB = b?.trim() ?? "";
@@ -2452,6 +2489,45 @@ export class SlackChannelBridge {
         ...(params.replayFloor?.exclusive === true ? { replayFloorExclusive: true } : {}),
       };
 
+      // If this Board root originated from this exact Slack channel (`labels.slack_source`),
+      // recover its original Slack parent binding without posting a duplicate root!
+      const existingSlackSource = parseSlackSourceForChannel(root, params.link.slackChannelId);
+      if (existingSlackSource) {
+        const doneIso = new Date(this.now()).toISOString();
+        const bindingKey = makeThreadBindingKey(params.link.slackChannelId, existingSlackSource.ts);
+        const priorBinding = threadBindings[bindingKey];
+        const recovered: SlackThreadBinding = {
+          slackChannelId: params.link.slackChannelId,
+          rootThreadTs: existingSlackSource.ts,
+          hq2ThreadId: root.id,
+          teamId: params.link.teamId,
+          boardChannel: root.channel || params.link.boardChannel,
+          lastSeenReplyTs:
+            maxSlackTs(priorBinding?.lastSeenReplyTs, existingSlackSource.ts) ??
+            existingSlackSource.ts,
+          ...replayFloorPatch,
+          updatedAt: doneIso,
+        };
+        threadBindings[bindingKey] = recovered;
+        cfg.threadBindings = trimBoundedRecord(threadBindings, MAX_THREAD_BINDINGS);
+        if (compareSlackTs(existingSlackSource.ts, params.link.lastHistoryTs) > 0) {
+          params.link.lastHistoryTs = existingSlackSource.ts;
+        }
+        const deliveries = cfg.outboundDeliveries ?? (cfg.outboundDeliveries = {});
+        deliveries[root.id] = {
+          hq2MessageId: root.id,
+          slackChannelId: params.link.slackChannelId,
+          rootThreadTs: existingSlackSource.ts,
+          status: "delivered",
+          slackTs: existingSlackSource.ts,
+          updatedAt: doneIso,
+        };
+        cfg.outboundDeliveries = trimBoundedRecord(deliveries, MAX_OUTBOUND_DELIVERIES);
+        this.markProcessedSlackEvent(`${params.link.slackChannelId}:${existingSlackSource.ts}`);
+        await this.saveConfig();
+        return recovered;
+      }
+
       const prevDelivery = outboundDeliveries[root.id];
       if (prevDelivery) {
         if (prevDelivery.status === "delivered" && prevDelivery.slackTs) {
@@ -2538,12 +2614,23 @@ export class SlackChannelBridge {
         await this.saveConfig();
         return binding;
       } catch (err) {
+        const deliveries = cfg.outboundDeliveries ?? (cfg.outboundDeliveries = {});
+        if (isDefiniteRateLimitError(err)) {
+          // HTTP 429 is a definite Slack refusal (message was definitely NOT posted):
+          // clear the submitting receipt so subsequent retries or backfill can recover cleanly!
+          delete deliveries[root.id];
+          await this.saveConfig();
+          const msg = err instanceof Error ? err.message : String(err);
+          this.ctx.log(
+            `Slack pre-link thread root materialization for ${root.id} rate-limited (retryable): ${redactSecretsInText(msg)}`,
+          );
+          return null;
+        }
         const failIso = new Date(this.now()).toISOString();
         const status: SlackOutboundDelivery["status"] =
           err instanceof SlackApiError && DEFINITE_DELIVERY_UNAVAILABLE_ERRORS.has(err.slackError)
             ? "delivery_unavailable"
             : "uncertain";
-        const deliveries = cfg.outboundDeliveries ?? (cfg.outboundDeliveries = {});
         const prev = deliveries[root.id];
         deliveries[root.id] = {
           hq2MessageId: prev?.hq2MessageId ?? root.id,
@@ -2649,6 +2736,28 @@ export class SlackChannelBridge {
     const targetTeamId = existingBinding?.teamId ?? targetTeamLink!.teamId;
     const targetRootThreadTs = existingBinding?.rootThreadTs;
 
+    // Defense-in-depth: never repost a message that already carries a valid slack_source for this channel
+    const selfSlackSource = parseSlackSourceForChannel(message, targetSlackChannelId);
+    if (selfSlackSource) {
+      const doneIso = new Date(this.now()).toISOString();
+      outboundDeliveries[message.id] = {
+        hq2MessageId: message.id,
+        slackChannelId: targetSlackChannelId,
+        rootThreadTs: targetRootThreadTs ?? selfSlackSource.ts,
+        status: "delivered",
+        slackTs: selfSlackSource.ts,
+        updatedAt: doneIso,
+      };
+      cfg.outboundDeliveries = trimBoundedRecord(outboundDeliveries, MAX_OUTBOUND_DELIVERIES);
+      if (existingBinding && compareSlackTs(selfSlackSource.ts, existingBinding.lastSeenReplyTs) > 0) {
+        existingBinding.lastSeenReplyTs = selfSlackSource.ts;
+        existingBinding.updatedAt = doneIso;
+      }
+      this.markProcessedSlackEvent(`${targetSlackChannelId}:${selfSlackSource.ts}`);
+      await this.saveConfig();
+      return false;
+    }
+
     // Strict noSync / internal quota privacy rule: durably record skipped_no_sync and NEVER export!
     if (isMessageNonExportable(message, options?.exportable)) {
       const nowIso = new Date(this.now()).toISOString();
@@ -2732,12 +2841,22 @@ export class SlackChannelBridge {
       await this.saveConfig();
       return true;
     } catch (err) {
+      const deliveries = cfg.outboundDeliveries ?? (cfg.outboundDeliveries = {});
+      if (isDefiniteRateLimitError(err)) {
+        // Definite Slack 429 refusal: do NOT poison receipt as "uncertain" so later retry/replay succeeds!
+        delete deliveries[message.id];
+        await this.saveConfig();
+        const msg = err instanceof Error ? err.message : String(err);
+        this.ctx.log(
+          `Slack outbound delivery for ${message.id} rate-limited (retryable): ${redactSecretsInText(msg)}`,
+        );
+        return false;
+      }
       const failIso = new Date(this.now()).toISOString();
       const status: SlackOutboundDelivery["status"] =
         err instanceof SlackApiError && DEFINITE_DELIVERY_UNAVAILABLE_ERRORS.has(err.slackError)
           ? "delivery_unavailable"
           : "uncertain";
-      const deliveries = cfg.outboundDeliveries ?? (cfg.outboundDeliveries = {});
       const prev = deliveries[message.id];
       deliveries[message.id] = {
         hq2MessageId: prev?.hq2MessageId ?? message.id,
@@ -3070,16 +3189,23 @@ export class SlackChannelBridge {
         continue;
       }
 
-      // Separate non-exportable replies & compute durable truncation replay floor BEFORE materializing root
+      // Separate non-exportable & already-mirrored (`slack_source`) replies, and compute durable
+      // truncation replay floor BEFORE materializing/recovering root!
       const sortedReplies = [...(thread.replies ?? [])].sort((a, b) =>
         compareIsoTimestamps(a.createdAt, b.createdAt),
       );
       const nonExportableReplies: SlackBoardMessage[] = [];
+      const mirroredReplies: Array<{ reply: SlackBoardMessage; ts: string }> = [];
       const exportableReplies: SlackBoardMessage[] = [];
       for (const reply of sortedReplies) {
         if (!reply?.id || !reply.text?.trim()) continue;
         if (isMessageNonExportable(reply)) {
           nonExportableReplies.push(reply);
+          continue;
+        }
+        const replySlackSource = parseSlackSourceForChannel(reply, link.slackChannelId);
+        if (replySlackSource) {
+          mirroredReplies.push({ reply, ts: replySlackSource.ts });
           continue;
         }
         if (outboundDeliveries[reply.id]) continue;
@@ -3113,9 +3239,10 @@ export class SlackChannelBridge {
         }
       }
 
-      // Materialize canonical root under inFlightThreadMaterializations lock with atomic replay floor & 429 retry
+      // Materialize canonical root (or recover original Slack parent if `labels.slack_source` matches)
       const hadBindingBefore = Boolean(this.findBindingByHq2ThreadId(root.id));
-      if (!hadBindingBefore) {
+      const rootAlreadyInSlack = Boolean(parseSlackSourceForChannel(root, link.slackChannelId));
+      if (!hadBindingBefore && !rootAlreadyInSlack) {
         await throttleIfNeeded();
       }
       const binding = await this.materializeBoardThreadRoot({
@@ -3129,7 +3256,7 @@ export class SlackChannelBridge {
         errors.push({ threadId: root.id, error: "Failed to materialize Board thread root in Slack." });
         continue;
       }
-      if (!hadBindingBefore) {
+      if (!hadBindingBefore && !rootAlreadyInSlack) {
         postedMessages++;
       }
 
@@ -3144,8 +3271,9 @@ export class SlackChannelBridge {
         await this.saveConfig();
       }
 
-      // Record non-exportable replies as skipped_no_sync (omitted historical replies stay out of outboundDeliveries!)
-      let nonExportableDirty = false;
+      // Record non-exportable replies as skipped_no_sync and already-mirrored `slack_source` replies as delivered
+      // (omitted historical replies stay out of outboundDeliveries thanks to durable replayFloor!)
+      let metaDirty = false;
       const nowIso = new Date(this.now()).toISOString();
       for (const reply of nonExportableReplies) {
         if (!outboundDeliveries[reply.id]) {
@@ -3156,10 +3284,29 @@ export class SlackChannelBridge {
             status: "skipped_no_sync",
             updatedAt: nowIso,
           };
-          nonExportableDirty = true;
+          metaDirty = true;
         }
       }
-      if (nonExportableDirty) {
+      for (const { reply, ts } of mirroredReplies) {
+        if (!outboundDeliveries[reply.id] || outboundDeliveries[reply.id]?.status !== "delivered") {
+          outboundDeliveries[reply.id] = {
+            hq2MessageId: reply.id,
+            slackChannelId: link.slackChannelId,
+            rootThreadTs: binding.rootThreadTs,
+            status: "delivered",
+            slackTs: ts,
+            updatedAt: nowIso,
+          };
+          metaDirty = true;
+        }
+        if (compareSlackTs(ts, binding.lastSeenReplyTs) > 0) {
+          binding.lastSeenReplyTs = ts;
+          binding.updatedAt = nowIso;
+          metaDirty = true;
+        }
+        this.markProcessedSlackEvent(`${link.slackChannelId}:${ts}`);
+      }
+      if (metaDirty) {
         cfg.outboundDeliveries = trimBoundedRecord(outboundDeliveries, MAX_OUTBOUND_DELIVERIES);
         await this.saveConfig();
       }
@@ -3187,7 +3334,9 @@ export class SlackChannelBridge {
       }
 
       for (const reply of repliesToPost) {
-        if (cfg.outboundDeliveries?.[reply.id]) continue;
+        if (cfg.outboundDeliveries?.[reply.id] || this.inFlightOutboundMessages.has(reply.id)) {
+          continue;
+        }
         const sender = this.resolveOutboundSender({
           message: reply,
           teamId: link.teamId,
@@ -3196,64 +3345,130 @@ export class SlackChannelBridge {
         });
         if (!sender.senderToken) continue;
 
-        try {
-          await throttleIfNeeded();
-          const subIso = new Date(this.now()).toISOString();
-          const curDeliveries = cfg.outboundDeliveries ?? (cfg.outboundDeliveries = {});
-          curDeliveries[reply.id] = {
-            hq2MessageId: reply.id,
-            slackChannelId: link.slackChannelId,
-            rootThreadTs: binding.rootThreadTs,
-            agentKey: sender.matchedIdentity?.agentKey,
-            status: "submitting",
-            updatedAt: subIso,
-          };
-          cfg.outboundDeliveries = trimBoundedRecord(curDeliveries, MAX_OUTBOUND_DELIVERIES);
-          await this.saveConfig();
+        // Sleep OUTSIDE the per-thread queue so live deliveries never deadlock; then serialize
+        // check + claim + post on the exact same per-thread queue & inFlightOutboundMessages map!
+        await throttleIfNeeded();
 
-          const posted = await this.postMessageWithRateLimitRetry(sender.senderToken, {
-            channel: link.slackChannelId,
-            threadTs: binding.rootThreadTs,
-            text: reply.text,
-            ...(sender.useCustomizeFallback
-              ? { username: sender.fallbackUsername, iconEmoji: sender.fallbackIconEmoji }
-              : {}),
+        const liveInFlight = this.inFlightOutboundMessages.get(reply.id);
+        if (liveInFlight) {
+          await liveInFlight.catch(() => false);
+          continue;
+        }
+        if (cfg.outboundDeliveries?.[reply.id]) {
+          continue;
+        }
+
+        const prevThreadTail = this.inFlightOutboundThreads.get(root.id) ?? Promise.resolve();
+        const deliverReplyPromise = prevThreadTail
+          .catch(() => {})
+          .then(async (): Promise<boolean> => {
+            const curCfg = this.getConfig();
+            const curDeliveries = curCfg.outboundDeliveries ?? (curCfg.outboundDeliveries = {});
+            if (curDeliveries[reply.id]) {
+              return false;
+            }
+            const mirrored = parseSlackSourceForChannel(reply, link.slackChannelId);
+            if (mirrored) {
+              const doneIso = new Date(this.now()).toISOString();
+              curDeliveries[reply.id] = {
+                hq2MessageId: reply.id,
+                slackChannelId: link.slackChannelId,
+                rootThreadTs: binding.rootThreadTs,
+                status: "delivered",
+                slackTs: mirrored.ts,
+                updatedAt: doneIso,
+              };
+              curCfg.outboundDeliveries = trimBoundedRecord(curDeliveries, MAX_OUTBOUND_DELIVERIES);
+              if (compareSlackTs(mirrored.ts, binding.lastSeenReplyTs) > 0) {
+                binding.lastSeenReplyTs = mirrored.ts;
+                binding.updatedAt = doneIso;
+              }
+              this.markProcessedSlackEvent(`${link.slackChannelId}:${mirrored.ts}`);
+              await this.saveConfig();
+              return false;
+            }
+
+            try {
+              const subIso = new Date(this.now()).toISOString();
+              curDeliveries[reply.id] = {
+                hq2MessageId: reply.id,
+                slackChannelId: link.slackChannelId,
+                rootThreadTs: binding.rootThreadTs,
+                agentKey: sender.matchedIdentity?.agentKey,
+                status: "submitting",
+                updatedAt: subIso,
+              };
+              curCfg.outboundDeliveries = trimBoundedRecord(curDeliveries, MAX_OUTBOUND_DELIVERIES);
+              await this.saveConfig();
+
+              const posted = await this.postMessageWithRateLimitRetry(sender.senderToken!, {
+                channel: link.slackChannelId,
+                threadTs: binding.rootThreadTs,
+                text: reply.text,
+                ...(sender.useCustomizeFallback
+                  ? { username: sender.fallbackUsername, iconEmoji: sender.fallbackIconEmoji }
+                  : {}),
+              });
+              postedMessages++;
+
+              const doneIso = new Date(this.now()).toISOString();
+              const deliveries = curCfg.outboundDeliveries ?? (curCfg.outboundDeliveries = {});
+              deliveries[reply.id] = {
+                ...deliveries[reply.id]!,
+                rootThreadTs: binding.rootThreadTs,
+                status: "delivered",
+                slackTs: posted.ts,
+                updatedAt: doneIso,
+              };
+              if (compareSlackTs(posted.ts, binding.lastSeenReplyTs) > 0) {
+                binding.lastSeenReplyTs = posted.ts;
+                binding.updatedAt = doneIso;
+              }
+              this.markProcessedSlackEvent(`${link.slackChannelId}:${posted.ts}`);
+              await this.saveConfig();
+              return true;
+            } catch (err) {
+              const deliveries = curCfg.outboundDeliveries ?? (curCfg.outboundDeliveries = {});
+              if (isDefiniteRateLimitError(err)) {
+                delete deliveries[reply.id];
+                await this.saveConfig();
+              } else {
+                const failIso = new Date(this.now()).toISOString();
+                const status: SlackOutboundDelivery["status"] =
+                  err instanceof SlackApiError &&
+                  DEFINITE_DELIVERY_UNAVAILABLE_ERRORS.has(err.slackError)
+                    ? "delivery_unavailable"
+                    : "uncertain";
+                deliveries[reply.id] = {
+                  hq2MessageId: reply.id,
+                  slackChannelId: link.slackChannelId,
+                  rootThreadTs: binding.rootThreadTs,
+                  agentKey: sender.matchedIdentity?.agentKey,
+                  status,
+                  updatedAt: failIso,
+                };
+                await this.saveConfig();
+              }
+              const msg = err instanceof Error ? redactSecretsInText(err.message) : String(err);
+              errors.push({ threadId: root.id, error: msg });
+              return false;
+            }
           });
-          postedMessages++;
-
-          const doneIso = new Date(this.now()).toISOString();
-          const deliveries = cfg.outboundDeliveries ?? (cfg.outboundDeliveries = {});
-          deliveries[reply.id] = {
-            ...deliveries[reply.id]!,
-            rootThreadTs: binding.rootThreadTs,
-            status: "delivered",
-            slackTs: posted.ts,
-            updatedAt: doneIso,
-          };
-          if (compareSlackTs(posted.ts, binding.lastSeenReplyTs) > 0) {
-            binding.lastSeenReplyTs = posted.ts;
-            binding.updatedAt = doneIso;
+        const tailVoid = deliverReplyPromise.then(
+          () => undefined,
+          () => undefined,
+        );
+        this.inFlightOutboundMessages.set(reply.id, deliverReplyPromise);
+        this.inFlightOutboundThreads.set(root.id, tailVoid);
+        try {
+          await deliverReplyPromise;
+        } finally {
+          if (this.inFlightOutboundMessages.get(reply.id) === deliverReplyPromise) {
+            this.inFlightOutboundMessages.delete(reply.id);
           }
-          this.markProcessedSlackEvent(`${link.slackChannelId}:${posted.ts}`);
-          await this.saveConfig();
-        } catch (err) {
-          const failIso = new Date(this.now()).toISOString();
-          const status: SlackOutboundDelivery["status"] =
-            err instanceof SlackApiError && DEFINITE_DELIVERY_UNAVAILABLE_ERRORS.has(err.slackError)
-              ? "delivery_unavailable"
-              : "uncertain";
-          const deliveries = cfg.outboundDeliveries ?? (cfg.outboundDeliveries = {});
-          deliveries[reply.id] = {
-            hq2MessageId: reply.id,
-            slackChannelId: link.slackChannelId,
-            rootThreadTs: binding.rootThreadTs,
-            agentKey: sender.matchedIdentity?.agentKey,
-            status,
-            updatedAt: failIso,
-          };
-          await this.saveConfig();
-          const msg = err instanceof Error ? redactSecretsInText(err.message) : String(err);
-          errors.push({ threadId: root.id, error: msg });
+          if (this.inFlightOutboundThreads.get(root.id) === tailVoid) {
+            this.inFlightOutboundThreads.delete(root.id);
+          }
         }
       }
 
@@ -3590,7 +3805,12 @@ export class SlackChannelBridge {
 
     const nowIso = new Date(this.now()).toISOString();
     if (!existing) {
-      // Only auto-queue pending_oauth when the linked team explicitly opted into per-agent Identity Apps!
+      // Legacy upgrade safety: if `identityMode` was unset on an existing team that already has
+      // installed per-agent identities, infer and persist `"per_agent"` before gating new members!
+      if (!link.identityMode && hasInstalledTeamIdentity(agentIdentities, session.teamId)) {
+        link.identityMode = "per_agent";
+      }
+      // Only auto-queue pending_oauth when the linked team opted into per-agent Identity Apps!
       if (link.identityMode !== "per_agent") {
         return;
       }

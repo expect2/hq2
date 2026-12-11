@@ -783,7 +783,7 @@ export async function runSlackSetupWizard(deps: SlackWizardDeps): Promise<SlackW
                 method: "slack.backfillTeam",
                 params: {
                   teamId: selectedTeam.id,
-                  limit: 10,
+                  threadIds: eligibleThreads.map((t) => t.threadId),
                   maxRepliesPerThread: 10,
                 },
               });
