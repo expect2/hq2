@@ -4355,6 +4355,34 @@ export async function handleDaemonRestart(
             `Restarted hq2d via launchd (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
           );
           return;
+        } else if (pendingUpgrade?.serviceConfigChanged) {
+          const domainTarget = `gui/${uid}`;
+          const bootstrap = runCmd("launchctl", ["bootstrap", domainTarget, plistPath]);
+          if (bootstrap.status !== 0) {
+            const load = runCmd("launchctl", ["load", "-w", plistPath]);
+            if (load.status !== 0) {
+              const primaryErr = `bootstrap failed: ${(bootstrap.stderr || bootstrap.stdout || "").trim() || `exit ${bootstrap.status}`}`;
+              const fallbackErr =
+                (load.stderr || load.stdout || "").trim() || `exit ${load.status}`;
+              throw new Error(
+                `launchctl bootstrap failed (${primaryErr}; fallback load failed: ${fallbackErr})`,
+              );
+            }
+          }
+          const newPid = await waitForSupervisedDaemonReady({
+            hq2Home: paths.home,
+            previousPid,
+            timeoutMs,
+            pollIntervalMs,
+            probeSocket,
+            readPid,
+            isPidHq2Daemon: checkIsHq2Daemon,
+          });
+          clearPendingUpgradeNotice(paths.home);
+          console.log(
+            `Restarted hq2d via launchd (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
+          );
+          return;
         }
       }
     }

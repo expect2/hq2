@@ -2716,4 +2716,172 @@ describe("Fable #88/#93: Runtime bundle pinning & deferred-restart Activity item
       expect(readPendingUpgradeNotice(hq2Home)).toBeNull();
     }
   });
+
+  it("Astra #126 (failed-bootstrap): recovers an unregistered macOS LaunchAgent on retry handleDaemonRestart without falling back to unmanaged startup", async () => {
+    const homeDir = makeTempDir("hq2-astra126-failed-bootstrap-");
+    const hq2Home = join(homeDir, ".hq2");
+    const buildId = "same-build-recover-1";
+    const hq2Bin = join(homeDir, ".local", "bin", "hq2");
+    const oldRuntimeDir = join(homeDir, "old-bun", "bin");
+    const newRuntimeDir = join(homeDir, "new-bun", "bin");
+    const plistPath = join(homeDir, "Library", "LaunchAgents", "dev.expect2.hq2d.plist");
+    mkdirSync(dirname(plistPath), { recursive: true });
+    writeFileSync(
+      plistPath,
+      renderLaunchdPlist({ hq2Bin, hq2Home, homeDir, runtimeBinDir: oldRuntimeDir }),
+      "utf8",
+    );
+
+    // 1. Busy install defers plist change
+    const deferred = await installBootPersistence({
+      hq2Home,
+      homeDir,
+      platform: "darwin",
+      hq2Bin,
+      runtimeBinDir: newRuntimeDir,
+      buildId,
+      uid: 501,
+      inspectRunningDaemon: async () => ({
+        alive: true,
+        pid: 4567,
+        buildId,
+        workingSessionsCount: 1,
+      }),
+      execFile: async () => ({ stdout: "", stderr: "" }),
+    });
+    expect(deferred.skippedRestartReason).toBe("working_agents");
+    expect(readPendingUpgradeNotice(hq2Home)?.serviceConfigChanged).toBe(true);
+
+    // 2. First handleDaemonRestart boots out the agent, then fails bootstrap + load -> LaunchAgent left unregistered
+    let registered = true;
+    let loadedPlist: string | null = "old";
+    let currentPid: number | null = 4567;
+    let failBootstrap = true;
+    let unmanagedCalls = 0;
+
+    const runRestart = () =>
+      handleDaemonRestart([], {
+        hq2Home,
+        homeDir,
+        platform: "darwin",
+        getuid: () => 501,
+        exists: (p) => p === plistPath,
+        runCmd: (_cmd, args) => {
+          if (args[0] === "print") {
+            return { status: registered ? 0 : 113, stdout: "", stderr: "" };
+          }
+          if (args[0] === "bootout") {
+            registered = false;
+            loadedPlist = null;
+            currentPid = null;
+            return { status: 0, stdout: "", stderr: "" };
+          }
+          if (args[0] === "bootstrap" || args[0] === "load") {
+            if (failBootstrap) {
+              return { status: 5, stdout: "", stderr: "bootstrap refused" };
+            }
+            registered = true;
+            loadedPlist = readFileSync(plistPath, "utf8");
+            currentPid = 9102;
+            return { status: 0, stdout: "", stderr: "" };
+          }
+          return { status: 0, stdout: "", stderr: "" };
+        },
+        readPid: () => ({ pid: currentPid, alive: currentPid !== null, sandboxBlocked: false }),
+        isPidHq2Daemon: () => true,
+        probeSocket: async () => ({
+          healthy: currentPid !== null,
+          pid: currentPid,
+          sandboxBlocked: false,
+        }),
+        waitForUnmanagedReady: async () => {
+          unmanagedCalls += 1;
+          return 9999;
+        },
+        timeoutMs: 2_000,
+        pollIntervalMs: 10,
+      });
+
+    await expect(runRestart()).rejects.toThrow(/launchctl reload failed/);
+    expect(registered).toBe(false);
+    expect(unmanagedCalls).toBe(0);
+    expect(readPendingUpgradeNotice(hq2Home)?.serviceConfigChanged).toBe(true);
+
+    // 3. Retry handleDaemonRestart bootstraps unregistered LaunchAgent with new plist & clears notice
+    failBootstrap = false;
+    await runRestart();
+    expect(registered).toBe(true);
+    expect(unmanagedCalls).toBe(0);
+    expect(loadedPlist).toContain(newRuntimeDir);
+    expect(readPendingUpgradeNotice(hq2Home)).toBeNull();
+  });
+
+  it("Astra #126 (keepalive): keeps serviceConfigChanged pending when launchd KeepAlive respawns old service with a new PID", async () => {
+    const homeDir = makeTempDir("hq2-astra126-keepalive-");
+    const hq2Home = join(homeDir, ".hq2");
+    const buildId = "same-build-keepalive-1";
+    const hq2Bin = join(homeDir, ".local", "bin", "hq2");
+    const oldRuntimeDir = join(homeDir, "old-bun", "bin");
+    const newRuntimeDir = join(homeDir, "new-bun", "bin");
+    const plistPath = join(homeDir, "Library", "LaunchAgents", "dev.expect2.hq2d.plist");
+    mkdirSync(dirname(plistPath), { recursive: true });
+    writeFileSync(
+      plistPath,
+      renderLaunchdPlist({ hq2Bin, hq2Home, homeDir, runtimeBinDir: oldRuntimeDir }),
+      "utf8",
+    );
+
+    let busy = true;
+    let currentPid = 4567;
+    let loadedPlist = readFileSync(plistPath, "utf8");
+    const runInstall = () =>
+      installBootPersistence({
+        hq2Home,
+        homeDir,
+        platform: "darwin",
+        hq2Bin,
+        runtimeBinDir: newRuntimeDir,
+        buildId,
+        uid: 501,
+        inspectRunningDaemon: async () => ({
+          alive: true,
+          pid: currentPid,
+          buildId,
+          workingSessionsCount: busy ? 1 : 0,
+        }),
+        execFile: async (_cmd, args) => {
+          if (args[0] === "bootstrap") {
+            loadedPlist = readFileSync(plistPath, "utf8");
+            currentPid += 1;
+          }
+          return { stdout: "", stderr: "" };
+        },
+      });
+
+    // 1. Busy install defers plist change
+    const deferred = await runInstall();
+    expect(deferred.skippedRestartReason).toBe("working_agents");
+    expect(readPendingUpgradeNotice(hq2Home)?.serviceConfigChanged).toBe(true);
+
+    // 2. Simulate launchd KeepAlive respawn of the STILL-LOADED old service -> new PID + daemon start on same build
+    currentPid = 4568;
+    const respawnedDaemon = new Hq2Daemon({
+      hq2Home,
+      buildId,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      enableBoardPolling: false,
+    });
+    await respawnedDaemon.start({ listenSocket: false });
+    await respawnedDaemon.shutdown();
+    expect(readPendingUpgradeNotice(hq2Home)?.serviceConfigChanged).toBe(true);
+
+    // 3. Retry install once idle -> MUST reload new plist instead of skipping with same_build
+    busy = false;
+    const reloaded = await runInstall();
+    expect(reloaded.restarted).toBe(true);
+    expect(reloaded.skippedRestartReason).toBeUndefined();
+    expect(loadedPlist).toContain(newRuntimeDir);
+    expect(readPendingUpgradeNotice(hq2Home)).toBeNull();
+  });
 });

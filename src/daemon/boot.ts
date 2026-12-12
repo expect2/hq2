@@ -590,12 +590,7 @@ async function decideManagedUpgradeRestart(options: {
       deferredForPid: runningInfo?.pid ?? existingPending?.deferredForPid ?? null,
     };
   }
-  const pendingServiceConfigStillApplies =
-    Boolean(existingPending?.serviceConfigChanged) &&
-    (!existingPending?.deferredForPid ||
-      !runningInfo.pid ||
-      existingPending.deferredForPid === runningInfo.pid);
-  const serviceConfigChanged = options.unitChanged || pendingServiceConfigStillApplies;
+  const serviceConfigChanged = options.unitChanged || Boolean(existingPending?.serviceConfigChanged);
   const expectedBuildId =
     options.params.buildId ?? (HQ2_BUILD_ID !== "dev" ? HQ2_BUILD_ID : undefined);
   const sameBuild =

@@ -2908,7 +2908,11 @@ export class Hq2Daemon {
     }
 
     const pendingOnStart = readPendingUpgradeNotice(this.hq2Home);
-    if (pendingOnStart && pendingOnStart.buildId === this.buildId) {
+    if (
+      pendingOnStart &&
+      pendingOnStart.buildId === this.buildId &&
+      !pendingOnStart.serviceConfigChanged
+    ) {
       clearPendingUpgradeNotice(this.hq2Home);
     }
     this.lastPendingUpgradeKey = JSON.stringify(this.readActivePendingUpgrade());
