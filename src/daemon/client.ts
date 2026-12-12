@@ -453,15 +453,18 @@ export class Hq2Client {
   close(): void {
     this.closedByUser = true;
     this.clearReconnectTimer();
-    if (this.peer) {
-      this.peer.dispose();
-      this.peer = null;
-    }
-    if (this.socket) {
-      this.socket.destroy();
-      this.socket = null;
-    }
+    const peer = this.peer;
+    const socket = this.socket;
+    this.peer = null;
+    this.socket = null;
     this.handshakeMeta = null;
+    if (peer) {
+      peer.dispose();
+    }
+    if (socket) {
+      socket.destroy();
+      socket.unref?.();
+    }
   }
 
   private clearReconnectTimer(): void {
@@ -554,6 +557,7 @@ export class Hq2Client {
         if (this.closedByUser) {
           peer.dispose();
           socket.destroy();
+          socket.unref?.();
           return;
         }
         const wasReconnect = this.hasConnectedOnce;
@@ -570,6 +574,10 @@ export class Hq2Client {
             this.socket = null;
             this.handshakeMeta = null;
           }
+          if (!socket.destroyed) {
+            socket.destroy();
+          }
+          socket.unref?.();
           if (!this.closedByUser && this.autoReconnect && this.eventListeners.size > 0) {
             this.scheduleReconnect();
           }
@@ -581,6 +589,7 @@ export class Hq2Client {
       } catch (err) {
         peer.dispose();
         socket.destroy();
+        socket.unref?.();
         throw err;
       }
     })();

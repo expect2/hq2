@@ -2377,4 +2377,55 @@ describe("Onboarding Batch D (R3, R4, R6)", () => {
     expect(tui.lastFrame()).not.toContain("different builds");
     expect(tui.lastFrame()).not.toContain("hq2 was upgraded to new-build-r13");
   });
+
+  it("R13 close() destroys the underlying Unix socket so one-shot CLI commands exit cleanly instead of hanging", async () => {
+    const hq2Home = makeTempDir("hq2-r13-close-exit-");
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      buildId: "close-exit-build",
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+    });
+    cleanups.push(() => daemon.shutdown());
+    await daemon.start({ listenSocket: true });
+
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HQ2_HOME: hq2Home,
+      HQ2_SOCKET: daemon.socketPath,
+    };
+    delete childEnv.HQ2_PREVIEW;
+
+    const res = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>(
+      (resolveExit) => {
+        const child = spawn(
+          process.execPath,
+          ["run", resolve("src/cli/index.ts"), "ls"],
+          { env: childEnv, stdio: ["ignore", "pipe", "pipe"] },
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (c) => {
+          stdout += String(c);
+        });
+        child.stderr.on("data", (c) => {
+          stderr += String(c);
+        });
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+        }, 5_000);
+        child.on("close", (code, signal) => {
+          clearTimeout(timer);
+          resolveExit({ code, signal, stdout, stderr });
+        });
+      },
+    );
+
+    expect(res.signal).toBeNull();
+    expect(res.code).toBe(0);
+  });
 });
