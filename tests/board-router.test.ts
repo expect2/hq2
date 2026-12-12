@@ -1,12 +1,25 @@
-import { describe, expect, it } from "vitest";
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { afterEach, describe, expect, it } from "vitest";
+import { formatBoardWakeSuppressionWarning } from "../src/cli/index.js";
 import { DirectBoardHttpClient } from "../src/daemon/board-http.js";
 import {
   BoardRouter,
   extractMentions,
   formatWakeupPrompt,
   resolveBoardTarget,
+  type SuppressedWakeup,
 } from "../src/daemon/board-router.js";
+import { Hq2Daemon } from "../src/daemon/index.js";
+import type { SpawnProcessFn } from "../src/daemon/protocol-runner.js";
+import type { TmuxController } from "../src/daemon/tmux.js";
+import { getDaemonLogPath } from "../src/shared/logger.js";
 import type { AgentSession, BoardMessage, Team } from "../src/shared/protocol.js";
+import { formatDeliveryStatusToast } from "../src/tui/redesign/model.js";
 
 function makeSession(overrides: Partial<AgentSession>): AgentSession {
   return {
@@ -1218,5 +1231,655 @@ describe("Vercel Board resolution, wakeup triggers & anti-loop circuit breaker",
       expect(mixedThread?.root.by?.handle).toBe(accountId);
       expect(mixedThread?.root.by?.name).toBe(source === "principal" ? "reader-one" : "Reader One");
     }
+  });
+});
+
+class AutoAckProtocolChild extends EventEmitter {
+  readonly stdin = new PassThrough();
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+  exitCode: number | null = null;
+  killed = false;
+  readonly receivedMessages: string[] = [];
+
+  constructor() {
+    super();
+    let buf = "";
+    this.stdin.on("data", (chunk: Buffer) => {
+      buf += chunk.toString();
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const parsed = JSON.parse(line) as { message?: { content?: string } };
+          if (parsed.message?.content) {
+            this.receivedMessages.push(parsed.message.content);
+          }
+        } catch {
+          // ignore
+        }
+        queueMicrotask(() => {
+          this.stdout.write(
+            `${JSON.stringify({
+              type: "result",
+              subtype: "success",
+              session_id: "claude-sid-chatter",
+              result: "ack",
+            })}\n`,
+          );
+        });
+      }
+    });
+  }
+
+  kill(): boolean {
+    this.killed = true;
+    this.exitCode = 0;
+    this.emit("close", 0, null);
+    return true;
+  }
+}
+
+function makeFakeTmux(hq2Home: string): TmuxController {
+  return {
+    ensureConfig: () => join(hq2Home, "tmux.conf"),
+    listSessions: async () => [],
+    hasSession: async () => false,
+    createSession: async () => {},
+    killSession: async () => {},
+    capturePane: async () => "",
+    sendText: async () => {},
+    sendKey: async () => {},
+    setWaitingBanner: async () => {},
+    setSessionOption: async () => {},
+    setSessionEnv: async () => {},
+    getPaneCurrentPath: async () => null,
+  } as unknown as TmuxController;
+}
+
+describe("Per-message chatter breaker, resets on progress & structured board.wake logging", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+  afterEach(async () => {
+    for (const fn of cleanups.splice(0).reverse()) {
+      await fn();
+    }
+  });
+
+  function createChatterDaemonHarness(options?: { chatterMaxWakeups?: number; chatterWindowMs?: number }) {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-chatter-wake-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    const threadChannels = new Map<string, string>();
+    const pollQueue: BoardMessage[] = [];
+    let msgSeq = 1;
+
+    const boardRouter = new BoardRouter({
+      boardConfig: { scope: "acme", name: "hq2" },
+      chatterMaxWakeups: options?.chatterMaxWakeups ?? 8,
+      chatterWindowMs: options?.chatterWindowMs ?? 5 * 60_000,
+      runner: async (_cmd, args) => {
+        const sub = args[1];
+        if (sub === "post") {
+          const channel = args[2]!;
+          const text = args[3]!;
+          const asIdx = args.indexOf("--as");
+          const asProfile = asIdx >= 0 ? args[asIdx + 1] : undefined;
+          const id = `msg_post_${msgSeq++}`;
+          threadChannels.set(id, channel);
+          return {
+            stdout: JSON.stringify({
+              id,
+              channel,
+              text,
+              createdAt: new Date().toISOString(),
+              by: asProfile ? { profile: asProfile } : { handle: "operator" },
+            }),
+            stderr: "",
+          };
+        }
+        if (sub === "reply") {
+          const threadId = args[2]!;
+          const text = args[3]!;
+          const asIdx = args.indexOf("--as");
+          const asProfile = asIdx >= 0 ? args[asIdx + 1] : undefined;
+          const channel = threadChannels.get(threadId) ?? "hq/improve";
+          const id = `msg_reply_${msgSeq++}`;
+          return {
+            stdout: JSON.stringify({
+              id,
+              channel,
+              threadId,
+              parentId: threadId,
+              text,
+              createdAt: new Date().toISOString(),
+              by: asProfile ? { profile: asProfile } : { handle: "operator" },
+            }),
+            stderr: "",
+          };
+        }
+        if (sub === "read") {
+          const targetArg = args[2];
+          if (targetArg && !targetArg.startsWith("-") && threadChannels.has(targetArg)) {
+            const ch = threadChannels.get(targetArg)!;
+            return {
+              stdout: JSON.stringify({
+                message: {
+                  id: targetArg,
+                  channel: ch,
+                  text: "Root thread",
+                  re: null,
+                  replyTo: null,
+                  labels: {},
+                  by: { actor: "operator", profile: null },
+                  author: { handle: "operator", name: "operator" },
+                  createdAt: new Date().toISOString(),
+                },
+                replies: [],
+                cursor: "cur_thread",
+              }),
+              stderr: "",
+            };
+          }
+          const batch = pollQueue.splice(0);
+          return {
+            stdout: JSON.stringify({
+              messages: batch.map((m) => ({
+                id: m.id,
+                channel: m.channel,
+                re: m.threadId ?? m.parentId ?? null,
+                text: m.text,
+                createdAt: m.createdAt,
+                by: m.by?.profile
+                  ? { actor: `u+${m.by.profile}`, profile: m.by.profile }
+                  : { actor: m.by?.handle ?? "operator", profile: null },
+                author: m.by?.profile
+                  ? { handle: `operator/${m.by.profile}`, name: m.by.profile }
+                  : { handle: m.by?.handle ?? "operator", name: m.by?.name ?? "operator" },
+              })),
+              cursor: batch.at(-1)?.id ?? "cur_seed",
+            }),
+            stderr: "",
+          };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    const childrenBySession = new Map<string, AutoAckProtocolChild>();
+    const protocolSpawner: SpawnProcessFn = (_cmd, _args, spawnOpts) => {
+      const sid = spawnOpts.env?.HQ2_SESSION_ID ?? `anon_${childrenBySession.size}`;
+      const child = new AutoAckProtocolChild();
+      childrenBySession.set(sid, child);
+      return child as unknown as ChildProcess;
+    };
+
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(hq2Home),
+      boardRouter,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      spawnProtocolProcess: protocolSpawner,
+    });
+    cleanups.push(async () => {
+      await daemon.shutdown({ stopSessions: true }).catch(() => {});
+    });
+
+    return { hq2Home, daemon, boardRouter, threadChannels, pollQueue, childrenBySession };
+  }
+
+  it("counts 4-agent multi-mention handoffs per message (not per recipient): 4 x 3 recipients = 12 wakeups with default limit 8 -> zero drops", () => {
+    const team: Team = {
+      id: "t-improve",
+      name: "hq2-improve",
+      templateName: "jam",
+      boardChannel: "hq/hq2-improve",
+      createdAt: "2026-12-12T09:00:00Z",
+    };
+    const neon = makeSession({ id: "s-neon", name: "neon", teamId: team.id, boardProfile: "hq2-improve-neon" });
+    const fable = makeSession({ id: "s-fable", name: "fable", teamId: team.id, boardProfile: "hq2-improve-fable" });
+    const astra = makeSession({ id: "s-astra", name: "astra", teamId: team.id, boardProfile: "hq2-improve-astra" });
+    const nova = makeSession({ id: "s-nova", name: "nova", teamId: team.id, boardProfile: "hq2-improve-nova" });
+    const sessions = [neon, fable, astra, nova];
+
+    // Default chatterMaxWakeups=8, chatterWindowMs=5m
+    const router = new BoardRouter();
+    const now = 10_000_000;
+    const handoffs: BoardMessage[] = [
+      {
+        id: "msg_50",
+        channel: "hq/hq2-improve",
+        threadId: "th_batch_b",
+        text: "Batch B kickoff @fable @astra @nova",
+        createdAt: new Date(now).toISOString(),
+        by: { profile: "hq2-improve-neon" },
+      },
+      {
+        id: "msg_51",
+        channel: "hq/hq2-improve",
+        threadId: "th_batch_b",
+        text: "Spec drafted @neon @astra @nova",
+        createdAt: new Date(now + 10_000).toISOString(),
+        by: { profile: "hq2-improve-fable" },
+      },
+      {
+        id: "msg_52",
+        channel: "hq/hq2-improve",
+        threadId: "th_batch_b",
+        text: "Implementation pushed @neon @fable @nova",
+        createdAt: new Date(now + 20_000).toISOString(),
+        by: { profile: "hq2-improve-astra" },
+      },
+      {
+        id: "msg_54",
+        channel: "hq/hq2-improve",
+        threadId: "th_batch_b",
+        text: "Review sign-off @neon @fable @astra",
+        createdAt: new Date(now + 30_000).toISOString(),
+        by: { profile: "hq2-improve-nova" },
+      },
+    ];
+
+    const res = router.evaluateWakeupsDetailed(handoffs, sessions, [team], now + 30_000);
+    expect(res.wakeups).toHaveLength(12);
+    expect(res.suppressed).toEqual([]);
+    expect(router.isChannelChatterTripped("hq/hq2-improve", now + 30_000)).toBe(false);
+  });
+
+  it("trips chatter_limit on 9th back-to-back agent message in 5m, emits suppressedSessionIds + reason, and logs structured WARN in hq2d.log", async () => {
+    const { hq2Home, daemon, boardRouter, threadChannels, pollQueue } = createChatterDaemonHarness();
+    await daemon.start({ listenSocket: false });
+
+    const { team } = await daemon.createTeam({ name: "improve", cwd: hq2Home, slots: [] });
+    const neon = await daemon.createSession({
+      name: "neon",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-neon",
+    });
+    const fable = await daemon.createSession({
+      name: "fable",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-fable",
+    });
+    const astra = await daemon.createSession({
+      name: "astra",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-astra",
+    });
+
+    const threadId = "msg_loop_root";
+    threadChannels.set(threadId, team.boardChannel);
+    boardRouter.setCursor("cur_seed");
+    boardRouter.seedSeenMessageIds(["cur_seed"]);
+
+    const now = Date.now();
+    // 9 rapid back-to-back agent messages in the same 5m window (default chatterMaxWakeups = 8)
+    for (let i = 1; i <= 9; i++) {
+      const fromAstra = i % 2 === 1;
+      pollQueue.push({
+        id: `msg_loop_${i}`,
+        channel: team.boardChannel,
+        threadId,
+        text: fromAstra
+          ? `@neon @fable secret-body-should-never-log ping ${i}`
+          : `@astra secret-body-should-never-log pong ${i}`,
+        createdAt: new Date(now + i * 1_000).toISOString(),
+        by: { profile: fromAstra ? astra.boardProfile : neon.boardProfile },
+      });
+    }
+
+    const pollRes = await daemon.pollBoardOnce(now + 10_000);
+    // Messages 1..8 produce wakeups (4 messages * 2 + 4 messages * 1 = 12 wakeups); message 9 is suppressed!
+    expect(pollRes.wakeups).toHaveLength(12);
+    expect(pollRes.suppressed).toHaveLength(1);
+    expect(pollRes.suppressed![0]).toMatchObject({
+      messageId: "msg_loop_9",
+      threadId,
+      channel: team.boardChannel,
+      author: astra.boardProfile,
+      sessionIds: expect.arrayContaining([neon.id, fable.id]),
+      reason: "chatter_limit",
+    });
+    expect(pollRes.suppressed![0]!.sessionIds).toHaveLength(2);
+
+    const logContent = readFileSync(getDaemonLogPath(hq2Home), "utf8");
+    // Structured INFO line for normal wakeups and WARN line for the 9th suppressed message
+    expect(logContent).toContain("[INFO] [board.wake]");
+    expect(logContent).toContain("msgId=msg_loop_1");
+    expect(logContent).toContain("[WARN] [board.wake]");
+    expect(logContent).toContain("msgId=msg_loop_9");
+    expect(logContent).toContain(`threadId=${threadId}`);
+    expect(logContent).toContain(`channel=${team.boardChannel}`);
+    expect(logContent).toContain(`author=${astra.boardProfile}`);
+    expect(logContent).toContain("wakeCount=0");
+    expect(logContent).toContain("suppressed=2");
+    expect(logContent).toContain("reason=chatter_limit");
+    // Never leak message bodies into hq2d.log!
+    expect(logContent).not.toContain("secret-body-should-never-log");
+  });
+
+  it("resets channel chatter counter on authorized human reply, artifact publish/revise, Living Page commit, and helper pass completion", async () => {
+    const { hq2Home, daemon, boardRouter, threadChannels, pollQueue } = createChatterDaemonHarness({
+      chatterMaxWakeups: 2,
+      chatterWindowMs: 5 * 60_000,
+    });
+    await daemon.start({ listenSocket: false });
+
+    const { team } = await daemon.createTeam({ name: "improve", cwd: hq2Home, slots: [] });
+    const neon = await daemon.createSession({
+      name: "neon",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-neon",
+    });
+    const fable = await daemon.createSession({
+      name: "fable",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-fable",
+    });
+    const threadId = "msg_reset_root";
+    threadChannels.set(threadId, team.boardChannel);
+    boardRouter.setCursor("cur_seed");
+    boardRouter.seedSeenMessageIds(["cur_seed"]);
+
+    const tripChatter = async (tag: string) => {
+      const r1 = await daemon.replyBoardThread(threadId, `@fable ${tag} 1`, { asProfile: neon.boardProfile });
+      expect(r1?.hq2Delivery?.suppressedSessionIds).toBeUndefined();
+      const r2 = await daemon.replyBoardThread(threadId, `@neon ${tag} 2`, { asProfile: fable.boardProfile });
+      expect(r2?.hq2Delivery?.suppressedSessionIds).toBeUndefined();
+      expect(boardRouter.isChannelChatterTripped(team.boardChannel)).toBe(true);
+    };
+
+    // (a) Direct human reply resets channel chatter so next agent handoff wakes immediately
+    await tripChatter("before-human");
+    await daemon.replyBoardThread(threadId, "Looks good, keep going");
+    expect(boardRouter.isChannelChatterTripped(team.boardChannel)).toBe(false);
+    const afterHuman = await daemon.replyBoardThread(threadId, "@fable continuing after human", {
+      asProfile: neon.boardProfile,
+    });
+    expect(afterHuman?.hq2Delivery?.suppressedSessionIds).toBeUndefined();
+    expect(
+      (afterHuman?.hq2Delivery?.deliveredSessionIds.length ?? 0) +
+        (afterHuman?.hq2Delivery?.queuedSessionIds.length ?? 0),
+    ).toBeGreaterThan(0);
+
+    // (a2) Polled authorized human reply also resets channel chatter
+    boardRouter.resetChannelChatter(team.boardChannel);
+    await tripChatter("before-poll-human");
+    pollQueue.push({
+      id: "msg_poll_human_1",
+      channel: team.boardChannel,
+      threadId,
+      text: "Human poll reply",
+      createdAt: new Date().toISOString(),
+      by: { handle: "operator" },
+    });
+    await daemon.pollBoardOnce(Date.now());
+    expect(boardRouter.isChannelChatterTripped(team.boardChannel)).toBe(false);
+
+    // (b) Publishing/revising an artifact in the channel resets channel chatter
+    await tripChatter("before-artifact");
+    const pub = await daemon.publishArtifact({
+      callerSessionId: neon.id,
+      author: neon.boardProfile!,
+      conversationId: `team:${team.id}`,
+      channel: team.boardChannel,
+      threadId,
+      title: "Fix summary",
+      summary: "Per-message chatter accounting",
+      texts: [{ name: "notes.md", content: "# Notes\nClean fix" }],
+    });
+    expect(pub.artifact.ref).toBeTruthy();
+    expect(boardRouter.isChannelChatterTripped(team.boardChannel)).toBe(false);
+
+    // (c) Living Page commit in a thread in the channel resets channel chatter
+    await tripChatter("before-page-commit");
+    const pageReceipt = await daemon.pageStore.pageApply(
+      {
+        actorId: neon.boardProfile!,
+        kind: "agent",
+        handle: neon.boardProfile!,
+        displayName: neon.name,
+      },
+      {
+        threadBinding: {
+          workspaceId: "default",
+          source: team.boardChannel,
+          threadId,
+          teamId: team.id,
+        },
+        opId: "op_reset_chatter_1",
+        ops: [{ op: "propose_block", key: "k1", block: { type: "paragraph", text: "Updated plan" } }],
+      },
+    );
+    expect(pageReceipt.ok).toBe(true);
+    expect(boardRouter.isChannelChatterTripped(team.boardChannel)).toBe(false);
+
+    // (e) Unauthorized external human reply does NOT reset channel chatter
+    await tripChatter("before-unauth-human");
+    const unauthRes = boardRouter.evaluateWakeupsDetailed(
+      [
+        {
+          id: "msg_unauth_ext_1",
+          channel: team.boardChannel,
+          threadId,
+          text: "@fable external stranger message",
+          createdAt: new Date().toISOString(),
+          by: { handle: "stranger-external", actor: "slack:U_STRANGER" },
+        },
+      ],
+      daemon.getSnapshot().sessions,
+      daemon.getSnapshot().teams,
+      Date.now(),
+      {
+        groups: [],
+        removedGroupChannels: [],
+        pointPersonByConversation: {},
+        removedThreadGuests: {},
+        authorizedHumanIds: new Set(["operator"]),
+        requireAuthorizedHuman: true,
+      },
+    );
+    expect(unauthRes.wakeups).toHaveLength(0);
+    expect(boardRouter.isChannelChatterTripped(team.boardChannel)).toBe(true);
+    boardRouter.resetChannelChatter(team.boardChannel);
+
+    // (d) Ephemeral helper completing a pass for a thread in the channel resets channel chatter
+    await tripChatter("before-helper-pass");
+    const fakeHelper: AgentSession = {
+      id: "work-helper-1",
+      name: "w123456",
+      kind: "work",
+      teamId: team.id,
+      host: "local",
+      harness: "claude",
+      settings: {},
+      cwd: hq2Home,
+      tmuxSession: "hq2-work-1",
+      desiredState: "running",
+      status: "working",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: new Date().toISOString(),
+      lastActivityAt: new Date().toISOString(),
+      work: {
+        workId: "w123456",
+        ownerSessionId: neon.id,
+        ownerName: neon.name,
+        threadId,
+        channel: team.boardChannel,
+        title: "Investigate chatter",
+        brief: "Fix chatter",
+        worktreePath: hq2Home,
+        branch: "hq2-work/w123456",
+        baseRef: "main",
+        state: "running",
+        subagentsAllowed: true,
+        passSeq: 1,
+        activePass: {
+          passSeq: 1,
+          requesterSessionId: neon.id,
+          requesterKind: "agent",
+          requesterName: neon.name,
+          issueThreadId: threadId,
+          acceptedAt: new Date().toISOString(),
+        },
+      },
+    };
+    await (
+      daemon as unknown as {
+        handleWorkTurnCompleted(s: AgentSession, info?: { succeeded?: boolean }): Promise<void>;
+      }
+    ).handleWorkTurnCompleted(fakeHelper, { succeeded: true });
+    expect(boardRouter.isChannelChatterTripped(team.boardChannel)).toBe(false);
+  });
+
+  it("surfaces suppressedSessionIds & suppressedReason on replyBoardThread hq2Delivery, CLI warning formatter, TUI toast, and onWakeupSuppressed callback", async () => {
+    const { hq2Home, daemon, threadChannels } = createChatterDaemonHarness({
+      chatterMaxWakeups: 1,
+      chatterWindowMs: 5 * 60_000,
+    });
+    await daemon.start({ listenSocket: false });
+
+    const { team } = await daemon.createTeam({ name: "improve", cwd: hq2Home, slots: [] });
+    const neon = await daemon.createSession({
+      name: "neon",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-neon",
+    });
+    const fable = await daemon.createSession({
+      name: "fable",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-fable",
+    });
+    const astra = await daemon.createSession({
+      name: "astra",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-astra",
+    });
+
+    const threadId = "msg_cli_suppressed_root";
+    threadChannels.set(threadId, team.boardChannel);
+
+    // 1st agent reply consumes the single chatter slot (max=1)
+    const first = await daemon.replyBoardThread(threadId, "@fable first handoff", {
+      asProfile: neon.boardProfile,
+    });
+    expect(first?.hq2Delivery?.suppressedSessionIds).toBeUndefined();
+
+    // 2nd agent reply mentioning @neon and @fable is suppressed by chatter_limit -> NEVER silent!
+    const second = await daemon.replyBoardThread(threadId, "@neon @fable second handoff", {
+      asProfile: astra.boardProfile,
+    });
+    expect(second?.hq2Delivery?.suppressedReason).toBe("chatter_limit");
+    expect(second?.hq2Delivery?.suppressedSessionIds).toEqual(
+      expect.arrayContaining([neon.id, fable.id]),
+    );
+    expect(second?.hq2Delivery?.suppressedSessionIds).toHaveLength(2);
+
+    // CLI warning helper formats clear non-silent warning with teammate profiles
+    const sessions = daemon.getSnapshot().sessions;
+    const cliWarn = formatBoardWakeSuppressionWarning(second, sessions);
+    expect(cliWarn).toContain("chatter_limit");
+    expect(cliWarn).toContain("@improve-neon");
+    expect(cliWarn).toContain("@improve-fable");
+
+    // MCP board_reply also includes a clear warning + suppressedSessionIds when chatter-suppressed
+    const mcpResult = await (
+      daemon as unknown as {
+        mcpServer: {
+          executeTool(
+            toolName: string,
+            args: Record<string, unknown>,
+            session: AgentSession,
+          ): Promise<{ text: string; isError?: boolean }>;
+        };
+      }
+    ).mcpServer.executeTool(
+      "board_reply",
+      { threadId, text: "@neon @fable mcp handoff while tripped" },
+      astra,
+    );
+    const mcpPayload = JSON.parse(mcpResult.text) as BoardMessage & { warning?: string };
+    expect(mcpPayload.hq2Delivery?.suppressedReason).toBe("chatter_limit");
+    expect(mcpPayload.hq2Delivery?.suppressedSessionIds).toEqual(
+      expect.arrayContaining([neon.id, fable.id]),
+    );
+    expect(mcpPayload.warning).toContain("chatter_limit");
+    expect(mcpPayload.warning).toContain("@improve-neon");
+    expect(mcpPayload.warning).toContain("@improve-fable");
+
+    // TUI delivery toast also reflects suppression honestly
+    const toast = formatDeliveryStatusToast(second?.hq2Delivery, sessions);
+    expect(toast).toContain("chatter_limit");
+    expect(toast).toContain("neon");
+    expect(toast).toContain("fable");
+
+    // Daemon log records structured WARN for immediate dispatch suppression too
+    const logContent = readFileSync(getDaemonLogPath(hq2Home), "utf8");
+    expect(logContent).toContain("[WARN] [board.wake]");
+    expect(logContent).toContain("source=immediate");
+    expect(logContent).toContain("suppressed=2");
+    expect(logContent).toContain("reason=chatter_limit");
+
+    // Direct onWakeupSuppressed callback fires on BoardRouter.evaluateWakeups
+    const suppressedEvents: SuppressedWakeup[] = [];
+    const callbackRouter = new BoardRouter({ chatterMaxWakeups: 1, chatterWindowMs: 60_000 });
+    const now = 20_000_000;
+    callbackRouter.evaluateWakeups(
+      [
+        {
+          id: "cb_1",
+          channel: team.boardChannel,
+          threadId,
+          text: "@fable msg 1",
+          createdAt: new Date(now).toISOString(),
+          by: { profile: neon.boardProfile },
+        },
+        {
+          id: "cb_2",
+          channel: team.boardChannel,
+          threadId,
+          text: "@neon @fable msg 2",
+          createdAt: new Date(now + 1000).toISOString(),
+          by: { profile: astra.boardProfile },
+        },
+      ],
+      sessions,
+      [team],
+      now + 1000,
+      {
+        groups: [],
+        removedGroupChannels: [],
+        pointPersonByConversation: {},
+        removedThreadGuests: {},
+        onWakeupSuppressed: (s) => suppressedEvents.push(s),
+      },
+    );
+    expect(suppressedEvents).toHaveLength(1);
+    expect(suppressedEvents[0]).toMatchObject({
+      messageId: "cb_2",
+      reason: "chatter_limit",
+      sessionIds: expect.arrayContaining([neon.id, fable.id]),
+    });
   });
 });

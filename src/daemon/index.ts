@@ -171,6 +171,8 @@ import {
   normalizeChannel,
   normalizeHumanIdentity,
   stripQuotedAndCodeMentions,
+  type SuppressedWakeup,
+  type WakeupSuppressionReason,
   type WorkspaceRoutingContext,
 } from "./board-router.js";
 import {
@@ -480,6 +482,7 @@ export class Hq2Daemon {
 
   private embeddedPageServer: PageAuthorityServer | null = null;
   private unsubPageDispatchIntents: (() => void) | null = null;
+  private unsubPageEvents: (() => void) | null = null;
   private externalPageEventsAbort: AbortController | null = null;
   private externalPageEventsKey: string | null = null;
   private externalPageEventsRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -837,8 +840,22 @@ export class Hq2Daemon {
     this.unsubPageDispatchIntents = this.pageStore.onDispatchIntents((intents) => {
       void this.pageAskBridge.handleDispatchIntents(intents).catch(() => {});
     });
+    this.unsubPageEvents = this.pageStore.onPageEvent((pageId, event) => {
+      if (
+        event.type === "page.applied" ||
+        event.type === "content.updated" ||
+        event.type === "yjs.updated" ||
+        event.type === "table.patched" ||
+        event.type === "proposal.decided" ||
+        event.type === "comment.updated" ||
+        event.type === "page.materialized"
+      ) {
+        this.resetChannelChatterForPageCommit({ pageId });
+      }
+    });
     this.mcpServer = new Hq2McpServer({
       getLocalSession: (sessionId) => this.state.sessions.find((s) => s.id === sessionId),
+      getSessionById: (sessionId) => this.getMergedSessions().find((s) => s.id === sessionId),
       isSessionTeleportFenced: (sessionId) => {
         const s = this.state.sessions.find((x) => x.id === sessionId);
         return !s || this.isSessionTeleportFenced(s);
@@ -929,6 +946,9 @@ export class Hq2Daemon {
           resolvedParams as unknown as Record<string, unknown>,
           () => this.pageStore.pageApply(actor, resolvedParams),
         );
+        if (receipt.ok && !receipt.deduplicated) {
+          this.resetChannelChatterForPageCommit(target, receipt);
+        }
         if (receipt.dispatchIntents.length > 0) {
           void this.pageAskBridge.handleDispatchIntents(receipt.dispatchIntents).catch(() => {});
         }
@@ -957,6 +977,9 @@ export class Hq2Daemon {
           resolvedParams as unknown as Record<string, unknown>,
           () => runPageCodeMode(this.pageStore, actor, resolvedParams),
         );
+        if (runRes.ok && runRes.applyReceipt?.ok && !runRes.applyReceipt.deduplicated) {
+          this.resetChannelChatterForPageCommit(target, runRes.applyReceipt);
+        }
         if (runRes.applyReceipt?.dispatchIntents?.length) {
           void this.pageAskBridge
             .handleDispatchIntents(runRes.applyReceipt.dispatchIntents)
@@ -3049,6 +3072,8 @@ export class Hq2Daemon {
     await runStep("mcpServer.close", () => this.mcpServer.close());
     this.unsubPageDispatchIntents?.();
     this.unsubPageDispatchIntents = null;
+    this.unsubPageEvents?.();
+    this.unsubPageEvents = null;
     this.pageAskBridge.dispose();
     this.clearExternalPageEventsRetryTimer();
     this.externalPageEventsAbort?.abort();
@@ -5147,6 +5172,8 @@ export class Hq2Daemon {
         throw new Error(`Helper thread "${rootThreadId ?? ""}" not found.`);
       }
       const helperChannel = foundThread.thread.root.channel || helperChannelForTeam(team);
+      this.resetChannelChatterForChannel(helperChannel);
+      this.resetChannelChatterForChannel(team.boardChannel);
       const msg = this.workspaceStore.appendLocalMessage(convId, {
         channel: helperChannel,
         threadId: rootThreadId,
@@ -5268,6 +5295,7 @@ export class Hq2Daemon {
       by: { name: "you" },
       ...(isRoleDeliveryPost ? { roleDelivery: { conversationId: convId, channel } } : {}),
     });
+    this.resetChannelChatterForChannel(channel);
 
     const rootThreadId = params.threadId ?? msg.id;
     const rootMsg =
@@ -5914,6 +5942,9 @@ export class Hq2Daemon {
     }
 
     await this.artifactServer.ensureStarted();
+    if (!res.deduplicated) {
+      this.resetChannelChatterForChannel(res.artifact.channel || channel);
+    }
     const url =
       this.artifactServer.getArtifactUrl(res.artifact.ref, res.revision.number) ?? "";
     void this.ide2Bridge.notifyRevisionPublished(res.artifact.ref, res.revision.number);
@@ -9784,6 +9815,7 @@ export class Hq2Daemon {
     messages: BoardMessage[];
     candidateMessages?: BoardMessage[];
     wakeups: Array<{ sessionId: string; event: WakeupEvent }>;
+    suppressed?: SuppressedWakeup[];
     cursor?: string;
     lastMessageAt?: string;
   }): Promise<void> {
@@ -9815,6 +9847,20 @@ export class Hq2Daemon {
     if (stateDirty) {
       this.saveState();
     }
+    const pollRoutingCtx = this.buildWorkspaceRoutingContext();
+    for (const msg of res.candidateMessages ?? res.messages) {
+      const isExternalPerson = isExternalSyncedHumanMessage(msg);
+      const authorProfile = isExternalPerson ? undefined : msg.by?.profile?.trim().toLowerCase();
+      if (
+        !authorProfile &&
+        isAuthorizedHumanMessage(msg, pollRoutingCtx.authorizedHumanIds, {
+          requirePairedMatch: pollRoutingCtx.requireAuthorizedHuman,
+          trustedSyncPrincipals: pollRoutingCtx.trustedSyncPrincipals,
+        })
+      ) {
+        this.resetChannelChatterForChannel(msg.channel);
+      }
+    }
     for (const msg of res.messages) {
       const tid = msg.threadId ?? msg.parentId ?? msg.id;
       if (tid !== msg.id && msg.by?.profile && this.pendingThreadReplyAnalytics.has(tid)) {
@@ -9840,7 +9886,87 @@ export class Hq2Daemon {
     if (res.candidateMessages?.length) {
       await this.handleHelperThreadMessages(res.candidateMessages).catch(() => {});
     }
-    await this.dispatchBoardWakeupBatch(res.wakeups);
+    const perMessage = new Map<
+      string,
+      {
+        msgId: string;
+        threadId: string;
+        channel: string;
+        author: string;
+        wakeCount: number;
+        delivered: number;
+        steered: number;
+        queued: number;
+        suppressedSessionIds: string[];
+        suppressedReason?: WakeupSuppressionReason;
+      }
+    >();
+    const ensureEntry = (meta: {
+      msgId: string;
+      threadId: string;
+      channel: string;
+      author: string;
+    }) => {
+      const key = meta.msgId || `${meta.threadId}:${meta.channel}:${meta.author}`;
+      let entry = perMessage.get(key);
+      if (!entry) {
+        entry = {
+          ...meta,
+          wakeCount: 0,
+          delivered: 0,
+          steered: 0,
+          queued: 0,
+          suppressedSessionIds: [],
+        };
+        perMessage.set(key, entry);
+      }
+      return entry;
+    };
+    for (const w of res.wakeups) {
+      const entry = ensureEntry({
+        msgId: w.event.messageId ?? w.event.threadId,
+        threadId: w.event.threadId,
+        channel: w.event.channel,
+        author: w.event.author ?? "unknown",
+      });
+      entry.wakeCount += 1;
+    }
+    for (const sup of res.suppressed ?? []) {
+      const entry = ensureEntry({
+        msgId: sup.messageId,
+        threadId: sup.threadId,
+        channel: sup.channel,
+        author: sup.author,
+      });
+      for (const sid of sup.sessionIds) {
+        if (!entry.suppressedSessionIds.includes(sid)) {
+          entry.suppressedSessionIds.push(sid);
+        }
+      }
+      entry.suppressedReason = sup.reason;
+    }
+    await this.dispatchBoardWakeupBatch(res.wakeups, (w, outcome) => {
+      const entry = ensureEntry({
+        msgId: w.event.messageId ?? w.event.threadId,
+        threadId: w.event.threadId,
+        channel: w.event.channel,
+        author: w.event.author ?? "unknown",
+      });
+      if (outcome === "steered") {
+        entry.steered += 1;
+        entry.delivered += 1;
+      } else if (outcome === "delivered") {
+        entry.delivered += 1;
+      } else if (outcome === "queued") {
+        entry.queued += 1;
+      }
+    });
+    for (const entry of perMessage.values()) {
+      this.logBoardWakeDecision({
+        source: "poll",
+        ...entry,
+      });
+    }
   }
 
   /** Executes a single deterministic Board poll cycle and dispatches wakeups + helper thread replies. */
@@ -11063,6 +11189,20 @@ export class Hq2Daemon {
         passRecord.issueNoteLine = issueLine;
       }
       this.saveState();
+
+      // Completing a real helper work pass resets the channel's anti-loop chatter counter.
+      if (statusWord === "completed") {
+        const issueChannel =
+          work.channel ||
+          this.resolveChannelForThread(boundIssueThreadId) ||
+          (workSession.teamId
+            ? this.getMergedTeams().find((t) => t.id === workSession.teamId)?.boardChannel
+            : undefined);
+        this.resetChannelChatterForChannel(issueChannel);
+        if (work.helperChannel && work.helperChannel !== issueChannel) {
+          this.resetChannelChatterForChannel(work.helperChannel);
+        }
+      }
 
       // 1. Post the pass report into the helper's dedicated thread (at most once per pass).
       if (work.helperThreadId && !passRecord.resultPostedAt) {
@@ -15915,6 +16055,9 @@ export class Hq2Daemon {
           : { name: "you" },
         sessionId: authorSession?.id,
       });
+      if (!cleanProfile) {
+        this.resetChannelChatterForChannel(msg.channel);
+      }
       const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
       await this.handleSingleHelperThreadMessage(msg);
       this.recordThreadDeliveryAnalytics(threadId, hq2Delivery, {
@@ -15947,9 +16090,12 @@ export class Hq2Daemon {
       idempotencyKey: options?.idempotencyKey,
     });
     if (msg) {
+      const cleanProfile = options?.asProfile?.trim().replace(/^@/, "");
+      if (!cleanProfile) {
+        this.resetChannelChatterForChannel(msg.channel || this.resolveChannelForThread(threadId));
+      }
       const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
       await this.handleSingleHelperThreadMessage(msg);
-      const cleanProfile = options?.asProfile?.trim().replace(/^@/, "");
       const authorSession = cleanProfile
         ? this.getMergedSessions().find(
             (s) => s.boardProfile?.toLowerCase() === cleanProfile.toLowerCase(),
@@ -16030,8 +16176,11 @@ export class Hq2Daemon {
       idempotencyKey: options?.idempotencyKey,
     });
     if (msg) {
-      const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
       const cleanProfile = options?.asProfile?.trim().replace(/^@/, "");
+      if (!cleanProfile) {
+        this.resetChannelChatterForChannel(msg.channel || channel);
+      }
+      const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
       const authorSession = cleanProfile
         ? this.getMergedSessions().find(
             (s) => s.boardProfile?.toLowerCase() === cleanProfile.toLowerCase(),
@@ -16068,6 +16217,94 @@ export class Hq2Daemon {
     ]);
   }
 
+  private resetChannelChatterForChannel(channel: string | undefined): void {
+    const clean = channel?.trim();
+    if (!clean) return;
+    this.boardRouter.resetChannelChatter(clean);
+  }
+
+  private resolveChannelForThread(
+    threadId: string | undefined,
+    fallbackChannel?: string,
+  ): string | undefined {
+    const direct = fallbackChannel?.trim();
+    if (direct) return direct;
+    const tid = threadId?.trim();
+    if (!tid) return undefined;
+    if (tid.startsWith("local_")) {
+      const found = this.workspaceStore.findLocalThread(tid);
+      if (found) return found.thread.root.channel || found.conversationId;
+    }
+    const cached = this.boardRouter.getCachedMessage?.(tid)?.channel;
+    if (cached) return cached;
+    return undefined;
+  }
+
+  private resetChannelChatterForPageCommit(
+    target: { pageId?: string; threadBinding?: ThreadBinding },
+    receipt?: PageApplyReceipt,
+  ): void {
+    const pageId = receipt?.pageId ?? target.pageId;
+    const pageBinding = pageId ? this.pageStore.getPageStateInternal(pageId)?.threadBinding : undefined;
+    const binding = target.threadBinding ?? pageBinding;
+    if (!binding) return;
+    const genericSources = new Set(["", "board", "local"]);
+    const rawSource = binding.source?.trim() ?? "";
+    const teamChannel = binding.teamId
+      ? this.getMergedTeams().find((t) => t.id === binding.teamId)?.boardChannel
+      : undefined;
+    const resolvedChannel =
+      (!genericSources.has(rawSource.toLowerCase()) ? rawSource : undefined) ??
+      teamChannel ??
+      this.resolveChannelForThread(binding.threadId);
+    this.resetChannelChatterForChannel(resolvedChannel);
+  }
+
+  private logBoardWakeDecision(entry: {
+    source: "immediate" | "poll";
+    msgId: string;
+    threadId: string;
+    channel: string;
+    author: string;
+    wakeCount: number;
+    delivered: number;
+    steered: number;
+    queued: number;
+    suppressedSessionIds: readonly string[];
+    suppressedReason?: WakeupSuppressionReason;
+  }): void {
+    const sanitize = (raw: string | undefined, fallback = "-"): string => {
+      const clean = (raw ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, "_").trim();
+      return clean || fallback;
+    };
+    const sessions = this.getMergedSessions();
+    const suppressedCount = entry.suppressedSessionIds.length;
+    const level: "info" | "warn" = suppressedCount > 0 ? "warn" : "info";
+    const parts = [
+      `source=${entry.source}`,
+      `msgId=${sanitize(entry.msgId)}`,
+      `threadId=${sanitize(entry.threadId)}`,
+      `channel=${sanitize(normalizeChannel(entry.channel || "-"))}`,
+      `author=${sanitize(entry.author)}`,
+      `wakeCount=${entry.wakeCount}`,
+      `delivered=${entry.delivered}`,
+      `steered=${entry.steered}`,
+      `queued=${entry.queued}`,
+      `suppressed=${suppressedCount}`,
+    ];
+    if (suppressedCount > 0) {
+      const names = entry.suppressedSessionIds
+        .map((id) => {
+          const s = sessions.find((sess) => sess.id === id);
+          return s?.boardProfile || s?.name || id;
+        })
+        .join(",");
+      parts.push(`suppressedSessions=${sanitize(names)}`);
+      parts.push(`reason=${entry.suppressedReason ?? "chatter_limit"}`);
+    }
+    appendLog(getDaemonLogPath(this.hq2Home), level, "board.wake", parts.join(" "));
+  }
+
   private dispatchImmediateBoardWakeups(
     msg: import("../shared/protocol.js").BoardMessage,
   ): Promise<import("../shared/protocol.js").MessageDeliveryStatus> {
@@ -16083,21 +16320,46 @@ export class Hq2Daemon {
       this.state.boardSeenMessageIds = seenIds;
       this.saveState();
     }
-    const wakeups = this.boardRouter.evaluateWakeups(
+    const { wakeups, suppressed } = this.boardRouter.evaluateWakeupsDetailed(
       [msg],
       this.getMergedSessions(),
       this.getMergedTeams(),
       Date.now(),
       this.buildWorkspaceRoutingContext(),
     );
+    const suppressedSessionIds = [...new Set(suppressed.flatMap((s) => s.sessionIds))];
+    const suppressedReason = suppressed[0]?.reason;
     return Promise.all([
       this.handleHelperThreadMessages([msg]).catch(() => {}),
       this.dispatchBoardWakeupBatch(wakeups),
-    ]).then(([, delivery]) => delivery);
+    ]).then(([, delivery]) => {
+      if (suppressedSessionIds.length > 0) {
+        delivery.suppressedSessionIds = suppressedSessionIds;
+        delivery.suppressedReason = suppressedReason ?? "chatter_limit";
+      }
+      this.logBoardWakeDecision({
+        source: "immediate",
+        msgId: msg.id,
+        threadId: msg.threadId ?? msg.parentId ?? msg.id,
+        channel: msg.channel,
+        author: msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "human",
+        wakeCount: wakeups.length,
+        delivered: delivery.deliveredSessionIds.length,
+        steered: delivery.steeredSessionIds.length,
+        queued: delivery.queuedSessionIds.length,
+        suppressedSessionIds,
+        suppressedReason,
+      });
+      return delivery;
+    });
   }
 
   private dispatchBoardWakeupBatch(
     wakeups: Array<{ sessionId: string; event: WakeupEvent }>,
+    onOutcome?: (
+      wakeup: { sessionId: string; event: WakeupEvent },
+      outcome: "steered" | "delivered" | "queued" | "rejected" | "none",
+    ) => void,
   ): Promise<import("../shared/protocol.js").MessageDeliveryStatus> {
     const empty: import("../shared/protocol.js").MessageDeliveryStatus = {
       deliveredSessionIds: [],
@@ -16173,12 +16435,18 @@ export class Hq2Daemon {
       if (res?.steered) {
         empty.steeredSessionIds.push(w.sessionId);
         empty.deliveredSessionIds.push(w.sessionId);
+        onOutcome?.(w, "steered");
       } else if (res?.delivered) {
         empty.deliveredSessionIds.push(w.sessionId);
+        onOutcome?.(w, "delivered");
       } else if (res?.queued) {
         empty.queuedSessionIds.push(w.sessionId);
+        onOutcome?.(w, "queued");
       } else if (res?.rejected) {
         rejectedSessionIds.push(w.sessionId);
+        onOutcome?.(w, "rejected");
+      } else {
+        onOutcome?.(w, "none");
       }
       if (isRoleEvent) {
         if (res?.uncertain) {
@@ -19444,6 +19712,9 @@ export class Hq2Daemon {
           applyReq as unknown as Record<string, unknown>,
           () => this.pageStore.pageApply(actor, applyReq),
         );
+        if (receipt.ok && !receipt.deduplicated) {
+          this.resetChannelChatterForPageCommit(target, receipt);
+        }
         if (receipt.dispatchIntents.length > 0) {
           void this.pageAskBridge.handleDispatchIntents(receipt.dispatchIntents).catch(() => {});
         }
@@ -19481,6 +19752,9 @@ export class Hq2Daemon {
           runReq as unknown as Record<string, unknown>,
           () => runPageCodeMode(this.pageStore, actor, runReq),
         );
+        if (runRes.ok && runRes.applyReceipt?.ok && !runRes.applyReceipt.deduplicated) {
+          this.resetChannelChatterForPageCommit(target, runRes.applyReceipt);
+        }
         if (runRes.applyReceipt?.dispatchIntents?.length) {
           void this.pageAskBridge
             .handleDispatchIntents(runRes.applyReceipt.dispatchIntents)

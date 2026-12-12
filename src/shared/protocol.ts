@@ -997,6 +997,10 @@ export interface MessageDeliveryStatus {
   steeredSessionIds: string[];
   queuedSessionIds: string[];
   rejectedSessionIds?: string[];
+  /** Sessions whose wakeup was suppressed (e.g. by the channel anti-loop chatter circuit breaker). */
+  suppressedSessionIds?: string[];
+  /** Machine-readable reason why wakeups in `suppressedSessionIds` were suppressed. */
+  suppressedReason?: "chatter_limit";
   /** True when the message is held in unassignedRoleQueue because no eligible point person could receive it. */
   held?: boolean;
   /** Human-readable reason when a role message is held/undelivered (e.g. all teammates unavailable/crashed). */

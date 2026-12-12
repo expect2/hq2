@@ -78,6 +78,8 @@ export interface Hq2McpPublishArtifactResult {
 export interface Hq2McpServerHost {
   /** Looks up a session owned locally by THIS daemon (never remote-only proxy sessions). */
   getLocalSession(sessionId: string): AgentSession | undefined;
+  /** Optional lookup across local + federated sessions for formatting teammate labels. */
+  getSessionById?(sessionId: string): AgentSession | undefined;
   /** Returns true while a local session is fenced by an in-flight or committed teleport move. */
   isSessionTeleportFenced(sessionId: string): boolean;
   /** Looks up a team by ID across merged local + federated teams. */
@@ -913,7 +915,7 @@ export class Hq2McpServer {
             ),
           };
         }
-        return { text: JSON.stringify(msg, null, 2) };
+        return { text: JSON.stringify(this.enrichBoardWriteResult(msg), null, 2) };
       }
 
       case "board_post": {
@@ -942,7 +944,7 @@ export class Hq2McpServer {
             ),
           };
         }
-        return { text: JSON.stringify(msg, null, 2) };
+        return { text: JSON.stringify(this.enrichBoardWriteResult(msg), null, 2) };
       }
 
       case "send": {
@@ -1081,5 +1083,19 @@ export class Hq2McpServer {
         return { text: JSON.stringify(res, null, 2), ...(res.ok ? {} : { isError: true }) };
       }
     }
+  }
+
+  private enrichBoardWriteResult(msg: BoardMessage): BoardMessage & { warning?: string } {
+    const suppressedIds = msg.hq2Delivery?.suppressedSessionIds;
+    if (!suppressedIds || suppressedIds.length === 0) return msg;
+    const reason = msg.hq2Delivery?.suppressedReason ?? "chatter_limit";
+    const targets = suppressedIds.map((id) => {
+      const peer = this.host.getSessionById?.(id) ?? this.host.getLocalSession(id);
+      return peer?.boardProfile ? `@${peer.boardProfile}` : (peer?.name ?? id);
+    });
+    return {
+      ...msg,
+      warning: `Message posted, but wakeup was suppressed (${reason}) for ${targets.join(", ")} — channel hit the anti-loop chatter limit.`,
+    };
   }
 }

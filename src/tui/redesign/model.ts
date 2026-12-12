@@ -1178,6 +1178,8 @@ export function formatDeliveryStatusToast(
         steeredSessionIds?: readonly string[];
         queuedSessionIds?: readonly string[];
         rejectedSessionIds?: readonly string[];
+        suppressedSessionIds?: readonly string[];
+        suppressedReason?: string;
         held?: boolean;
         undeliveredReason?: string;
       }
@@ -1192,8 +1194,13 @@ export function formatDeliveryStatusToast(
   const steered = (delivery.steeredSessionIds ?? []).map(nameFor);
   const queued = (delivery.queuedSessionIds ?? []).map(nameFor);
   const rejected = (delivery.rejectedSessionIds ?? []).map(nameFor);
-  // A rejection comes first: in a one-line toast the end is what gets cut off.
+  const suppressed = (delivery.suppressedSessionIds ?? []).map(nameFor);
+  // A rejection or suppression comes first: in a one-line toast the end is what gets cut off.
   const parts: string[] = [];
+  if (suppressed.length > 0) {
+    const who = suppressed.join(", ");
+    parts.push(`${who} wakeup suppressed (${delivery.suppressedReason ?? "chatter_limit"})`);
+  }
   if (rejected.length > 0) parts.push(busyDeliveryText(rejected, "rejected"));
   if (steered.length > 0) parts.push(busyDeliveryText(steered, "steered"));
   if (queued.length > 0) parts.push(busyDeliveryText(queued, "queued"));
