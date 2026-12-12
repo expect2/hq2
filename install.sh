@@ -89,12 +89,12 @@ fi
 
 GIT_BIN="$(command -v git 2>/dev/null || true)"
 GIT_MISSING=0
-if [ -z "$GIT_BIN" ] || ! git --version >/dev/null 2>&1; then
+if [ -z "$GIT_BIN" ]; then
   GIT_MISSING=1
-elif [ "$OS_NAME" = "Darwin" ] && [ "$GIT_BIN" = "/usr/bin/git" ]; then
-  if ! xcode-select -p >/dev/null 2>&1; then
-    GIT_MISSING=1
-  fi
+elif [ "$OS_NAME" = "Darwin" ] && [ "$GIT_BIN" = "/usr/bin/git" ] && ! xcode-select -p >/dev/null 2>&1; then
+  GIT_MISSING=1
+elif ! git --version >/dev/null 2>&1; then
+  GIT_MISSING=1
 fi
 if [ "$GIT_MISSING" -eq 1 ]; then
   MISSING_DEPS+=("git")
