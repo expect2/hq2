@@ -19,7 +19,7 @@ import type { SpawnProcessFn } from "../src/daemon/protocol-runner.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
 import { getDaemonLogPath } from "../src/shared/logger.js";
 import type { AgentSession, BoardMessage, Team } from "../src/shared/protocol.js";
-import { formatDeliveryStatusToast } from "../src/tui/redesign/model.js";
+import { buildActivityItems, formatDeliveryStatusToast } from "../src/tui/redesign/model.js";
 
 function makeSession(overrides: Partial<AgentSession>): AgentSession {
   return {
@@ -2726,5 +2726,199 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
 
     await runCrashScenario("restart-at-write");
     await runCrashScenario("restart-after-receipt");
+  });
+
+  it("Astra #87 / A100@3: atomically persists chatterUncertainDeliveries on sendWakeupToSession uncertain return for lost-before-reader & lost-after-reader while confirmed-delivery control stays silent", async () => {
+    const { writeFileSync } = await import("node:fs");
+
+    const runScenario = async (
+      mode: "lost-before-reader" | "lost-after-reader" | "confirmed-control",
+    ) => {
+      const hq2Home = mkdtempSync(join(tmpdir(), `hq2-chatter-a87-${mode}-`));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+      const threadChannels = new Map<string, string>();
+      let msgSeq = 1;
+      const makeRouter = () =>
+        new BoardRouter({
+          boardConfig: { scope: "acme", name: "hq2" },
+          chatterMaxWakeups: 1,
+          chatterWindowMs: 5 * 60_000,
+          runner: async (_cmd, args) => {
+            const sub = args[1];
+            if (sub === "reply") {
+              const threadId = args[2]!;
+              const text = args[3]!;
+              const asIdx = args.indexOf("--as");
+              const asProfile = asIdx >= 0 ? args[asIdx + 1] : undefined;
+              const channel = threadChannels.get(threadId) ?? "hq/improve";
+              const id = `msg_a87_${msgSeq++}`;
+              return {
+                stdout: JSON.stringify({
+                  id,
+                  channel,
+                  threadId,
+                  parentId: threadId,
+                  text,
+                  createdAt: new Date().toISOString(),
+                  by: asProfile ? { profile: asProfile } : { handle: "operator" },
+                }),
+                stderr: "",
+              };
+            }
+            return { stdout: JSON.stringify({ messages: [], cursor: "cur_a87" }), stderr: "" };
+          },
+        });
+
+      let totalFrames = 0;
+      let watchingHeldMsgId: string | null = null;
+      let isRestartPhase = false;
+
+      const makeSpawner = (): SpawnProcessFn => (_cmd, _args, _opts) => {
+        const child = new AutoAckProtocolChild();
+        if (mode === "lost-before-reader") {
+          const origWrite = child.stdin.write.bind(child.stdin);
+          child.stdin.write = ((chunk: unknown, ...rest: unknown[]) => {
+            const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+            if (!isRestartPhase && watchingHeldMsgId && text.includes(watchingHeldMsgId)) {
+              // Simulate broken pipe / child crash right as stdin.write runs (0 frames reach reader)
+              queueMicrotask(() => child.kill());
+              throw new Error("EPIPE: broken pipe during write");
+            }
+            return (origWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+          }) as typeof child.stdin.write;
+        } else if (mode === "lost-after-reader") {
+          // Child receives the frame (1 frame delivered), then dies BEFORE emitting result/ack
+          const origWrite = child.stdin.write.bind(child.stdin);
+          child.stdin.write = ((chunk: unknown, ...rest: unknown[]) => {
+            const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+            if (!isRestartPhase && watchingHeldMsgId && text.includes(watchingHeldMsgId)) {
+              totalFrames += 1;
+              queueMicrotask(() => child.kill());
+              throw new Error("ECONNRESET after reader received frame");
+            }
+            return (origWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+          }) as typeof child.stdin.write;
+        } else {
+          child.stdin.on("data", (chunk: Buffer) => {
+            const text = chunk.toString();
+            if (watchingHeldMsgId && text.includes(watchingHeldMsgId)) {
+              totalFrames += 1;
+            }
+          });
+        }
+        return child as unknown as ChildProcess;
+      };
+
+      const d1 = new Hq2Daemon({
+        hq2Home,
+        tmux: makeFakeTmux(hq2Home),
+        boardRouter: makeRouter(),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        spawnProtocolProcess: makeSpawner(),
+      });
+      await d1.start({ listenSocket: false });
+
+      const { team } = await d1.createTeam({ name: "improve", cwd: hq2Home, slots: [] });
+      const neon = await d1.createSession({
+        name: "neon",
+        harness: "claude",
+        cwd: hq2Home,
+        teamId: team.id,
+        boardProfile: "improve-neon",
+      });
+      const fable = await d1.createSession({
+        name: "fable",
+        harness: "claude",
+        cwd: hq2Home,
+        teamId: team.id,
+        boardProfile: "improve-fable",
+      });
+      const threadId = `th_a87_${mode}`;
+      threadChannels.set(threadId, team.boardChannel);
+
+      // Prime chatter slot (1/1) then hold a wakeup for fable
+      await d1.replyBoardThread(threadId, "@fable prime slot", { asProfile: neon.boardProfile });
+      const held = await d1.replyBoardThread(threadId, "@fable held sign-off a87", {
+        asProfile: neon.boardProfile,
+      });
+      expect(held?.hq2Delivery?.suppressedSessionIds).toEqual([fable.id]);
+      watchingHeldMsgId = held!.id;
+
+      // Capture state.json RIGHT AFTER sendWakeupToSession returns (BEFORE flushDeferredChatterWakeups continues!)
+      let capturedAfterSendReturn: string | null = null;
+      const d1Any = d1 as unknown as {
+        sendWakeupToSession: (...args: unknown[]) => Promise<Record<string, unknown>>;
+      };
+      const origSendWakeup = d1Any.sendWakeupToSession.bind(d1);
+      d1Any.sendWakeupToSession = async (...args: unknown[]) => {
+        const res = await origSendWakeup(...args);
+        if (capturedAfterSendReturn === null) {
+          capturedAfterSendReturn = readFileSync(join(hq2Home, "state.json"), "utf8");
+        }
+        return res;
+      };
+
+      await d1.flushDeferredChatterWakeups({ nowMs: Date.now() + 6 * 60_000 });
+      expect(capturedAfterSendReturn).not.toBeNull();
+      await d1.shutdown({ stopSessions: false });
+
+      // Cold-start a fresh Hq2Daemon from the EXACT snapshot captured immediately after sendWakeupToSession returned!
+      isRestartPhase = true;
+      const framesBeforeRestart = totalFrames;
+      const restartHome = mkdtempSync(join(tmpdir(), `hq2-chatter-a87-${mode}-d2-`));
+      cleanups.push(() => rmSync(restartHome, { recursive: true, force: true }));
+      writeFileSync(join(restartHome, "state.json"), capturedAfterSendReturn!, "utf8");
+
+      const d2 = new Hq2Daemon({
+        hq2Home: restartHome,
+        tmux: makeFakeTmux(restartHome),
+        boardRouter: makeRouter(),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        spawnProtocolProcess: makeSpawner(),
+      });
+      cleanups.push(() => d2.shutdown({ stopSessions: true }).catch(() => {}));
+      await d2.start({ listenSocket: false });
+
+      const checkActivity = () => {
+        const snap = d2.getSnapshot();
+        const { awaiting } = buildActivityItems({
+          snapshot: snap,
+          threads: [],
+          transcriptsBySession: new Map(),
+        });
+        return awaiting.filter((item) => item.kind === "chatter_hold");
+      };
+
+      const itemsBeforeFlush = checkActivity();
+      await d2.flushDeferredChatterWakeups({ nowMs: Date.now() + 12 * 60_000 });
+      await new Promise((r) => setTimeout(r, 30));
+      const itemsAfterFlush = checkActivity();
+
+      if (mode === "confirmed-control") {
+        expect(itemsBeforeFlush).toHaveLength(0);
+        expect(itemsAfterFlush).toHaveLength(0);
+        expect(totalFrames).toBe(1);
+      } else {
+        // Both lost-before-reader (0 frames) and lost-after-reader (1 frame) MUST surface 1 uncertain Activity item
+        // BOTH before and after flushDeferredChatterWakeups, and deliver 0 additional frames on restart!
+        expect(itemsBeforeFlush).toHaveLength(1);
+        expect(itemsBeforeFlush[0]!.title).toContain("1 uncertain delivery");
+        expect(itemsAfterFlush).toHaveLength(1);
+        expect(itemsAfterFlush[0]!.title).toContain("1 uncertain delivery");
+        expect(totalFrames).toBe(framesBeforeRestart);
+        expect(totalFrames).toBe(mode === "lost-before-reader" ? 0 : 1);
+      }
+    };
+
+    await runScenario("lost-before-reader");
+    await runScenario("lost-after-reader");
+    await runScenario("confirmed-control");
   });
 });

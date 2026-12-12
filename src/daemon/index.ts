@@ -12875,6 +12875,7 @@ export class Hq2Daemon {
     },
     extraOpts?: {
       onBeforePromptWrite?: () => void;
+      onBeforeUncertainSave?: () => void;
     },
   ): Promise<{
     delivered: boolean;
@@ -13026,6 +13027,10 @@ export class Hq2Daemon {
         if (remoteRes.uncertain) {
           this.markRoleWakeupDispatched(resolved.session.id, effectiveEvent, "uncertain");
           this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+          if (extraOpts?.onBeforeUncertainSave) {
+            extraOpts.onBeforeUncertainSave();
+            this.saveState();
+          }
         } else if (
           remoteRes.delivered ||
           remoteRes.steered ||
@@ -13057,6 +13062,7 @@ export class Hq2Daemon {
           // duplicates it onto a recovered primary (A50@12).
           this.markRoleWakeupDispatched(resolved.session.id, effectiveEvent, "uncertain");
           this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+          extraOpts?.onBeforeUncertainSave?.();
           this.saveState();
           return { delivered: false, steered: false, queued: false, uncertain: true };
         }
@@ -13225,6 +13231,7 @@ export class Hq2Daemon {
                 this.markRoleWakeupDispatched(session.id, effectiveEvent, "uncertain");
                 recordBoardWakeupObserved();
                 this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+                extraOpts?.onBeforeUncertainSave?.();
                 this.saveState();
                 return { delivered: false, steered: false, queued: false, uncertain: true };
               }
@@ -13337,6 +13344,7 @@ export class Hq2Daemon {
           // `dispatched-receipts.json` (`state: "uncertain"`) instead of falsely reporting
           // `alreadyClaimed: "delivered"`, while NEVER issuing a duplicate native dispatch!
           this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+          extraOpts?.onBeforeUncertainSave?.();
           this.saveState();
           return {
             delivered: false,
@@ -13382,6 +13390,7 @@ export class Hq2Daemon {
           this.markRoleWakeupDispatched(session.id, effectiveEvent, "uncertain");
           recordBoardWakeupObserved();
           this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+          extraOpts?.onBeforeUncertainSave?.();
           this.saveState();
           return { delivered: false, queued: false, uncertain: true };
         }
@@ -13429,6 +13438,7 @@ export class Hq2Daemon {
           this.markRoleWakeupDispatched(session.id, effectiveEvent, "uncertain");
           recordBoardWakeupObserved();
           this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+          extraOpts?.onBeforeUncertainSave?.();
           this.saveState();
           return { delivered: false, queued: false, uncertain: true };
         }
@@ -13470,6 +13480,7 @@ export class Hq2Daemon {
           this.markRoleWakeupDispatched(session.id, effectiveEvent, "uncertain");
           recordBoardWakeupObserved();
           this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
+          extraOpts?.onBeforeUncertainSave?.();
           this.saveState();
           return { delivered: false, steered: false, queued: false, uncertain: true };
         }
@@ -16892,6 +16903,19 @@ export class Hq2Daemon {
               }
 
               let writeStarted = false;
+              let uncertainCommitted = false;
+              const commitUncertainInMemory = () => {
+                if (this.removeDeferredChatterWakeup(ch, item.sessionId, item.messageId)) {
+                  removedCount += 1;
+                }
+                this.recordChatterUncertainDeliveryInMemory({
+                  channel: ch,
+                  threadId: item.threadId,
+                  messageId: item.messageId,
+                  sessionId: item.sessionId,
+                });
+                uncertainCommitted = true;
+              };
               let res:
                 | {
                     delivered: boolean;
@@ -16913,20 +16937,13 @@ export class Hq2Daemon {
                       writeStarted = true;
                       this.markDeferredChatterWakeupSubmitting(ch, item.sessionId, item.messageId);
                     },
+                    onBeforeUncertainSave: commitUncertainInMemory,
                   },
                 );
               } catch {
                 if (writeStarted) {
                   // Crossed the native write boundary before throwing -> terminal uncertain (no duplicate retry).
-                  if (this.removeDeferredChatterWakeup(ch, item.sessionId, item.messageId)) {
-                    removedCount += 1;
-                  }
-                  this.recordChatterUncertainDeliveryInMemory({
-                    channel: ch,
-                    threadId: item.threadId,
-                    messageId: item.messageId,
-                    sessionId: item.sessionId,
-                  });
+                  commitUncertainInMemory();
                   this.saveState();
                   appendLog(
                     getDaemonLogPath(this.hq2Home),
@@ -16966,16 +16983,23 @@ export class Hq2Daemon {
 
               if (res?.uncertain || writeStarted) {
                 // Uncertain delivery outcome: retire from retry queue with WARN log + Activity notice so recovery never double-sends.
-                if (this.removeDeferredChatterWakeup(ch, item.sessionId, item.messageId)) {
+                const removedNow = this.removeDeferredChatterWakeup(
+                  ch,
+                  item.sessionId,
+                  item.messageId,
+                );
+                if (removedNow) {
                   removedCount += 1;
                 }
-                this.recordChatterUncertainDeliveryInMemory({
+                const recordedNow = this.recordChatterUncertainDeliveryInMemory({
                   channel: ch,
                   threadId: item.threadId,
                   messageId: item.messageId,
                   sessionId: item.sessionId,
                 });
-                this.saveState();
+                if (removedNow || recordedNow || !uncertainCommitted) {
+                  this.saveState();
+                }
                 appendLog(
                   getDaemonLogPath(this.hq2Home),
                   "warn",
