@@ -3689,4 +3689,105 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
     expect(deliveredPrompts[0]!.prompt).not.toContain("[hq2 mid-turn crash recovery handoff]");
     expect(daemonInternal.state.unassignedRoleQueue?.[convId] ?? []).toHaveLength(0);
   });
+
+  it("R3 regression: fast crash synchronously after stdin write creates InterruptedTurnRecord, respects needs_permission guard, and prefers original resumed owner first", async () => {
+    const hq2Home = makeTempHome("hq2-r3-fast-crash-");
+    const { team, fable, neon } = makeTrio();
+    const convId = teamConversationId(team.id);
+    // `fable` (Claude) ranks higher as point person than `neon` (Gemini).
+    // Start with `fable` awaiting permission (needs_permission) and `neon` as the running cover that accepts the turn!
+    const higherRankedTeammate: AgentSession = {
+      ...fable,
+      id: "s-r3f-fable",
+      name: "fable",
+      boardProfile: "fable",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "needs_permission" as AgentSession["status"],
+    };
+    const originalOwner: AgentSession = {
+      ...neon,
+      id: "s-r3f-neon",
+      name: "neon",
+      boardProfile: "neon",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "completed",
+    };
+    seedState(hq2Home, { teams: [team], sessions: [higherRankedTeammate, originalOwner] });
+
+    const { daemon } = createTestDaemon(hq2Home);
+    (daemon as unknown as { hasCustomProtocolSpawner: boolean }).hasCustomProtocolSpawner = true;
+    // Set explicit point person to `neon` for the initial turn, then switch point person to `fable`
+    // so we prove original resumed owner (`neon`) still gets first dibs on recovery over higher-ranked `fable`!
+    daemon.workspaceStore.setPointPerson(convId, originalOwner.id);
+
+    const daemonInternal = daemon as unknown as {
+      state: Hq2DaemonState;
+      protocolManager: {
+        sendMessage: (
+          session: AgentSession,
+          prompt: string,
+          opts?: { onBeforePromptWrite?: () => void; source?: { label?: string } },
+        ) => Promise<{ queued: boolean; steered: boolean; accepted: boolean; dispatchOutcome: string }>;
+        hooks: {
+          onStatusChange?: (sessionId: string, status: AgentSession["status"], detail?: string) => void;
+        };
+      };
+    };
+
+    const recoveryDeliveries: Array<{ sessionId: string; prompt: string }> = [];
+    daemonInternal.protocolManager.sendMessage = async (session, prompt, opts) => {
+      if (opts?.source?.label === "recovery_handoff") {
+        recoveryDeliveries.push({ sessionId: session.id, prompt });
+        return { queued: false, steered: false, accepted: true, dispatchOutcome: "accepted" };
+      }
+      // Fast crash: stdin write occurs (`onBeforePromptWrite`), child crashes SYNCHRONOUSLY
+      // BEFORE `sendMessage` even resolves with `"accepted"`!
+      opts?.onBeforePromptWrite?.();
+      daemonInternal.protocolManager.hooks.onStatusChange?.(
+        session.id,
+        "crashed",
+        "immediate crash right after stdin write",
+      );
+      return { queued: false, steered: false, accepted: true, dispatchOutcome: "accepted" };
+    };
+
+    const post = await daemon.sendLocalConversationPost({
+      conversationId: convId,
+      text: "Fast crash right after stdin write",
+    });
+
+    // 1. Even though crash happened synchronously inside sendMessage before it resolved,
+    //    InterruptedTurnRecord MUST be durably created!
+    expect(daemon.getSnapshot().interruptedTurns).toHaveLength(1);
+    expect(daemon.getSnapshot().interruptedTurns![0]).toMatchObject({
+      conversationId: convId,
+      threadId: post.message.id,
+      sourceMessageId: post.message.id,
+      originalSessionId: originalOwner.id,
+      originalSessionName: "neon",
+    });
+
+    // 2. `fable` is in `needs_permission` -> MUST NOT receive the recovery prompt!
+    await new Promise((r) => setTimeout(r, 10));
+    await daemon.reconcileRoleAssignmentsAndHeldQueue();
+    expect(recoveryDeliveries).toHaveLength(0);
+    expect(daemon.getSnapshot().interruptedTurns).toHaveLength(1);
+
+    // 3. Now BOTH `fable` (higher-ranked & explicit point person) AND `neon` (original crashed owner)
+    //    are eligible simultaneously -> original resumed owner (`neon`) MUST get first dibs!
+    daemon.workspaceStore.setPointPerson(convId, higherRankedTeammate.id);
+    const liveFable = daemonInternal.state.sessions.find((s) => s.id === higherRankedTeammate.id)!;
+    const liveNeon = daemonInternal.state.sessions.find((s) => s.id === originalOwner.id)!;
+    liveFable.status = "completed";
+    liveNeon.status = "completed";
+    await daemon.reconcileRoleAssignmentsAndHeldQueue();
+
+    expect(recoveryDeliveries).toHaveLength(1);
+    expect(recoveryDeliveries[0]!.sessionId).toBe(originalOwner.id);
+    expect(recoveryDeliveries[0]!.prompt).toContain("[hq2 mid-turn crash recovery handoff]");
+    expect(recoveryDeliveries[0]!.prompt).toContain(post.message.id);
+    expect(daemon.getSnapshot().interruptedTurns ?? []).toHaveLength(0);
+  });
 });

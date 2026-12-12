@@ -614,6 +614,8 @@ export class Hq2Daemon {
   private readonly inFlightHeldMessageKeys = new Set<string>();
   /** Atomic in-memory lock preventing concurrent owner + cover recovery claims for the same mid-turn crash (R3). */
   private readonly inFlightInterruptedTurnIds = new Set<string>();
+  /** Tracks `${conversationId}::${sourceMessageId}` while a prompt dispatch is awaiting transport confirmation so `reconcileInterruptedTurns` waits for `accepted` vs `uncertain` classification. */
+  private readonly inFlightPromptDispatchKeys = new Set<string>();
   private readonly inFlightQueuedWakeupFlushes = new Set<string>();
   private readonly inFlightRoleSubmittingKeys = new Set<string>();
   private readonly inFlightRemoteRoleReconciles = new Set<string>();
@@ -5308,26 +5310,94 @@ export class Hq2Daemon {
       .join("\n");
   }
 
+  private discardTentativeInterruptedTurn(turn: ActiveAcceptedTurn | undefined): void {
+    if (!turn || !this.state.interruptedTurns) return;
+    const before = this.state.interruptedTurns.length;
+    this.state.interruptedTurns = this.state.interruptedTurns.filter(
+      (r) =>
+        Boolean(r.resolvedAt) ||
+        r.conversationId !== turn.conversationId ||
+        r.sourceMessageId !== turn.sourceMessageId,
+    );
+    if (this.state.interruptedTurns.length === 0) {
+      delete this.state.interruptedTurns;
+    }
+    if ((this.state.interruptedTurns?.length ?? 0) !== before) {
+      this.saveState();
+      this.broadcastSnapshot();
+    }
+  }
+
+  private finalizeAcceptedTurnAfterSend(
+    session: AgentSession,
+    turnMeta: ActiveAcceptedTurn | undefined,
+  ): void {
+    if (!turnMeta) return;
+    const liveStatus = session.status as string;
+    if (liveStatus === "crashed") {
+      if (
+        !session.activeAcceptedTurn &&
+        !this.hasUnresolvedInterruptedTurn(turnMeta.conversationId, turnMeta.sourceMessageId)
+      ) {
+        session.activeAcceptedTurn = turnMeta;
+      }
+      const created = this.recordInterruptedTurnIfNeeded(session);
+      if (created) {
+        this.saveState();
+        this.broadcastSnapshot();
+      }
+      if (this.hasUnresolvedInterruptedTurn(turnMeta.conversationId, turnMeta.sourceMessageId)) {
+        void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
+      }
+      return;
+    }
+    if (
+      !session.activeAcceptedTurn &&
+      liveStatus !== "error" &&
+      !this.hasUnresolvedInterruptedTurn(turnMeta.conversationId, turnMeta.sourceMessageId)
+    ) {
+      session.activeAcceptedTurn = turnMeta;
+    }
+  }
+
   private isSessionEligibleForInterruptedRecovery(session: AgentSession | undefined): session is AgentSession {
     if (!session) return false;
     if (session.host !== this.hostAlias && session.host !== "local") return false;
     if (session.desiredState !== "running") return false;
+    const status = session.status as string;
     if (
-      session.status === "stopped" ||
-      session.status === "crashed" ||
-      session.status === "error" ||
-      session.status === "quota_limited" ||
-      session.status === "working" ||
-      session.status === "waiting_for_input"
+      status === "stopped" ||
+      status === "crashed" ||
+      status === "error" ||
+      status === "quota_limited" ||
+      status === "working" ||
+      status === "waiting_for_input" ||
+      status === "needs_permission"
     ) {
       return false;
     }
+    if (session.pendingInteraction || (session.pendingInteractions?.length ?? 0) > 0) return false;
     if (session.attachedClients > 0) return false;
     if (this.isSessionQuotaPaused(session.id)) return false;
+    if (
+      isSessionUnavailableForPointPerson(session, {
+        harnessQuotas: this.getMergedHarnessQuotas(),
+        probingQuotaKeys: this.getMergedProbingQuotaKeys(),
+        disconnectedHosts: this.getDisconnectedHostAliases(),
+      }).unavailable
+    ) {
+      return false;
+    }
     return true;
   }
 
   private resolveRecoveryOwnerForInterruptedTurn(record: InterruptedTurnRecord): AgentSession | undefined {
+    // Prefer the original crashed owner first if it has resumed and is eligible so the agent
+    // that started the partial work gets first dibs to inspect its own state (Fable #139).
+    const orig = this.state.sessions.find((s) => s.id === record.originalSessionId);
+    if (this.isSessionEligibleForInterruptedRecovery(orig)) {
+      return orig;
+    }
     const convId = record.conversationId;
     if (convId.startsWith("team:") || convId.startsWith("group:")) {
       const details = this.resolvePointPersonForConversation(convId);
@@ -5341,8 +5411,7 @@ export class Hq2Daemon {
       const local = this.state.sessions.find((s) => s.id === sid);
       return this.isSessionEligibleForInterruptedRecovery(local) ? local : undefined;
     }
-    const orig = this.state.sessions.find((s) => s.id === record.originalSessionId);
-    return this.isSessionEligibleForInterruptedRecovery(orig) ? orig : undefined;
+    return undefined;
   }
 
   private async reconcileInterruptedTurns(): Promise<boolean> {
@@ -5354,6 +5423,13 @@ export class Hq2Daemon {
     for (const record of unresolvedSnapshot) {
       if (record.resolvedAt) continue;
       if (this.inFlightInterruptedTurnIds.has(record.id)) continue;
+      if (
+        this.inFlightPromptDispatchKeys.has(
+          this.roleAssignmentKey(record.conversationId, record.sourceMessageId),
+        )
+      ) {
+        continue;
+      }
 
       if (this.workspaceStore.isGroupRemoved(record.conversationId)) {
         record.resolvedAt = new Date().toISOString();
@@ -13801,12 +13877,19 @@ export class Hq2Daemon {
             )
           : undefined;
       const prevAcceptedTurn = session.activeAcceptedTurn;
+      const acceptedTurnKey = acceptedTurnMeta
+        ? this.roleAssignmentKey(acceptedTurnMeta.conversationId, acceptedTurnMeta.sourceMessageId)
+        : null;
       const beforePromptWriteOpts =
-        directRoleKeys.length > 0 || extraOpts?.onBeforePromptWrite
+        directRoleKeys.length > 0 || extraOpts?.onBeforePromptWrite || acceptedTurnMeta
           ? {
               onBeforePromptWrite: () => {
                 if (directRoleKeys.length > 0) {
                   this.markRoleWakeupsSubmitting(session.id, [effectiveEvent]);
+                }
+                if (acceptedTurnMeta) {
+                  session.activeAcceptedTurn = acceptedTurnMeta;
+                  this.saveState();
                 }
                 extraOpts?.onBeforePromptWrite?.();
               },
@@ -13874,16 +13957,24 @@ export class Hq2Daemon {
         session.activeBoardThreadIds = activeThreadIds;
         session.activeBoardChannel = cleanChannel;
         for (const k of directRoleKeys) this.inFlightRoleSubmittingKeys.add(k);
+        if (acceptedTurnKey) this.inFlightPromptDispatchKeys.add(acceptedTurnKey);
         let sendRes;
         try {
           sendRes = await this.protocolManager.sendMessage(session, promptText, {
             source: { kind: "board", channel: ch, label: effectiveEvent.reason },
             ...beforePromptWriteOpts,
           });
+        } catch (err) {
+          session.activeAcceptedTurn = prevAcceptedTurn;
+          this.discardTentativeInterruptedTurn(acceptedTurnMeta);
+          throw err;
         } finally {
+          if (acceptedTurnKey) this.inFlightPromptDispatchKeys.delete(acceptedTurnKey);
           for (const k of directRoleKeys) this.inFlightRoleSubmittingKeys.delete(k);
         }
         if (sendRes?.dispatchOutcome === "uncertain") {
+          session.activeAcceptedTurn = undefined;
+          this.discardTentativeInterruptedTurn(acceptedTurnMeta);
           this.markRoleWakeupDispatched(session.id, effectiveEvent, "uncertain");
           recordBoardWakeupObserved();
           this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
@@ -13901,23 +13992,13 @@ export class Hq2Daemon {
           session.activeBoardThreadIds = prevThreadIds;
           session.activeBoardChannel = prevChannel;
           session.activeAcceptedTurn = prevAcceptedTurn;
+          this.discardTentativeInterruptedTurn(acceptedTurnMeta);
           this.releaseClaimedBoardDeliveries(claim.claimedKeys);
           this.releaseRoleReservationIfUnstarted(session.id, effectiveEvent);
           this.saveState();
           return { delivered: false, steered: false, queued: false };
         }
-        if (
-          acceptedTurnMeta &&
-          !session.activeAcceptedTurn &&
-          session.status !== "crashed" &&
-          session.status !== "error" &&
-          !this.hasUnresolvedInterruptedTurn(
-            acceptedTurnMeta.conversationId,
-            acceptedTurnMeta.sourceMessageId,
-          )
-        ) {
-          session.activeAcceptedTurn = acceptedTurnMeta;
-        }
+        this.finalizeAcceptedTurnAfterSend(session, acceptedTurnMeta);
         this.markRoleWakeupDispatched(session.id, effectiveEvent);
         recordBoardWakeupObserved();
         this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
@@ -13935,16 +14016,24 @@ export class Hq2Daemon {
         this.saveState();
         this.broadcast({ type: "session.updated", session });
         for (const k of directRoleKeys) this.inFlightRoleSubmittingKeys.add(k);
+        if (acceptedTurnKey) this.inFlightPromptDispatchKeys.add(acceptedTurnKey);
         let sendRes;
         try {
           sendRes = await this.protocolManager.sendMessage(session, promptText, {
             source: { kind: "board", channel: ch, label: effectiveEvent.reason },
             ...beforePromptWriteOpts,
           });
+        } catch (err) {
+          session.activeAcceptedTurn = prevAcceptedTurn;
+          this.discardTentativeInterruptedTurn(acceptedTurnMeta);
+          throw err;
         } finally {
+          if (acceptedTurnKey) this.inFlightPromptDispatchKeys.delete(acceptedTurnKey);
           for (const k of directRoleKeys) this.inFlightRoleSubmittingKeys.delete(k);
         }
         if (sendRes?.dispatchOutcome === "uncertain") {
+          session.activeAcceptedTurn = undefined;
+          this.discardTentativeInterruptedTurn(acceptedTurnMeta);
           this.markRoleWakeupDispatched(session.id, effectiveEvent, "uncertain");
           recordBoardWakeupObserved();
           this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
@@ -13958,23 +14047,13 @@ export class Hq2Daemon {
           !sendRes.steered
         ) {
           session.activeAcceptedTurn = prevAcceptedTurn;
+          this.discardTentativeInterruptedTurn(acceptedTurnMeta);
           this.releaseClaimedBoardDeliveries(claim.claimedKeys);
           this.releaseRoleReservationIfUnstarted(session.id, effectiveEvent);
           this.saveState();
           return { delivered: false, steered: false, queued: false };
         }
-        if (
-          acceptedTurnMeta &&
-          !session.activeAcceptedTurn &&
-          session.status !== "crashed" &&
-          session.status !== "error" &&
-          !this.hasUnresolvedInterruptedTurn(
-            acceptedTurnMeta.conversationId,
-            acceptedTurnMeta.sourceMessageId,
-          )
-        ) {
-          session.activeAcceptedTurn = acceptedTurnMeta;
-        }
+        this.finalizeAcceptedTurnAfterSend(session, acceptedTurnMeta);
         this.markRoleWakeupDispatched(session.id, effectiveEvent);
         recordBoardWakeupObserved();
         this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
@@ -19282,13 +19361,26 @@ export class Hq2Daemon {
             )
           : undefined;
       const prevFlushAcceptedTurn = session.activeAcceptedTurn;
-      const flushSendOpts = hasRoleWakeups
-        ? {
-            onBeforePromptWrite: () => {
-              this.markRoleWakeupsSubmitting(session.id, batch);
-            },
-          }
-        : undefined;
+      const flushAcceptedTurnKey = flushAcceptedTurnMeta
+        ? this.roleAssignmentKey(
+            flushAcceptedTurnMeta.conversationId,
+            flushAcceptedTurnMeta.sourceMessageId,
+          )
+        : null;
+      const flushSendOpts =
+        hasRoleWakeups || flushAcceptedTurnMeta
+          ? {
+              onBeforePromptWrite: () => {
+                if (hasRoleWakeups) {
+                  this.markRoleWakeupsSubmitting(session.id, batch);
+                }
+                if (flushAcceptedTurnMeta) {
+                  session.activeAcceptedTurn = flushAcceptedTurnMeta;
+                  this.saveState();
+                }
+              },
+            }
+          : undefined;
 
       if (isPrivateBatch) {
         const assignmentId = lastBatch?.assignmentId || lastBatch?.threadId;
@@ -19337,6 +19429,7 @@ export class Hq2Daemon {
               dispatchOutcome?: ProtocolDispatchOutcome;
             }
           | undefined;
+        if (flushAcceptedTurnKey) this.inFlightPromptDispatchKeys.add(flushAcceptedTurnKey);
         try {
           sendRes = await this.protocolManager.sendMessage(session, promptText, flushSendOpts);
         } catch (err) {
@@ -19344,10 +19437,16 @@ export class Hq2Daemon {
           session.activeBoardThreadId = prevThreadId;
           session.activeBoardThreadIds = prevThreadIds;
           session.activeBoardChannel = prevChannel;
+          session.activeAcceptedTurn = prevFlushAcceptedTurn;
+          this.discardTentativeInterruptedTurn(flushAcceptedTurnMeta);
           this.saveState();
           throw err;
+        } finally {
+          if (flushAcceptedTurnKey) this.inFlightPromptDispatchKeys.delete(flushAcceptedTurnKey);
         }
         if (sendRes?.dispatchOutcome === "uncertain") {
+          session.activeAcceptedTurn = undefined;
+          this.discardTentativeInterruptedTurn(flushAcceptedTurnMeta);
           commitFlushedBatch("uncertain");
           return false;
         }
@@ -19357,22 +19456,11 @@ export class Hq2Daemon {
           session.activeBoardThreadIds = prevThreadIds;
           session.activeBoardChannel = prevChannel;
           session.activeAcceptedTurn = prevFlushAcceptedTurn;
+          this.discardTentativeInterruptedTurn(flushAcceptedTurnMeta);
           this.saveState();
           return false;
         }
-        const liveFlushStatus = session.status as string;
-        if (
-          flushAcceptedTurnMeta &&
-          !session.activeAcceptedTurn &&
-          liveFlushStatus !== "crashed" &&
-          liveFlushStatus !== "error" &&
-          !this.hasUnresolvedInterruptedTurn(
-            flushAcceptedTurnMeta.conversationId,
-            flushAcceptedTurnMeta.sourceMessageId,
-          )
-        ) {
-          session.activeAcceptedTurn = flushAcceptedTurnMeta;
-        }
+        this.finalizeAcceptedTurnAfterSend(session, flushAcceptedTurnMeta);
         commitFlushedBatch("dispatched");
         return true;
       }
@@ -19394,35 +19482,30 @@ export class Hq2Daemon {
               dispatchOutcome?: ProtocolDispatchOutcome;
             }
           | undefined;
+        if (flushAcceptedTurnKey) this.inFlightPromptDispatchKeys.add(flushAcceptedTurnKey);
         try {
           sendRes = await this.protocolManager.sendMessage(session, promptText, flushSendOpts);
         } catch (err) {
           session.activeAcceptedTurn = prevFlushAcceptedTurn;
+          this.discardTentativeInterruptedTurn(flushAcceptedTurnMeta);
           this.saveState();
           throw err;
+        } finally {
+          if (flushAcceptedTurnKey) this.inFlightPromptDispatchKeys.delete(flushAcceptedTurnKey);
         }
         if (sendRes?.dispatchOutcome === "uncertain") {
+          session.activeAcceptedTurn = undefined;
+          this.discardTentativeInterruptedTurn(flushAcceptedTurnMeta);
           commitFlushedBatch("uncertain");
           return false;
         }
         if (sendRes?.dispatchOutcome === "pre_prompt_failed" || sendRes?.accepted === false) {
           session.activeAcceptedTurn = prevFlushAcceptedTurn;
+          this.discardTentativeInterruptedTurn(flushAcceptedTurnMeta);
           this.saveState();
           return false;
         }
-        const liveFlushStatus2 = session.status as string;
-        if (
-          flushAcceptedTurnMeta &&
-          !session.activeAcceptedTurn &&
-          liveFlushStatus2 !== "crashed" &&
-          liveFlushStatus2 !== "error" &&
-          !this.hasUnresolvedInterruptedTurn(
-            flushAcceptedTurnMeta.conversationId,
-            flushAcceptedTurnMeta.sourceMessageId,
-          )
-        ) {
-          session.activeAcceptedTurn = flushAcceptedTurnMeta;
-        }
+        this.finalizeAcceptedTurnAfterSend(session, flushAcceptedTurnMeta);
         commitFlushedBatch("dispatched");
         return true;
       }
