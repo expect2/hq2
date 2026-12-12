@@ -12988,7 +12988,6 @@ export class Hq2Daemon {
               )
             : true;
         if (remoteRoleKeys.length > 0 || extraOpts?.onBeforePromptWrite) {
-          remoteSubmitted = true;
           if (remoteRoleKeys.length > 0) {
             this.markRoleWakeupsSubmitting(resolved.session.id, [effectiveEvent], {
               handoffId,
@@ -13002,6 +13001,7 @@ export class Hq2Daemon {
             });
           }
           extraOpts?.onBeforePromptWrite?.();
+          remoteSubmitted = true;
         }
         const remoteRes = await proxy.call<{
           delivered: boolean;
@@ -13468,11 +13468,11 @@ export class Hq2Daemon {
       let tmuxWriteStarted = false;
       try {
         if (directRoleKeys.length > 0 || extraOpts?.onBeforePromptWrite) {
-          tmuxWriteStarted = true;
           if (directRoleKeys.length > 0) {
             this.markRoleWakeupsSubmitting(session.id, [effectiveEvent]);
           }
           extraOpts?.onBeforePromptWrite?.();
+          tmuxWriteStarted = true;
         }
         await this.tmux.sendText(session.tmuxSession, promptText, true);
       } catch (err) {
@@ -16533,8 +16533,14 @@ export class Hq2Daemon {
         item.messageId === messageId,
     );
     if (!entry) return;
+    const prevSubmittingAt = entry.submittingAt;
     entry.submittingAt = new Date().toISOString();
-    this.saveState();
+    try {
+      this.saveState();
+    } catch (err) {
+      entry.submittingAt = prevSubmittingAt;
+      throw err;
+    }
   }
 
   private hasDurableWakeupAcceptance(
@@ -16849,7 +16855,7 @@ export class Hq2Daemon {
           if (!firstItem) break;
 
           if (!options?.bypassChatterBudget) {
-            if (!this.boardRouter.tryConsumeChatterBudget(ch, nowMs)) {
+            if (this.boardRouter.isChannelChatterTripped(ch, nowMs)) {
               this.scheduleDeferredChatterFlush(ch, nowMs);
               break;
             }
@@ -16934,8 +16940,8 @@ export class Hq2Daemon {
                   undefined,
                   {
                     onBeforePromptWrite: () => {
-                      writeStarted = true;
                       this.markDeferredChatterWakeupSubmitting(ch, item.sessionId, item.messageId);
+                      writeStarted = true;
                     },
                     onBeforeUncertainSave: commitUncertainInMemory,
                   },
@@ -17018,6 +17024,9 @@ export class Hq2Daemon {
             channelHadRetainedFailure = true;
           }
           if (removedCount > 0) {
+            if (!options?.bypassChatterBudget) {
+              this.boardRouter.tryConsumeChatterBudget(ch, nowMs);
+            }
             flushedMessages += 1;
             flushedWakeups += removedCount;
           }

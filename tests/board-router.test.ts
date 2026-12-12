@@ -2921,4 +2921,137 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
     await runScenario("lost-after-reader");
     await runScenario("confirmed-control");
   });
+
+  it("Astra #91 / A100@4: rolls back submittingAt and retries cleanly when saveState fails inside onBeforePromptWrite before stdin.write", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-chatter-prewrite-storage-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    const threadChannels = new Map<string, string>();
+    let msgSeq = 1;
+    const boardRouter = new BoardRouter({
+      boardConfig: { scope: "acme", name: "hq2" },
+      chatterMaxWakeups: 1,
+      chatterWindowMs: 5 * 60_000,
+      runner: async (_cmd, args) => {
+        if (args[1] === "reply") {
+          const threadId = args[2]!;
+          const text = args[3]!;
+          const asIdx = args.indexOf("--as");
+          const asProfile = asIdx >= 0 ? args[asIdx + 1] : undefined;
+          const channel = threadChannels.get(threadId) ?? "hq/improve";
+          const id = `msg_prewrite_${msgSeq++}`;
+          return {
+            stdout: JSON.stringify({
+              id,
+              channel,
+              threadId,
+              parentId: threadId,
+              text,
+              createdAt: new Date().toISOString(),
+              by: asProfile ? { profile: asProfile } : { handle: "operator" },
+            }),
+            stderr: "",
+          };
+        }
+        return { stdout: JSON.stringify({ messages: [], cursor: "cur_pw" }), stderr: "" };
+      },
+    });
+
+    let watchingHeldMsgId: string | null = null;
+    let frames = 0;
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(hq2Home),
+      boardRouter,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      spawnProtocolProcess: () => {
+        const child = new AutoAckProtocolChild();
+        child.stdin.on("data", (chunk: Buffer) => {
+          if (watchingHeldMsgId && chunk.toString().includes(watchingHeldMsgId)) {
+            frames += 1;
+          }
+        });
+        return child as unknown as ChildProcess;
+      },
+    });
+    cleanups.push(() => daemon.shutdown({ stopSessions: true }).catch(() => {}));
+    await daemon.start({ listenSocket: false });
+
+    const { team } = await daemon.createTeam({ name: "improve", cwd: hq2Home, slots: [] });
+    const neon = await daemon.createSession({
+      name: "neon",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-neon",
+    });
+    const fable = await daemon.createSession({
+      name: "fable",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-fable",
+    });
+    const threadId = "th_prewrite_storage";
+    threadChannels.set(threadId, team.boardChannel);
+
+    // Prime slot (1/1) so fable has a warm persistent driver, then hold a 2nd message
+    await daemon.replyBoardThread(threadId, "@fable prime warm driver", {
+      asProfile: neon.boardProfile,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const held = await daemon.replyBoardThread(threadId, "@fable prewrite storage failure test", {
+      asProfile: neon.boardProfile,
+    });
+    expect(held?.hq2Delivery?.suppressedSessionIds).toEqual([fable.id]);
+    watchingHeldMsgId = held!.id;
+
+    // Inject ONE storage failure specifically when `submittingAt` is being persisted in saveState()
+    const dAny = daemon as unknown as {
+      saveState: () => void;
+      state: {
+        deferredChatterWakeups?: Array<{ messageId: string; submittingAt?: string }>;
+        chatterUncertainDeliveries?: unknown[];
+      };
+    };
+    const origSaveState = dAny.saveState.bind(daemon);
+    let injectedOnce = false;
+    dAny.saveState = () => {
+      if (
+        !injectedOnce &&
+        dAny.state.deferredChatterWakeups?.some(
+          (item) => item.messageId === held!.id && Boolean(item.submittingAt),
+        )
+      ) {
+        injectedOnce = true;
+        throw new Error("ENOSPC: simulated pre-write checkpoint failure");
+      }
+      origSaveState();
+    };
+
+    // 1st flush fails during pre-write checkpoint -> { frames: 0, held: 1, uncertain: 0 }, submittingAt rolled back!
+    const tFlush = Date.now() + 6 * 60_000;
+    await daemon.flushDeferredChatterWakeups({ nowMs: tFlush });
+    expect(injectedOnce).toBe(true);
+    expect(frames).toBe(0);
+    expect(dAny.state.deferredChatterWakeups).toHaveLength(1);
+    expect(dAny.state.deferredChatterWakeups![0]!.submittingAt).toBeUndefined();
+    expect(dAny.state.chatterUncertainDeliveries).toBeUndefined();
+    const { awaiting: awaitingAfterFail } = buildActivityItems({
+      snapshot: daemon.getSnapshot(),
+      threads: [],
+      transcriptsBySession: new Map(),
+    });
+    expect(awaitingAfterFail.filter((i) => i.kind === "chatter_hold")).toHaveLength(0);
+
+    // 2nd flush after storage recovers -> { frames: 1, held: 0, uncertain: 0 }!
+    await daemon.flushDeferredChatterWakeups({ nowMs: tFlush + 1_000 });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(frames).toBe(1);
+    expect(dAny.state.deferredChatterWakeups).toBeUndefined();
+    expect(dAny.state.chatterUncertainDeliveries).toBeUndefined();
+  });
 });
