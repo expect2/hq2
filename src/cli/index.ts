@@ -23,6 +23,7 @@ import {
   formatLinuxLingerWarning,
   installBootPersistence,
   readPendingUpgradeNotice,
+  removeHq2InstallerPathBlocks,
   uninstallBootPersistence,
 } from "../daemon/boot.js";
 import {
@@ -361,6 +362,12 @@ export async function runCli(argv: string[]): Promise<void> {
         const flags = parseFlags(rest);
         let diag: Record<string, unknown>;
         try {
+          await client.call("harnesses.refresh").catch((err) => {
+            if (/Unknown RPC method/i.test(err instanceof Error ? err.message : String(err))) {
+              return;
+            }
+            throw err;
+          });
           diag = await client.call<Record<string, unknown>>("daemon.diag");
         } catch (err) {
           const diagnosis = formatDaemonConnectFailureDiagnosis(err);
@@ -1568,13 +1575,14 @@ export async function handleTeam(client: Hq2Client, args: string[]): Promise<voi
       }));
     }
 
+    const refreshedHarnesses = await client
+      .call<DaemonSnapshot["harnesses"]>("harnesses.refresh")
+      .catch(() => null);
+
     if (slots.length > 0 && !flags.has("allow-missing-cli")) {
       let snap = await client.snapshot();
-      const refreshed = await client
-        .call<DaemonSnapshot["harnesses"]>("harnesses.refresh")
-        .catch(() => null);
-      if (Array.isArray(refreshed) && refreshed.length > 0) {
-        snap = { ...snap, harnesses: refreshed };
+      if (Array.isArray(refreshedHarnesses) && refreshedHarnesses.length > 0) {
+        snap = { ...snap, harnesses: refreshedHarnesses };
       }
       validateTeamSlotHarnesses(slots, snap);
     }
@@ -2055,7 +2063,7 @@ async function handleHost(client: Hq2Client, args: string[]): Promise<void> {
   throw new Error("Usage: hq2 host add | ls | doctor | rm");
 }
 
-async function handleBoard(client: Hq2Client, args: string[]): Promise<void> {
+export async function handleBoard(client: Hq2Client, args: string[]): Promise<void> {
   const [sub, ...rest] = args;
   if (!sub || sub === "status") {
     const status = await client.call<BoardAuthStatus>("board.status", { includeTeams: true });
@@ -2361,7 +2369,10 @@ async function handleBoard(client: Hq2Client, args: string[]): Promise<void> {
           callerSessionId: identity.callerSessionId,
         });
       } catch (err) {
-        if (/Unknown RPC method/i.test(err instanceof Error ? err.message : String(err))) {
+        if (
+          snap?.boardConfigured !== false &&
+          /Unknown RPC method/i.test(err instanceof Error ? err.message : String(err))
+        ) {
           // Running hq2d predates `board.postAs` — fall back to `vercel board post --as`
           // so attributed agent posts NEVER silently post under the human's Vercel account!
           msg = fallbackVercelBoardWrite("post", {
@@ -2386,8 +2397,9 @@ async function handleBoard(client: Hq2Client, args: string[]): Promise<void> {
       console.log(JSON.stringify(msg, null, 2));
       return;
     }
+    const postedChannel = (msg?.channel ?? channel).replace(/^#/, "");
     console.log(
-      `Posted to #${msg?.channel ?? channel}${identity.asProfile ? ` as @${identity.asProfile}` : ""}${msg?.id ? ` (${msg.id})` : ""}.`,
+      `Posted to #${postedChannel}${identity.asProfile ? ` as @${identity.asProfile}` : ""}${msg?.id ? ` (${msg.id})` : ""}.`,
     );
     const postSuppressionWarn = formatBoardWakeSuppressionWarning(msg, snap?.sessions);
     if (postSuppressionWarn) {
@@ -5751,8 +5763,19 @@ export interface UninstallResult {
   removedBinPath?: string;
   keptBinPath?: string;
   removedSkillPaths: string[];
+  removedEmptySkillDirs: string[];
+  cleanedProfilePaths: string[];
   purgedHq2Home?: string;
   keptHq2Home?: string;
+}
+
+export function formatUninstallKeptDataHint(keptHq2Home: string): string {
+  const appEntry = join(keptHq2Home, "app", "bin", "hq2.mjs");
+  const quotePath = (p: string) => (/\s/.test(p) ? `"${p}"` : p);
+  if (existsSync(appEntry)) {
+    return `Kept hq2 data & state at ${keptHq2Home} (to delete it completely, run \`${quotePath(appEntry)} uninstall --purge\` or \`rm -rf ${quotePath(keptHq2Home)}\`).`;
+  }
+  return `Kept hq2 data & state at ${keptHq2Home} (to delete it completely, run \`rm -rf ${quotePath(keptHq2Home)}\`).`;
 }
 
 export function assertSafePurgeTarget(
@@ -5850,6 +5873,7 @@ export async function performUninstall(options?: UninstallOptions): Promise<Unin
   }
 
   const skillRes = uninstallHq2Skill({ homeDir, hq2Home });
+  const profileRes = removeHq2InstallerPathBlocks({ homeDir, binDir });
 
   let purgedHq2Home: string | undefined;
   let keptHq2Home: string | undefined;
@@ -5869,6 +5893,8 @@ export async function performUninstall(options?: UninstallOptions): Promise<Unin
     removedBinPath,
     keptBinPath,
     removedSkillPaths: skillRes.removedPaths,
+    removedEmptySkillDirs: skillRes.removedEmptyDirs,
+    cleanedProfilePaths: profileRes.cleanedPaths,
     purgedHq2Home,
     keptHq2Home,
   };
@@ -5939,12 +5965,13 @@ async function handleUninstall(args: string[]): Promise<void> {
   for (const p of res.removedSkillPaths) {
     console.log(`Removed skill: ${p}`);
   }
+  for (const p of res.cleanedProfilePaths) {
+    console.log(`Cleaned PATH entry from: ${p}`);
+  }
   if (res.purgedHq2Home) {
     console.log(`Purged hq2 data directory: ${res.purgedHq2Home}`);
   } else if (res.keptHq2Home) {
-    console.log(
-      `Kept hq2 data & state at ${res.keptHq2Home} (re-run with \`hq2 uninstall --purge\` to delete it completely).`,
-    );
+    console.log(formatUninstallKeptDataHint(res.keptHq2Home));
   }
   console.log("hq2 uninstalled.");
 }

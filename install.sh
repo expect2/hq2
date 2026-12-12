@@ -82,7 +82,21 @@ version_lt() {
   [ "$a_pat" -lt "$b_pat" ]
 }
 
-if ! command -v git >/dev/null 2>&1; then
+HAS_BREW=0
+if command -v brew >/dev/null 2>&1; then
+  HAS_BREW=1
+fi
+
+GIT_BIN="$(command -v git 2>/dev/null || true)"
+GIT_MISSING=0
+if [ -z "$GIT_BIN" ] || ! git --version >/dev/null 2>&1; then
+  GIT_MISSING=1
+elif [ "$OS_NAME" = "Darwin" ] && [ "$GIT_BIN" = "/usr/bin/git" ]; then
+  if ! xcode-select -p >/dev/null 2>&1; then
+    GIT_MISSING=1
+  fi
+fi
+if [ "$GIT_MISSING" -eq 1 ]; then
   MISSING_DEPS+=("git")
 fi
 
@@ -112,9 +126,13 @@ if [ "${#MISSING_DEPS[@]}" -gt 0 ]; then
   for dep in "${MISSING_DEPS[@]}"; do
     case "$dep" in
       git)
-        printf "  • \033[1mgit\033[0m is not installed.\n" >&2
+        printf "  • \033[1mgit\033[0m is not installed or unavailable.\n" >&2
         if [ "$OS_NAME" = "Darwin" ]; then
-          printf "    Install with: xcode-select --install   (or: brew install git)\n\n" >&2
+          printf "    macOS needs Apple's Command Line Tools: run xcode-select --install, then re-run this installer\n" >&2
+          if [ "$HAS_BREW" -eq 1 ]; then
+            printf "    (or install with Homebrew: brew install git)\n" >&2
+          fi
+          printf "\n" >&2
         else
           printf "    Install with:\n" >&2
           printf "      Ubuntu/Debian: sudo apt update && sudo apt install -y git\n" >&2
@@ -125,7 +143,14 @@ if [ "${#MISSING_DEPS[@]}" -gt 0 ]; then
       tmux)
         printf "  • \033[1mtmux\033[0m is not installed (hq2 uses an isolated 'tmux -L hq2' server for agent PTYs).\n" >&2
         if [ "$OS_NAME" = "Darwin" ]; then
-          printf "    Install with: brew install tmux\n\n" >&2
+          if [ "$HAS_BREW" -eq 1 ]; then
+            printf "    Install with: brew install tmux\n\n" >&2
+          else
+            printf "    Homebrew is not installed. Install Homebrew first:\n" >&2
+            printf '      /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"\n' >&2
+            printf "    Then install tmux:\n" >&2
+            printf "      brew install tmux\n\n" >&2
+          fi
         else
           printf "    Install with:\n" >&2
           printf "      Ubuntu/Debian: sudo apt update && sudo apt install -y tmux\n" >&2
@@ -140,7 +165,18 @@ if [ "${#MISSING_DEPS[@]}" -gt 0 ]; then
         else
           printf "  • \033[1mbun (>= 1.4.4)\033[0m is not installed.\n" >&2
           if [ "$OS_NAME" = "Darwin" ]; then
-            printf "    Install with: curl -fsSL https://bun.sh/install | bash   (or: brew install oven-sh/bun/bun)\n\n" >&2
+            if [ "$HAS_BREW" -eq 1 ]; then
+              printf "    Install with Homebrew (recommended): brew install oven-sh/bun/bun\n" >&2
+              printf "    Or with the official script:         curl -fsSL https://bun.sh/install | bash\n" >&2
+              printf "    If using the curl installer on fresh macOS, add Bun to ~/.zprofile:\n" >&2
+              printf '      export PATH="$HOME/.bun/bin:$PATH"\n' >&2
+              printf "    Then open a new shell or run: source ~/.zprofile\n\n" >&2
+            else
+              printf "    Install with: curl -fsSL https://bun.sh/install | bash\n" >&2
+              printf "    Then add Bun to ~/.zprofile (bun.sh/install skips profile edits if ~/.zshrc is absent):\n" >&2
+              printf '      export PATH="$HOME/.bun/bin:$PATH"\n' >&2
+              printf "    Open a new shell or run: source ~/.zprofile\n\n" >&2
+            fi
           else
             printf "    Install with: curl -fsSL https://bun.sh/install | bash\n\n" >&2
           fi

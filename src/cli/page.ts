@@ -23,6 +23,7 @@ const OPERATOR_ONLY_PAGE_SUBCOMMANDS = new Set([
 
 export interface PageCliDeps {
   stdinText?: () => Promise<string>;
+  stdinIsTTY?: boolean;
   stdout?: (line: string) => void;
   stderr?: (line: string) => void;
   env?: NodeJS.ProcessEnv;
@@ -127,14 +128,53 @@ async function callRemotePageServer<T>(
   return parsed as T;
 }
 
+function printPageRunHelp(out: (line: string) => void): void {
+  out(
+    [
+      "hq2 page run — execute a Level 2 Code Mode script against a Living Page",
+      "",
+      "Usage:",
+      "  hq2 page run [--thread <threadId>] [--workspace <id>] --json-stdin",
+      "",
+      "Input (JSON on stdin):",
+      '  printf \'%s\' \'{"threadId":"<threadId>","code":"return await page.read();"}\' | hq2 page run --json-stdin',
+    ].join("\n"),
+  );
+}
+
+function printPageApplyHelp(out: (line: string) => void): void {
+  out(
+    [
+      "hq2 page apply — apply an atomic batch of operations to a Living Page",
+      "",
+      "Usage:",
+      "  hq2 page apply [--thread <threadId>] [--workspace <id>] --json-stdin",
+      "",
+      "Input (JSON on stdin):",
+      '  printf \'%s\' \'{"threadId":"<threadId>","opId":"op-1","ops":[...]}\' | hq2 page apply --json-stdin',
+    ].join("\n"),
+  );
+}
+
 export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<void> {
   const env = deps?.env ?? process.env;
   const out = deps?.stdout ?? ((line: string) => console.log(line));
   const readStdin = deps?.stdinText ?? readAllStdin;
+  const isStdinTty = deps?.stdinIsTTY ?? (deps?.stdinText ? false : Boolean(process.stdin.isTTY));
 
   const [sub, ...subArgs] = rest;
   if (!sub || sub === "-h" || sub === "--help" || sub === "help") {
     printPageHelp(out);
+    return;
+  }
+  if (subArgs.includes("-h") || subArgs.includes("--help")) {
+    if (sub === "run") {
+      printPageRunHelp(out);
+    } else if (sub === "apply") {
+      printPageApplyHelp(out);
+    } else {
+      printPageHelp(out);
+    }
     return;
   }
 
@@ -270,6 +310,11 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
     case "read": {
       let payload: Record<string, unknown> = {};
       if (flags.has("json-stdin")) {
+        if (isStdinTty) {
+          throw new Error(
+            "hq2 page read --json-stdin requires piped JSON input on stdin (refusing to block on an interactive TTY).\nUsage: printf '%s' '{\"threadId\":\"<threadId>\"}' | hq2 page read --json-stdin",
+          );
+        }
         const raw = (await readStdin()).trim();
         payload = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
       } else {
@@ -298,6 +343,17 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
     }
 
     case "apply": {
+      if (isStdinTty) {
+        throw new Error(
+          [
+            "hq2 page apply requires JSON input on stdin (refusing to block on an interactive TTY).",
+            "",
+            "Usage:",
+            "  hq2 page apply [--thread <threadId>] [--workspace <id>] --json-stdin",
+            '  printf \'%s\' \'{"threadId":"<threadId>","opId":"op-1","ops":[...]}\' | hq2 page apply --json-stdin',
+          ].join("\n"),
+        );
+      }
       const raw = (await readStdin()).trim();
       if (!raw) throw new Error("hq2 page apply requires JSON input on stdin (--json-stdin).");
       const payload = JSON.parse(raw) as Record<string, unknown>;
@@ -318,6 +374,17 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
     }
 
     case "run": {
+      if (isStdinTty) {
+        throw new Error(
+          [
+            "hq2 page run requires JSON input on stdin (refusing to block on an interactive TTY).",
+            "",
+            "Usage:",
+            "  hq2 page run [--thread <threadId>] [--workspace <id>] --json-stdin",
+            '  printf \'%s\' \'{"threadId":"<threadId>","code":"return await page.read();"}\' | hq2 page run --json-stdin',
+          ].join("\n"),
+        );
+      }
       const raw = (await readStdin()).trim();
       if (!raw) throw new Error("hq2 page run requires JSON input on stdin (--json-stdin).");
       const payload = JSON.parse(raw) as Record<string, unknown>;

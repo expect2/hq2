@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -42,6 +42,30 @@ function makeTempHome(prefix = "hq2-pp-cov-"): string {
     }
   });
   return dir;
+}
+
+async function waitForPausedMarker(
+  worker: ReturnType<typeof spawn>,
+  markerPath: string,
+  stderrChunks: string[],
+  timeoutMs = 20_000,
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(markerPath)) {
+      const content = readFileSync(markerPath, "utf8");
+      if (content.length > 0) return content;
+    }
+    if (worker.exitCode !== null || worker.signalCode !== null) {
+      throw new Error(
+        `Worker exited before writing ${markerPath} (code=${worker.exitCode}, signal=${worker.signalCode}): ${stderrChunks.join("").trim()}`,
+      );
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(
+    `Timed out after ${timeoutMs}ms waiting for ${markerPath} (worker exitCode=${worker.exitCode}, signal=${worker.signalCode}): ${stderrChunks.join("").trim()}`,
+  );
 }
 
 function makeFakeTmux(
@@ -2308,12 +2332,12 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
         '  if (req.id == null) return;',
         '  let result = {};',
         '  if (req.method === "thread/start" || req.method === "thread/resume") {',
-        '    if (pauseAt === "before") { fs.writeFileSync(dir + "/paused", "in handshake"); return; }',
+        '    if (pauseAt === "before") { fs.writeFileSync(dir + "/paused.tmp", "in handshake"); fs.renameSync(dir + "/paused.tmp", dir + "/paused"); return; }',
         '    result = { thread: { id: "thread-" + member } };',
         '  }',
         '  if (req.method === "turn/start") {',
         '    fs.appendFileSync(dir + "/actions.jsonl", JSON.stringify({ member, text: req.params.input[0].text }) + "\\n");',
-        '    if (pauseAt === "after-write") { fs.writeFileSync(dir + "/paused", "received turn/start"); return; }',
+        '    if (pauseAt === "after-write") { fs.writeFileSync(dir + "/paused.tmp", "received turn/start"); fs.renameSync(dir + "/paused.tmp", dir + "/paused"); return; }',
         '    result = { turn: { id: "turn-" + member } };',
         '  }',
         '  process.stdout.write(JSON.stringify({ id: req.id, result }) + "\\n");',
@@ -2355,16 +2379,19 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
       await daemon.shutdown();
 
       const modulePath = join(process.cwd(), "src", "daemon", "index.ts");
-      const worker = spawn("bun", [workerPath, home, pause, modulePath], { stdio: "ignore" });
+      const workerStderr: string[] = [];
+      const worker = spawn("bun", [workerPath, home, pause, modulePath], {
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+      worker.stderr?.on("data", (chunk: Buffer | string) => {
+        workerStderr.push(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+      });
       const stopped = new Promise<void>((resolve, reject) => {
         worker.once("close", () => resolve());
         worker.once("error", reject);
       });
       try {
-        await vi.waitFor(
-          () => expect(readFileSync(join(home, "paused"), "utf8")).toBeTruthy(),
-          { timeout: 5_000 },
-        );
+        await waitForPausedMarker(worker, join(home, "paused"), workerStderr, 20_000);
         worker.kill("SIGKILL");
         await stopped;
       } finally {
@@ -2417,7 +2444,7 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
           ?.roleDelivery,
       ).toBeUndefined();
     },
-    12_000,
+    30_000,
   );
 
   it.each(["direct", "merged", "steering", "tmux"] as const)(
@@ -2458,7 +2485,8 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
         '  if (req.method === "turn/start" || req.method === "turn/steer") {',
         '    fs.appendFileSync(dir + "/actions.jsonl", JSON.stringify({ member, method: req.method, text: req.params.input[0].text }) + "\\n");',
         '    if (pauseAt === "after-write" && req.params.input[0].text.includes("Please verify the opening receipt.")) {',
-        '      fs.writeFileSync(dir + "/paused", "received " + req.method);',
+        '      fs.writeFileSync(dir + "/paused.tmp", "received " + req.method);',
+        '      fs.renameSync(dir + "/paused.tmp", dir + "/paused");',
         '      return;',
         '    }',
         '    result = { turn: { id: "turn-" + member } };',
@@ -2525,7 +2553,8 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
             'rl.on("line", (text) => {',
             '  if (!text.includes("Please verify the opening receipt.")) return;',
             '  fs.appendFileSync(dir + "/actions.jsonl", JSON.stringify({ member: "cover", method: "tmux", text }) + "\\n");',
-            '  fs.writeFileSync(dir + "/paused", "terminal received line");',
+            '  fs.writeFileSync(dir + "/paused.tmp", "terminal received line");',
+            '  fs.renameSync(dir + "/paused.tmp", dir + "/paused");',
             '});',
           ].join("\n"),
         );
@@ -2546,20 +2575,21 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
       }
 
       const modulePath = join(process.cwd(), "src", "daemon", "index.ts");
+      const workerStderr: string[] = [];
       const worker = spawn(
         "bun",
         [workerPath, home, "after-write", modulePath, path, message.id, targetText],
-        { stdio: "ignore", env: { ...process.env, HQ2_TMUX_SOCKET: socket } },
+        { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, HQ2_TMUX_SOCKET: socket } },
       );
+      worker.stderr?.on("data", (chunk: Buffer | string) => {
+        workerStderr.push(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+      });
       const stopped = new Promise<void>((resolve, reject) => {
         worker.once("close", () => resolve());
         worker.once("error", reject);
       });
       try {
-        await vi.waitFor(
-          () => expect(readFileSync(join(home, "paused"), "utf8")).toBeTruthy(),
-          { timeout: 5_000 },
-        );
+        await waitForPausedMarker(worker, join(home, "paused"), workerStderr, 20_000);
         worker.kill("SIGKILL");
         await stopped;
       } finally {
@@ -2618,7 +2648,7 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
           ?.roleDelivery,
       ).toBeUndefined();
     },
-    12_000,
+    30_000,
   );
 
   it.each(["confirmed", "lost"] as const)(

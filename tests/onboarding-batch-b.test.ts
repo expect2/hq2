@@ -11,6 +11,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -19,12 +20,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   enrichDiagnosticsWithBuildInfo,
   formatDaemonConnectFailureDiagnosis,
+  handleBoard,
   handleDaemonRestart,
   handleTeam,
   printDiagnosticsSummary,
   runCli,
   waitForSupervisedDaemonReady,
 } from "../src/cli/index.js";
+import { runPageCli } from "../src/cli/page.js";
 import { writePendingUpgradeNotice } from "../src/daemon/boot.js";
 import { BoardRouter } from "../src/daemon/board-router.js";
 import { Hq2Client } from "../src/daemon/client.js";
@@ -42,6 +45,14 @@ import {
   resolveHarnessBinary,
 } from "../src/daemon/harnesses/registry.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
+import { ensureHq2AgentSkills } from "../src/daemon/skill-install.js";
+import { getTuiLogPath } from "../src/shared/logger.js";
+import {
+  isBenignTerminalCloseError,
+  isBenignTuiTeardownLog,
+  mount,
+  useApp,
+} from "../src/tui/session.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
 import type {
   AgentSession,
@@ -2427,5 +2438,387 @@ describe("Onboarding Batch D (R3, R4, R6)", () => {
 
     expect(res.signal).toBeNull();
     expect(res.code).toBe(0);
+  });
+});
+
+describe("Onboarding Batch F: M3 (local-only board CLI), M4 (immediate probe/skill refresh), M5 (page run --help & TTY), M7 (clean TUI exit)", () => {
+  it("M3: local-only mode makes `hq2 board post` and `hq2 board read <channel>` work across #hq/foo, hq/foo, foo, team:<id>, group:<id> with --as & HQ2_SESSION_ID", async () => {
+    const hq2Home = makeTempDir("hq2-batch-f-m3-");
+    const team: Team = {
+      id: "team-foo",
+      name: "foo",
+      boardChannel: "hq/foo",
+      cwd: hq2Home,
+      createdAt: new Date().toISOString(),
+    };
+    const agentSess: AgentSession = {
+      id: "sess-foo-lead",
+      name: "lead",
+      teamId: team.id,
+      boardProfile: "foo-lead",
+      host: "local",
+      harness: "claude",
+      settings: {},
+      cwd: hq2Home,
+      tmuxSession: "hq2-sess-foo-lead",
+      runtimeMode: "interactive",
+      desiredState: "running",
+      status: "completed",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      createdAt: new Date().toISOString(),
+      lastActivityAt: new Date().toISOString(),
+    };
+    writeFileSync(
+      join(hq2Home, "state.json"),
+      JSON.stringify({ version: 1, teams: [team], sessions: [agentSess], hosts: [] }, null, 2),
+      "utf8",
+    );
+
+    const vercelCalls: string[][] = [];
+    const boardRouter = new BoardRouter({
+      boardConfig: undefined, // local-only mode
+      runner: async (_cmd, args) => {
+        vercelCalls.push(args);
+        throw new Error("spawn vercel ENOENT");
+      },
+      useDirectHttp: false,
+    });
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(undefined, ["hq2-sess-foo-lead"]),
+      boardRouter,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+    });
+    cleanups.push(() => daemon.shutdown());
+    await daemon.start({ listenSocket: true });
+
+    // Create a local group conversation as well
+    const group = daemon.workspaceStore.createGroup({
+      name: "ops-sync",
+      memberSessionIds: [agentSess.id],
+    });
+
+    const client = new Hq2Client({ hq2Home, autoStart: false });
+    cleanups.push(() => client.close());
+    await client.connect();
+
+    const logs: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((...args) => {
+      logs.push(args.join(" "));
+    });
+    cleanups.push(() => logSpy.mockRestore());
+
+    // 1. Human post via `#hq/foo`
+    logs.length = 0;
+    await handleBoard(client, ["post", "#hq/foo", "Human kickoff in local-only mode", "--json"]);
+    const post1 = JSON.parse(logs.join("\n")) as BoardMessage;
+    expect(post1.id).toMatch(/^local_/);
+    expect(post1.channel).toBe("hq/foo");
+    expect(post1.by?.name).toBe("you");
+
+    // 2. Agent post via `hq/foo` with `--as foo-lead`
+    logs.length = 0;
+    await handleBoard(client, ["post", "hq/foo", "Agent reply via --as", "--as", "foo-lead", "--json"]);
+    const post2 = JSON.parse(logs.join("\n")) as BoardMessage;
+    expect(post2.id).toMatch(/^local_/);
+    expect(post2.channel).toBe("hq/foo");
+    expect(post2.by?.profile).toBe("foo-lead");
+
+    // 3. Agent post via bare `foo` using HQ2_SESSION_ID attribution
+    const prevSid = process.env.HQ2_SESSION_ID;
+    const prevProf = process.env.HQ2_BOARD_PROFILE;
+    try {
+      process.env.HQ2_SESSION_ID = agentSess.id;
+      delete process.env.HQ2_BOARD_PROFILE;
+      logs.length = 0;
+      await handleBoard(client, ["post", "foo", "Attributed via HQ2_SESSION_ID", "--json"]);
+      const post3 = JSON.parse(logs.join("\n")) as BoardMessage;
+      expect(post3.id).toMatch(/^local_/);
+      expect(post3.channel).toBe("hq/foo");
+      expect(post3.by?.profile).toBe("foo-lead");
+    } finally {
+      if (prevSid === undefined) delete process.env.HQ2_SESSION_ID;
+      else process.env.HQ2_SESSION_ID = prevSid;
+      if (prevProf === undefined) delete process.env.HQ2_BOARD_PROFILE;
+      else process.env.HQ2_BOARD_PROFILE = prevProf;
+    }
+
+    // 4. Post via `team:<id>` and `group:<id>`
+    logs.length = 0;
+    await handleBoard(client, ["post", `team:${team.id}`, "Posted by team id", "--json"]);
+    const postTeamId = JSON.parse(logs.join("\n")) as BoardMessage;
+    expect(postTeamId.channel).toBe("hq/foo");
+
+    logs.length = 0;
+    await handleBoard(client, ["post", `group:${group.id}`, "Posted by group id", "--json"]);
+    const postGroupId = JSON.parse(logs.join("\n")) as BoardMessage;
+    expect(postGroupId.channel).toBe(group.boardChannel);
+
+    // 5. Read back via `#hq/foo`, `hq/foo`, `foo`, `team:<id>`, `group:<id>`, and thread ID
+    for (const selector of ["#hq/foo", "hq/foo", "foo", `team:${team.id}`]) {
+      logs.length = 0;
+      await handleBoard(client, ["read", selector, "--json"]);
+      const threads = JSON.parse(logs.join("\n")) as Array<{ id: string; title: string; channel: string }>;
+      expect(threads.length).toBeGreaterThanOrEqual(4);
+      expect(threads.some((t) => t.id === post1.id)).toBe(true);
+      expect(threads.some((t) => t.id === post2.id)).toBe(true);
+      expect(threads.some((t) => t.id === postTeamId.id)).toBe(true);
+    }
+
+    logs.length = 0;
+    await handleBoard(client, ["read", `group:${group.id}`, "--json"]);
+    const groupThreads = JSON.parse(logs.join("\n")) as Array<{ id: string; channel: string }>;
+    expect(groupThreads.some((t) => t.id === postGroupId.id)).toBe(true);
+
+    logs.length = 0;
+    await handleBoard(client, ["read", post2.id]);
+    expect(logs.join("\n")).toContain("Agent reply via --as");
+    expect(logs.join("\n")).toContain("@foo-lead");
+
+    // 6. Unknown channel fails cleanly with local hint instead of invoking vercel
+    await expect(
+      handleBoard(client, ["post", "nonexistent-ch", "Should fail locally"]),
+    ).rejects.toThrow(/No local team or group matches channel.*#hq\/foo/i);
+    expect(vercelCalls).toHaveLength(0);
+  });
+
+  it("M3: preserves Vercel Board routing when Board IS configured", async () => {
+    const hq2Home = makeTempDir("hq2-batch-f-m3-configured-");
+    writeFileSync(
+      join(hq2Home, "config.json"),
+      JSON.stringify({ board: { url: "https://board.test.local" } }, null, 2),
+      "utf8",
+    );
+    const runnerCalls: string[][] = [];
+    const boardRouter = new BoardRouter({
+      boardConfig: { url: "https://board.test.local" },
+      runner: async (_cmd, args) => {
+        runnerCalls.push(args);
+        if (args[0] === "board" && args[1] === "post") {
+          return {
+            stdout: JSON.stringify({
+              message: {
+                id: "msg_remote_1",
+                channel: args[2],
+                text: args[3],
+                createdAt: new Date().toISOString(),
+                by: { name: "meir" },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        return {
+          stdout: JSON.stringify({
+            messages: [
+              {
+                id: "msg_remote_1",
+                channel: "hq/foo",
+                text: "Remote board post",
+                createdAt: new Date().toISOString(),
+                by: { name: "meir" },
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      },
+      useDirectHttp: false,
+    });
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(),
+      boardRouter,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+    });
+    cleanups.push(() => daemon.shutdown());
+    await daemon.start({ listenSocket: false });
+
+    const posted = await daemon.postBoardMessage("hq/foo", "Remote board post");
+    expect(posted?.id).toBe("msg_remote_1");
+    const threads = await daemon.listBoardThreads("hq/foo");
+    expect(threads.some((t) => t.id === "msg_remote_1")).toBe(true);
+    expect(runnerCalls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("M4: `hq2 doctor` and `hq2 team start` refresh harness probes and trigger ensureHarnessSkillLinks immediately", async () => {
+    const tmp = makeTempDir("hq2-batch-f-m4-");
+    const fakeHome = join(tmp, "home");
+    const hq2Home = join(fakeHome, ".hq2");
+    mkdirSync(hq2Home, { recursive: true });
+    // Pre-install primary skill (~/.agents/skills/hq2) while ~/.codex & ~/.grok do NOT exist yet
+    ensureHq2AgentSkills({ homeDir: fakeHome, hq2Home });
+    expect(existsSync(join(fakeHome, ".codex", "skills", "hq2"))).toBe(false);
+
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      homeDir: fakeHome,
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: true,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+    });
+    cleanups.push(() => daemon.shutdown());
+    await daemon.start({ listenSocket: true });
+
+    // User installs codex after hq2d started -> ~/.codex appears
+    mkdirSync(join(fakeHome, ".codex"), { recursive: true });
+    expect(existsSync(join(fakeHome, ".codex", "skills", "hq2"))).toBe(false);
+
+    // 1. Running `hq2 doctor --json` against live daemon triggers harnesses.refresh + ensureHarnessSkillLinks immediately
+    const prevHq2Home = process.env.HQ2_HOME;
+    const prevSocket = process.env.HQ2_SOCKET;
+    const logs: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((...args) => {
+      logs.push(args.join(" "));
+    });
+    try {
+      process.env.HQ2_HOME = hq2Home;
+      process.env.HQ2_SOCKET = daemon.socketPath;
+      await runCli(["doctor", "--json"]);
+      expect(existsSync(join(fakeHome, ".codex", "skills", "hq2"))).toBe(true);
+    } finally {
+      logSpy.mockRestore();
+      if (prevHq2Home === undefined) delete process.env.HQ2_HOME;
+      else process.env.HQ2_HOME = prevHq2Home;
+      if (prevSocket === undefined) delete process.env.HQ2_SOCKET;
+      else process.env.HQ2_SOCKET = prevSocket;
+    }
+
+    // 2. User installs grok later -> `hq2 team start` (even with 0 agents!) refreshes harnesses and links ~/.grok/skills/hq2 immediately
+    mkdirSync(join(fakeHome, ".grok"), { recursive: true });
+    expect(existsSync(join(fakeHome, ".grok", "skills", "hq2"))).toBe(false);
+
+    const client = new Hq2Client({ hq2Home, autoStart: false });
+    cleanups.push(() => client.close());
+    await client.connect();
+    const logSpy2 = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await handleTeam(client, ["start", "m4-empty", "--cwd", fakeHome]);
+      expect(existsSync(join(fakeHome, ".grok", "skills", "hq2"))).toBe(true);
+    } finally {
+      logSpy2.mockRestore();
+    }
+  });
+
+  it("M5: `hq2 page run --help` / `-h` exits cleanly without reading stdin, and interactive TTY stdin refuses to hang", async () => {
+    const stdinSpy = vi.fn(async () => '{"threadId":"t1","code":"return 1;"}');
+
+    for (const flag of ["--help", "-h"]) {
+      const out: string[] = [];
+      await runPageCli(["run", flag], {
+        stdout: (line) => out.push(line),
+        stdinText: stdinSpy,
+        stdinIsTTY: true,
+      });
+      expect(out.join("\n")).toContain("hq2 page run");
+      expect(out.join("\n")).toContain("--json-stdin");
+    }
+    expect(stdinSpy).not.toHaveBeenCalled();
+
+    // Interactive TTY stdin without piped input throws usage error immediately without calling stdinText
+    await expect(
+      runPageCli(["run"], {
+        stdinIsTTY: true,
+        stdinText: stdinSpy,
+      }),
+    ).rejects.toThrow(/interactive TTY[\s\S]*Usage:/i);
+    expect(stdinSpy).not.toHaveBeenCalled();
+
+    // `hq2 page apply` also guards interactive TTY stdin
+    await expect(
+      runPageCli(["apply"], {
+        stdinIsTTY: true,
+        stdinText: stdinSpy,
+      }),
+    ).rejects.toThrow(/interactive TTY[\s\S]*Usage:/i);
+    expect(stdinSpy).not.toHaveBeenCalled();
+  });
+
+  it("M7: suppresses spurious `ot_session_post_stdout failed: OutputFailed` teardown errors on clean TUI exit while still logging real errors", async () => {
+    const outputFailedErr = Object.assign(
+      new Error("ot_session_post_stdout failed: OutputFailed"),
+      { name: "NativeError", status: -15 },
+    );
+    expect(isBenignTerminalCloseError(outputFailedErr)).toBe(true);
+    expect(isBenignTerminalCloseError(new Error("TypeError: undefined is not a function"))).toBe(
+      false,
+    );
+    expect(isBenignTuiTeardownLog([outputFailedErr], false)).toBe(true);
+    expect(
+      isBenignTuiTeardownLog(["Error disabling raw mode:", new Error("setRawMode failed with errno: 1")], true),
+    ).toBe(true);
+    expect(isBenignTuiTeardownLog(["Real bug in component"], true)).toBe(false);
+
+    // Mount with a real OpenTUI test renderer whose idle() and closed reject with OutputFailed on app.exit()
+    const hq2Home = makeTempDir("hq2-batch-f-m7-");
+    const prevHq2Home = process.env.HQ2_HOME;
+    process.env.HQ2_HOME = hq2Home;
+    try {
+      const { createTestRenderer } = createRequire(import.meta.url)(
+        "@opentui/core/testing",
+      ) as typeof import("@opentui/core/testing");
+      const setup = await createTestRenderer({ width: 80, height: 24, exitOnCtrlC: false });
+      const testRenderer = setup.renderer;
+
+      let rejectClosed!: (err: unknown) => void;
+      const rejectingClosed = new Promise<void>((_res, rej) => {
+        rejectClosed = rej;
+      });
+      const origDestroy = testRenderer.destroy.bind(testRenderer);
+      testRenderer.idle = () => Promise.reject(outputFailedErr);
+      Object.defineProperty(testRenderer, "closed", {
+        configurable: true,
+        get: () => rejectingClosed,
+      });
+      testRenderer.destroy = () => {
+        // Simulate OpenTUI emitting OutputFailed + raw mode noise during teardown
+        console.error(outputFailedErr);
+        console.error("Error disabling raw mode:", new Error("setRawMode failed with errno: 1"));
+        origDestroy();
+        rejectClosed(outputFailedErr);
+      };
+
+      const crashExit = vi.fn();
+      const crashWrite = vi.fn();
+      let exitFn: (() => void) | null = null;
+      function QuitHarness() {
+        const app = useApp();
+        exitFn = app.exit;
+        return null;
+      }
+
+      const mounted = await mount(createElement(QuitHarness), {
+        renderer: async () => testRenderer,
+        crash: { write: crashWrite, exit: crashExit },
+      });
+
+      await vi.waitFor(() => expect(exitFn).not.toBeNull(), { timeout: 2_000 });
+      exitFn!();
+      await mounted.waitUntilExit();
+
+      expect(crashExit).not.toHaveBeenCalled();
+      expect(crashWrite).not.toHaveBeenCalled();
+      const tuiLogPath = getTuiLogPath(hq2Home);
+      const tuiLogContent = existsSync(tuiLogPath) ? readFileSync(tuiLogPath, "utf8") : "";
+      expect(tuiLogContent).not.toContain("ot_session_post_stdout");
+      expect(tuiLogContent).not.toContain("OutputFailed");
+      expect(tuiLogContent).not.toContain("Error disabling raw mode");
+    } finally {
+      if (prevHq2Home === undefined) delete process.env.HQ2_HOME;
+      else process.env.HQ2_HOME = prevHq2Home;
+    }
   });
 });

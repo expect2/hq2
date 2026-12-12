@@ -169,6 +169,7 @@ import {
 import { classifySingleActionApproval } from "./approval-scope.js";
 import {
   BoardRouter,
+  buildThreadSummaries,
   formatInlineWakeupMessages,
   formatWakeupPrompt,
   helperChannelForTeam,
@@ -302,7 +303,7 @@ import {
   normalizeQuotaBucket,
   QuotaManager,
 } from "./quota.js";
-import { ensureHq2AgentSkills } from "./skill-install.js";
+import { ensureHarnessSkillLinks, ensureHq2AgentSkills } from "./skill-install.js";
 import {
   installPlugin,
   removePlugin,
@@ -8705,6 +8706,7 @@ export class Hq2Daemon {
   private async createTeamWithReservedNames(params: CreateTeamParams, slotNames: string[]): Promise<{ team: Team; sessions: AgentSession[] }> {
     const teamSlug = sanitizeSlug(params.name);
     if (!teamSlug) throw new Error("Team name is required.");
+    this.maybeLazilyLinkSkillsForNewHarnessDirs();
 
     const absCwd = resolve(params.cwd);
     const repoInfo = existsSync(absCwd) ? await inspectGitRepo(absCwd) : null;
@@ -12509,6 +12511,7 @@ export class Hq2Daemon {
   async startTeam(teamIdOrName: string): Promise<void> {
     const team = this.state.teams.find((t) => t.id === teamIdOrName || t.name === teamIdOrName);
     if (!team) throw new Error(`Team "${teamIdOrName}" not found.`);
+    await this.refreshHarnesses({ reason: "team-start" }).catch(() => {});
     const members = this.getMergedSessions().filter(
       (s) => s.teamId === team.id && s.kind !== "work" && s.kind !== "assistant",
     );
@@ -16921,7 +16924,152 @@ export class Hq2Daemon {
     return { persistentRules, initialPrompt };
   }
 
+  private resolveLocalConversationTarget(
+    channelOrRef: string,
+  ): { conversationId: string; channel: string } | null {
+    const raw = channelOrRef.trim();
+    if (!raw) return null;
+    const cleaned = raw.replace(/^#/, "");
+    const lower = cleaned.toLowerCase();
+
+    if (cleaned.startsWith("standalone:")) {
+      return { conversationId: cleaned, channel: cleaned };
+    }
+
+    const allTeams = this.getMergedTeams();
+    const allGroups = this.workspaceStore.getState().groups;
+
+    if (lower.startsWith("team:")) {
+      const ref = cleaned.slice("team:".length).trim();
+      const refLower = ref.toLowerCase();
+      const team = allTeams.find(
+        (t) =>
+          t.id === ref ||
+          t.id.toLowerCase() === refLower ||
+          t.name.toLowerCase() === refLower,
+      );
+      return team ? { conversationId: teamConversationId(team.id), channel: team.boardChannel } : null;
+    }
+
+    if (lower.startsWith("group:")) {
+      const ref = cleaned.slice("group:".length).trim();
+      const refLower = ref.toLowerCase();
+      const group = allGroups.find(
+        (g) =>
+          g.id === ref ||
+          g.id.toLowerCase() === refLower ||
+          g.name.toLowerCase() === refLower,
+      );
+      return group
+        ? { conversationId: groupConversationId(group.id), channel: group.boardChannel }
+        : null;
+    }
+
+    const norm = normalizeChannel(cleaned);
+    const hqNorm = norm.startsWith("hq/") ? norm : `hq/${norm}`;
+
+    const matchedTeam = allTeams.find((t) => {
+      const teamCh = normalizeChannel(t.boardChannel);
+      return (
+        teamCh === norm ||
+        teamCh === hqNorm ||
+        t.name.toLowerCase() === norm ||
+        t.id === cleaned
+      );
+    });
+    if (matchedTeam) {
+      return {
+        conversationId: teamConversationId(matchedTeam.id),
+        channel: matchedTeam.boardChannel,
+      };
+    }
+
+    const matchedGroup = allGroups.find((g) => {
+      const groupCh = normalizeChannel(g.boardChannel);
+      return (
+        groupCh === norm ||
+        groupCh === hqNorm ||
+        g.name.toLowerCase() === norm ||
+        g.id === cleaned
+      );
+    });
+    if (matchedGroup) {
+      return {
+        conversationId: groupConversationId(matchedGroup.id),
+        channel: matchedGroup.boardChannel,
+      };
+    }
+
+    return null;
+  }
+
+  private async postLocalBoardMessage(
+    target: { conversationId: string; channel: string },
+    text: string,
+    labels?: Record<string, string>,
+    options?: { asProfile?: string; callerSessionId?: string; idempotencyKey?: string },
+  ) {
+    if (
+      this.workspaceStore.isGroupRemoved(target.conversationId) ||
+      this.workspaceStore.isGroupRemoved(target.channel)
+    ) {
+      throw new Error("Group removed — cannot post to a removed group conversation.");
+    }
+    const cleanProfile = options?.asProfile?.trim().replace(/^@/, "");
+    if (!cleanProfile) {
+      const res = await this.sendLocalConversationPost({
+        conversationId: target.conversationId,
+        text,
+        labels,
+        idempotencyKey: options?.idempotencyKey,
+      });
+      return res.message;
+    }
+    const allSessions = this.getMergedSessions();
+    const callerId = options?.callerSessionId?.trim();
+    const authorSession =
+      (callerId ? allSessions.find((s) => s.id === callerId) : undefined) ??
+      allSessions.find((s) => s.boardProfile?.toLowerCase() === cleanProfile.toLowerCase()) ??
+      allSessions.find((s) => s.name.toLowerCase() === cleanProfile.toLowerCase());
+    const msg = this.workspaceStore.appendLocalMessage(target.conversationId, {
+      channel: target.channel,
+      text,
+      labels,
+      by: { profile: cleanProfile, name: authorSession?.name ?? cleanProfile },
+      sessionId: authorSession?.id,
+    });
+    const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
+    this.recordThreadDeliveryAnalytics(msg.id, hq2Delivery, {
+      isHuman: false,
+      authorSession,
+      createdAt: msg.createdAt,
+    });
+    this.broadcast({ type: "local.reply", conversationId: target.conversationId, message: msg });
+    this.broadcast({ type: "board.activity", channel: target.channel, threadId: msg.id });
+    this.broadcast({
+      type: "board.message_posted",
+      channel: target.channel,
+      threadId: msg.id,
+      message: msg,
+      exportable: this.isBoardMessageExportable(msg),
+    });
+    this.broadcastSnapshot();
+    return hq2Delivery ? { ...msg, hq2Delivery } : msg;
+  }
+
   listBoardChannels(): Promise<string[]> {
+    if (!this.boardRouter.getResolvedTarget().configured) {
+      const channels = new Set<string>();
+      for (const team of this.getMergedTeams()) {
+        if (team.boardChannel) channels.add(normalizeChannel(team.boardChannel));
+      }
+      for (const group of this.workspaceStore.getState().groups) {
+        if (group.boardChannel && !this.workspaceStore.isGroupRemoved(group.boardChannel)) {
+          channels.add(normalizeChannel(group.boardChannel));
+        }
+      }
+      return Promise.resolve([...channels].sort());
+    }
     return this.boardRouter.listChannels();
   }
 
@@ -16929,6 +17077,43 @@ export class Hq2Daemon {
     channel?: string,
     options?: { fresh?: boolean; throwOnError?: boolean },
   ): Promise<BoardThreadSummary[]> {
+    if (!this.boardRouter.getResolvedTarget().configured) {
+      const trimmed = channel?.trim();
+      if (trimmed) {
+        const localTarget = this.resolveLocalConversationTarget(trimmed);
+        if (localTarget) {
+          return Promise.resolve(
+            buildThreadSummaries(this.workspaceStore.getLocalMessages(localTarget.conversationId)),
+          );
+        }
+        const norm = normalizeChannel(trimmed);
+        const hqNorm = norm.startsWith("hq/") ? norm : `hq/${norm}`;
+        const matchedMessages: BoardMessage[] = [];
+        for (const [convId, store] of Object.entries(this.workspaceStore.getAllLocalConversations())) {
+          if (this.workspaceStore.isGroupRemoved(convId)) continue;
+          if (convId === trimmed) {
+            matchedMessages.push(...store.messages);
+            continue;
+          }
+          for (const msg of store.messages) {
+            const msgCh = normalizeChannel(msg.channel);
+            if (msgCh === norm || msgCh === hqNorm) {
+              matchedMessages.push(msg);
+            }
+          }
+        }
+        return Promise.resolve(buildThreadSummaries(matchedMessages));
+      }
+
+      const allMessages: BoardMessage[] = [];
+      for (const [convId, store] of Object.entries(this.workspaceStore.getAllLocalConversations())) {
+        if (this.workspaceStore.isGroupRemoved(convId)) continue;
+        if (/^team:.+:helpers$/.test(convId)) continue;
+        allMessages.push(...store.messages);
+      }
+      return Promise.resolve(buildThreadSummaries(allMessages));
+    }
+
     return this.boardRouter.listThreads({
       channel,
       fresh: options?.fresh,
@@ -17103,47 +17288,48 @@ export class Hq2Daemon {
     channel: string,
     text: string,
     labels?: Record<string, string>,
-    options?: { asProfile?: string; idempotencyKey?: string },
+    options?: { asProfile?: string; callerSessionId?: string; idempotencyKey?: string },
   ) {
     if (this.workspaceStore.isGroupRemoved(channel)) {
       throw new Error("Group removed — cannot post to a removed group conversation.");
     }
+    const cleanChannel = channel.trim().replace(/^#/, "");
     if (
-      channel.startsWith("standalone:") ||
-      channel.startsWith("group:") ||
-      channel.startsWith("team:")
+      cleanChannel.startsWith("standalone:") ||
+      cleanChannel.startsWith("group:") ||
+      cleanChannel.startsWith("team:")
     ) {
-      const cleanProfile = options?.asProfile?.trim().replace(/^@/, "");
-      if (!cleanProfile) {
-        const res = await this.sendLocalConversationPost({ conversationId: channel, text, labels });
-        return res.message;
+      const resolvedLocal = this.resolveLocalConversationTarget(cleanChannel);
+      if (resolvedLocal) {
+        return this.postLocalBoardMessage(resolvedLocal, text, labels, options);
       }
-      const authorSession = this.getMergedSessions().find(
-        (s) => s.boardProfile?.toLowerCase() === cleanProfile.toLowerCase(),
-      );
-      const msg = this.workspaceStore.appendLocalMessage(channel, {
-        channel,
+      return this.postLocalBoardMessage(
+        { conversationId: cleanChannel, channel: cleanChannel },
         text,
         labels,
-        by: { profile: cleanProfile, name: authorSession?.name ?? cleanProfile },
-        sessionId: authorSession?.id,
-      });
-      const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
-      this.recordThreadDeliveryAnalytics(msg.id, hq2Delivery, {
-        isHuman: false,
-        authorSession,
-        createdAt: msg.createdAt,
-      });
-      this.broadcast({ type: "board.activity", channel, threadId: msg.id });
-      this.broadcast({
-        type: "board.message_posted",
-        channel,
-        threadId: msg.id,
-        message: msg,
-        exportable: this.isBoardMessageExportable(msg),
-      });
-      this.broadcastSnapshot();
-      return hq2Delivery ? { ...msg, hq2Delivery } : msg;
+        options,
+      );
+    }
+
+    if (!this.boardRouter.getResolvedTarget().configured) {
+      const resolvedLocal = this.resolveLocalConversationTarget(cleanChannel);
+      if (!resolvedLocal) {
+        const available = [
+          ...this.getMergedTeams().map((t) => `#${normalizeChannel(t.boardChannel)}`),
+          ...this.workspaceStore
+            .getState()
+            .groups.filter((g) => !this.workspaceStore.isGroupRemoved(g.boardChannel))
+            .map((g) => `#${normalizeChannel(g.boardChannel)}`),
+        ];
+        const hint =
+          available.length > 0
+            ? `Available local channels: ${[...new Set(available)].sort().join(", ")}.`
+            : "Create a team with `hq2 team start <name>` or connect Vercel Board with `hq2 board setup`.";
+        throw new Error(
+          `No local team or group matches channel "${channel}" (Vercel Board is not configured). ${hint}`,
+        );
+      }
+      return this.postLocalBoardMessage(resolvedLocal, text, labels, options);
     }
 
     const msg = await this.boardRouter.postMessage({
@@ -20938,7 +21124,10 @@ export class Hq2Daemon {
       case "daemon.diag":
         return this.getDiagnostics();
       case "harnesses.refresh":
-        return this.refreshHarnesses({ reason: "rpc" });
+        return this.refreshHarnesses({
+          reason: typeof p.reason === "string" ? p.reason : "rpc",
+          force: p.force === true,
+        });
       case "quota.status":
         return this.getQuotaStatus();
       case "quota.clear":
@@ -21003,6 +21192,7 @@ export class Hq2Daemon {
       }
       case "board.post": {
         const hasCaller = typeof p.callerSessionId === "string" && p.callerSessionId.trim().length > 0;
+        const callerSessionId = hasCaller ? String(p.callerSessionId).trim() : undefined;
         const asProfile = hasCaller
           ? this.resolveRequiredBoardProfile(p.asProfile, p.callerSessionId)
           : typeof p.asProfile === "string" && p.asProfile.trim()
@@ -21012,16 +21202,20 @@ export class Hq2Daemon {
           String(p.channel),
           String(p.text),
           p.labels as Record<string, string> | undefined,
-          { asProfile },
+          { asProfile, callerSessionId },
         );
       }
       case "board.postAs": {
+        const callerSessionId =
+          typeof p.callerSessionId === "string" && p.callerSessionId.trim()
+            ? p.callerSessionId.trim()
+            : undefined;
         const asProfile = this.resolveRequiredBoardProfile(p.asProfile, p.callerSessionId);
         return this.postBoardMessage(
           String(p.channel),
           String(p.text),
           p.labels as Record<string, string> | undefined,
-          { asProfile },
+          { asProfile, callerSessionId },
         );
       }
       case "board.status":
@@ -22359,7 +22553,12 @@ export class Hq2Daemon {
     }
     if (!needsLink) return;
     try {
-      ensureHq2AgentSkills({ hq2Home: this.hq2Home, homeDir: this.homeDirOverride });
+      const primaryDir = join(home, ".agents", "skills", "hq2");
+      if (existsSync(primaryDir)) {
+        ensureHarnessSkillLinks({ hq2Home: this.hq2Home, homeDir: this.homeDirOverride });
+      } else {
+        ensureHq2AgentSkills({ hq2Home: this.hq2Home, homeDir: this.homeDirOverride });
+      }
       this.recordLinkedSkillHarnessDirs();
     } catch (err) {
       this.log(
