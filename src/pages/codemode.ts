@@ -86,7 +86,10 @@ export function computePageRunRequestHash(params: {
     .digest("hex");
 }
 
-export function resolveCodemodeWorkerPath(): string {
+export function resolveCodemodeWorkerPath(preferredPath?: string): string {
+  if (preferredPath && existsSync(preferredPath)) {
+    return preferredPath;
+  }
   const here = dirname(fileURLToPath(import.meta.url));
   const candidates = [
     resolve(here, "codemode-worker.ts"),
@@ -225,7 +228,7 @@ export async function runPageCodeMode(
 
   const runPromise = (async (): Promise<PageRunResult> => {
     // 4. Execute guest in disposable QuickJS WASM subprocess (read-only RPCs only)
-    const workerPath = options?.workerPath ?? resolveCodemodeWorkerPath();
+    const workerPath = resolveCodemodeWorkerPath(options?.workerPath);
     options?.onWorkerSpawned?.();
     const child = spawn(process.execPath, [workerPath], {
       env: {}, // Strictly stripped environment: zero secrets, zero credentials, zero host env vars

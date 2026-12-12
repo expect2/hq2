@@ -373,6 +373,7 @@ export type ActivityItemKind =
   | "work_cleanup"
   | "session_error"
   | "undelivered_message"
+  | "pending_upgrade"
   | "review"
   | "mention"
   /** A thread with unread replies that are for the human. */
@@ -884,6 +885,26 @@ export function buildActivityItems(options: {
       unread: true,
       target,
       threadId: held.threadId,
+    });
+  }
+
+  // 3d. Deferred upgrade notice when install.sh / install-boot skipped restarting a live daemon
+  if (snapshot.pendingUpgrade) {
+    const pending = snapshot.pendingUpgrade;
+    const title = `hq2 was upgraded to ${pending.buildId}; restart when agents are idle`;
+    const detail = "Run `hq2 restart` when agents are idle (or rerun `install.sh --force-restart`).";
+    awaiting.push({
+      id: "pending-upgrade",
+      group: "awaiting",
+      kind: "pending_upgrade",
+      title,
+      detail,
+      requestText: `${title}. ${detail}`,
+      authorLabel: "hq2",
+      placeLabel: "hq2",
+      createdAt: pending.installedAt,
+      unread: true,
+      target: { kind: "activity" },
     });
   }
 

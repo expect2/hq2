@@ -41,6 +41,8 @@ export function requestKindWord(kind: ActivityItem["kind"]): string {
       return "error";
     case "undelivered_message":
       return "undelivered";
+    case "pending_upgrade":
+      return "upgrade";
     case "review":
       return "review asked";
     case "slack_assignment":
@@ -174,7 +176,9 @@ export const ActivityPane = memo(function ActivityPane({
                       : "Enter opens the agent; install the CLI and hq2 will detect it."
                     : item.kind === "undelivered_message"
                       ? "No agent received this message; restart or add an agent."
-                      : LIT_HELP,
+                      : item.kind === "pending_upgrade"
+                        ? "Run `hq2 restart` when agents are idle (or rerun `install.sh --force-restart`)."
+                        : LIT_HELP,
                 lineW,
               )}
             </text>

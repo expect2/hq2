@@ -173,7 +173,11 @@ export class PluginHost {
     options?: { hq2Home?: string; runnerPath?: string },
   ) {
     this.hq2Home = options?.hq2Home;
-    this.runnerPath = options?.runnerPath ?? resolveRunnerPath();
+    this.runnerPath = resolveRunnerPath(options?.runnerPath);
+  }
+
+  getRunnerPath(): string {
+    return this.runnerPath;
   }
 
   async startAll(): Promise<void> {
@@ -1078,7 +1082,10 @@ async function terminateWorker(worker: Worker | undefined): Promise<void> {
   }
 }
 
-function resolveRunnerPath(): string {
+export function resolveRunnerPath(preferredPath?: string): string {
+  if (preferredPath && existsSync(preferredPath)) {
+    return preferredPath;
+  }
   const here = dirname(fileURLToPath(import.meta.url));
   const candidates = [
     resolve(here, "runner.ts"),

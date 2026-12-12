@@ -29,18 +29,27 @@ import {
   inspectRunningDaemonForUpgrade,
   installBootPersistence,
   MACOS_LAUNCH_AGENT_LABEL,
+  readPendingUpgradeNotice,
   renderLaunchdPlist,
   renderSystemdUnit,
   uninstallBootPersistence,
   UNVERIFIED_DAEMON_SKIP_RESTART_MESSAGE,
 } from "../src/daemon/boot.js";
+import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
+import { Hq2Daemon } from "../src/daemon/index.js";
+import { PluginHost } from "../src/daemon/plugins/plugin-host.js";
+import { pinRuntimeBundles } from "../src/daemon/runtime-bundles.js";
 import {
   ensureHarnessSkillLinks,
   ensureHq2AgentSkills,
   HQ2_MANAGED_SKILL_MARKER,
   uninstallHq2Skill,
 } from "../src/daemon/skill-install.js";
+import type { TmuxController } from "../src/daemon/tmux.js";
+import { resolveCodemodeWorkerPath } from "../src/pages/codemode.js";
+import { PageAuthorityServer, PageAuthorityStore } from "../src/pages/index.js";
 import { buildUserPathEnv, ensureStandardUserPath } from "../src/shared/paths.js";
+import { buildActivityItems } from "../src/tui/redesign/model.js";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const INSTALL_SH = join(REPO_ROOT, "install.sh");
@@ -1930,5 +1939,320 @@ describe("R2 & R4: Safe upgrade restarts and Linux /proc/<pid>/cmdline PID recov
     expect(existsSync(pidPath)).toBe(false);
     expect(calls).toContain("systemctl --user enable --now hq2d.service");
     expect(calls.some((c) => c.startsWith("ps "))).toBe(false);
+  });
+});
+
+describe("Fable #88/#93: Runtime bundle pinning & deferred-restart Activity item", () => {
+  it("pins runtime bundles per buildId, prunes stale sibling dirs, and keeps serving pinned assets/workers after dist/ is overwritten or deleted", async () => {
+    const tmp = makeTempDir("hq2-pin-bundles-");
+    const hq2Home = join(tmp, ".hq2");
+    const fakeDist = join(tmp, "dist");
+    mkdirSync(hq2Home, { recursive: true });
+    mkdirSync(fakeDist, { recursive: true });
+
+    // Seed a stale sibling build directory under <hq2Home>/run/
+    const staleDir = join(hq2Home, "run", "old-build-000");
+    mkdirSync(staleDir, { recursive: true });
+    writeFileSync(join(staleDir, "plugin-runner.mjs"), "// stale\n", "utf8");
+
+    // Seed v1 runtime bundles in fake dist/
+    const v1PluginRunner = "// plugin-runner v1\nexport {};\n";
+    const v1CodemodeWorker = "// codemode-worker v1\nexport {};\n";
+    const v1WebJs = "console.log('page-web v1');\n";
+    const v1WebCss = "/* page-web css v1 */\nbody { color: #ededf0; }\n";
+    writeFileSync(join(fakeDist, "plugin-runner.mjs"), v1PluginRunner, "utf8");
+    writeFileSync(join(fakeDist, "page-codemode-worker.mjs"), v1CodemodeWorker, "utf8");
+    writeFileSync(join(fakeDist, "page-web.js"), v1WebJs, "utf8");
+    writeFileSync(join(fakeDist, "page-web.css"), v1WebCss, "utf8");
+
+    const pinned = pinRuntimeBundles({
+      hq2Home,
+      buildId: "abc1234-1700000100",
+      distDir: fakeDist,
+    });
+
+    expect(pinned.dir).toBe(join(hq2Home, "run", "abc1234-1700000100"));
+    expect(pinned.pluginRunnerPath).toBe(join(pinned.dir, "plugin-runner.mjs"));
+    expect(pinned.codemodeWorkerPath).toBe(join(pinned.dir, "page-codemode-worker.mjs"));
+    expect(pinned.webAssetsDir).toBe(pinned.dir);
+    // Stale sibling build dir was pruned!
+    expect(existsSync(staleDir)).toBe(false);
+
+    // Wire PluginHost, resolveCodemodeWorkerPath, and PageAuthorityServer against pinned bundles
+    const pluginHost = new PluginHost(
+      new HarnessRegistry(),
+      {
+        listSessions: () => [],
+        listTeams: () => [],
+        wakeSession: async () => {},
+        sendKeys: async () => {},
+        spawnTeam: async () => {
+          throw new Error("not used");
+        },
+        postBoard: async () => {},
+      },
+      { hq2Home, runnerPath: pinned.pluginRunnerPath },
+    );
+    expect(pluginHost.getRunnerPath()).toBe(pinned.pluginRunnerPath);
+    expect(resolveCodemodeWorkerPath(pinned.codemodeWorkerPath)).toBe(pinned.codemodeWorkerPath);
+
+    const pageStore = new PageAuthorityStore({ dataDir: join(hq2Home, "pages") });
+    const pageSrv = new PageAuthorityServer({
+      store: pageStore,
+      host: "127.0.0.1",
+      port: 0,
+      webAssetsDir: pinned.webAssetsDir,
+      codeModeOptions: { workerPath: pinned.codemodeWorkerPath },
+    });
+    await pageSrv.start();
+    cleanups.push(() => pageSrv.close());
+
+    // Now simulate an upgrade overwriting and deleting dist/ files while v1 daemon stays running!
+    writeFileSync(join(fakeDist, "plugin-runner.mjs"), "// plugin-runner v2\n", "utf8");
+    writeFileSync(join(fakeDist, "page-codemode-worker.mjs"), "// codemode-worker v2\n", "utf8");
+    writeFileSync(join(fakeDist, "page-web.js"), "console.log('page-web v2');\n", "utf8");
+    rmSync(join(fakeDist, "page-web.css"), { force: true });
+
+    // Pinned copies retain exact v1 contents!
+    expect(readFileSync(pluginHost.getRunnerPath(), "utf8")).toBe(v1PluginRunner);
+    expect(readFileSync(resolveCodemodeWorkerPath(pinned.codemodeWorkerPath), "utf8")).toBe(
+      v1CodemodeWorker,
+    );
+
+    const baseUrl = pageSrv.getBaseUrl()!;
+    const jsRes = await fetch(`${baseUrl}/p/assets/page-web.js`);
+    expect(jsRes.status).toBe(200);
+    expect(await jsRes.text()).toBe(v1WebJs);
+
+    const cssRes = await fetch(`${baseUrl}/p/assets/page-web.css`);
+    expect(cssRes.status).toBe(200);
+    expect(await cssRes.text()).toBe(v1WebCss);
+
+    // Gracefully returns undefined paths when distDir has no built bundles
+    const emptyDist = join(tmp, "empty-dist");
+    mkdirSync(emptyDist, { recursive: true });
+    const unbuilt = pinRuntimeBundles({
+      hq2Home: join(tmp, "hq2-unbuilt"),
+      buildId: "dev",
+      distDir: emptyDist,
+    });
+    expect(unbuilt.pluginRunnerPath).toBeUndefined();
+    expect(unbuilt.codemodeWorkerPath).toBeUndefined();
+    expect(unbuilt.webAssetsDir).toBeUndefined();
+  });
+
+  it("writes/clears pending-upgrade.json in installBootPersistence, exposes snapshot.pendingUpgrade, emits one Activity item, and clears on upgraded daemon start", async () => {
+    const tmp = makeTempDir("hq2-pending-upgrade-");
+    const homeDir = join(tmp, "home");
+    const hq2Home = join(homeDir, ".hq2");
+    mkdirSync(hq2Home, { recursive: true });
+    const hq2Bin = join(homeDir, ".local", "bin", "hq2");
+
+    const unitPath = join(homeDir, ".config", "systemd", "user", "hq2d.service");
+    mkdirSync(join(homeDir, ".config", "systemd", "user"), { recursive: true });
+    writeFileSync(
+      unitPath,
+      renderSystemdUnit({ hq2Bin, homeDir, runtimeBinDir: "/usr/local/bin" }),
+      "utf8",
+    );
+    const plistPath = join(homeDir, "Library", "LaunchAgents", `${MACOS_LAUNCH_AGENT_LABEL}.plist`);
+    mkdirSync(join(homeDir, "Library", "LaunchAgents"), { recursive: true });
+    writeFileSync(
+      plistPath,
+      renderLaunchdPlist({ hq2Bin, hq2Home, homeDir, runtimeBinDir: "/opt/homebrew/bin" }),
+      "utf8",
+    );
+
+    const systemdExec: BootExecFile = async (file, args) => {
+      if (file === "systemctl" && args[1] === "is-active") return { stdout: "active\n", stderr: "" };
+      if (file === "loginctl" && args[0] === "show-user") return { stdout: "yes\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    };
+    const launchdExec: BootExecFile = async () => ({ stdout: "", stderr: "" });
+
+    // 1. Deferred restart (working_agents) on systemd writes pending-upgrade.json
+    const deferred = await installBootPersistence({
+      hq2Bin,
+      hq2Home,
+      homeDir,
+      platform: "linux",
+      username: "ubuntu",
+      runtimeBinDir: "/usr/local/bin",
+      buildId: "bbb2222-1700000500",
+      execFile: systemdExec,
+      inspectRunningDaemon: async () => ({
+        alive: true,
+        pid: 4242,
+        buildId: "aaa1111-1700000000",
+        workingSessionsCount: 2,
+      }),
+    });
+    expect(deferred.restarted).toBe(false);
+    expect(deferred.skippedRestartReason).toBe("working_agents");
+    const writtenWorking = readPendingUpgradeNotice(hq2Home);
+    expect(writtenWorking).toMatchObject({
+      buildId: "bbb2222-1700000500",
+      reason: "working_agents",
+      workingAgentsCount: 2,
+    });
+
+    // 2. Running older daemon exposes snapshot.pendingUpgrade -> buildActivityItems emits ONE pending_upgrade item
+    const fakeTmux = {
+      listSessions: async () => [],
+      hasSession: async () => false,
+      createSession: async () => {},
+      killSession: async () => {},
+      sendText: async () => {},
+      sendKey: async () => {},
+      capturePane: async () => "",
+      setWaitingBanner: async () => {},
+      setSessionOption: async () => {},
+      setSessionEnv: async () => {},
+      getPaneCurrentPath: async () => null,
+      switchClient: async () => {},
+    } as unknown as TmuxController;
+
+    const oldDaemon = new Hq2Daemon({
+      hq2Home,
+      homeDir,
+      buildId: "aaa1111-1700000000",
+      tmux: fakeTmux,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+    });
+    cleanups.push(() => oldDaemon.shutdown());
+    await oldDaemon.start({ listenSocket: false });
+
+    const oldSnap = oldDaemon.getSnapshot();
+    expect(oldSnap.pendingUpgrade).toMatchObject({
+      buildId: "bbb2222-1700000500",
+      reason: "working_agents",
+      workingAgentsCount: 2,
+    });
+    const activityBefore = buildActivityItems({
+      snapshot: oldSnap,
+      threads: [],
+      transcriptsBySession: new Map(),
+    });
+    const upgradeItems = activityBefore.awaiting.filter((a) => a.kind === "pending_upgrade");
+    expect(upgradeItems).toHaveLength(1);
+    expect(upgradeItems[0]!.id).toBe("pending-upgrade");
+    expect(upgradeItems[0]!.title).toBe(
+      "hq2 was upgraded to bbb2222-1700000500; restart when agents are idle",
+    );
+    expect(upgradeItems[0]!.detail).toContain("hq2 restart");
+    await oldDaemon.shutdown();
+
+    // 3. Starting upgraded daemon with matching buildId clears pending-upgrade.json and removes Activity item
+    const newDaemon = new Hq2Daemon({
+      hq2Home,
+      homeDir,
+      buildId: "bbb2222-1700000500",
+      tmux: fakeTmux,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+    });
+    cleanups.push(() => newDaemon.shutdown());
+    await newDaemon.start({ listenSocket: false });
+
+    expect(readPendingUpgradeNotice(hq2Home)).toBeNull();
+    const newSnap = newDaemon.getSnapshot();
+    expect(newSnap.pendingUpgrade).toBeUndefined();
+    const activityAfter = buildActivityItems({
+      snapshot: newSnap,
+      threads: [],
+      transcriptsBySession: new Map(),
+    });
+    expect(activityAfter.awaiting.filter((a) => a.kind === "pending_upgrade")).toHaveLength(0);
+    await newDaemon.shutdown();
+
+    // 4. unverified_daemon on launchd writes pending-upgrade.json, and restart / same_build clears it
+    const macDeferred = await installBootPersistence({
+      hq2Bin,
+      hq2Home,
+      homeDir,
+      platform: "darwin",
+      uid: 501,
+      runtimeBinDir: "/opt/homebrew/bin",
+      buildId: "ccc3333-1700000900",
+      execFile: launchdExec,
+      inspectRunningDaemon: async () => ({
+        alive: true,
+        pid: null,
+        buildId: null,
+        workingSessionsCount: 0,
+        inspectionFailed: true,
+      }),
+    });
+    expect(macDeferred.skippedRestartReason).toBe("unverified_daemon");
+    expect(readPendingUpgradeNotice(hq2Home)).toMatchObject({
+      buildId: "ccc3333-1700000900",
+      reason: "unverified_daemon",
+    });
+
+    // same_build clears pending-upgrade.json
+    const macSame = await installBootPersistence({
+      hq2Bin,
+      hq2Home,
+      homeDir,
+      platform: "darwin",
+      uid: 501,
+      runtimeBinDir: "/opt/homebrew/bin",
+      buildId: "ccc3333-1700000900",
+      execFile: launchdExec,
+      inspectRunningDaemon: async () => ({
+        alive: true,
+        pid: 4242,
+        buildId: "ccc3333-1700000900",
+        workingSessionsCount: 0,
+      }),
+    });
+    expect(macSame.skippedRestartReason).toBe("same_build");
+    expect(readPendingUpgradeNotice(hq2Home)).toBeNull();
+
+    // Re-create via unverified_daemon then verify actual restart clears it
+    await installBootPersistence({
+      hq2Bin,
+      hq2Home,
+      homeDir,
+      platform: "linux",
+      username: "ubuntu",
+      runtimeBinDir: "/usr/local/bin",
+      buildId: "ddd4444-1700001200",
+      execFile: systemdExec,
+      inspectRunningDaemon: async () => ({
+        alive: true,
+        pid: null,
+        buildId: null,
+        workingSessionsCount: 0,
+        inspectionFailed: true,
+      }),
+    });
+    expect(readPendingUpgradeNotice(hq2Home)?.buildId).toBe("ddd4444-1700001200");
+
+    const restarted = await installBootPersistence({
+      hq2Bin,
+      hq2Home,
+      homeDir,
+      platform: "linux",
+      username: "ubuntu",
+      runtimeBinDir: "/usr/local/bin",
+      buildId: "ddd4444-1700001200",
+      execFile: systemdExec,
+      inspectRunningDaemon: async () => ({
+        alive: true,
+        pid: 4242,
+        buildId: "ccc3333-1700000900",
+        workingSessionsCount: 0,
+      }),
+    });
+    expect(restarted.restarted).toBe(true);
+    expect(readPendingUpgradeNotice(hq2Home)).toBeNull();
   });
 });

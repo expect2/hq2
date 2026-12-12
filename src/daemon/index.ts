@@ -91,6 +91,7 @@ import type {
   NotificationPriority,
   NotificationStatusSnapshot,
   PendingNotificationAuthRequest,
+  PendingUpgradeNotice,
   PendingWorkCleanupRequest,
   QuotaSignal,
   RenderedSystemPromptPreview,
@@ -241,7 +242,17 @@ import {
   type ResolvedPointPerson,
   type SavedPaneSlot,
 } from "../shared/workspace.js";
-import { isHq2DaemonCommand, readLinuxProcCmdline } from "./boot.js";
+import {
+  clearPendingUpgradeNotice,
+  isHq2DaemonCommand,
+  readLinuxProcCmdline,
+  readPendingUpgradeNotice,
+} from "./boot.js";
+import {
+  pinRuntimeBundles,
+  sanitizeBuildId,
+  type PinnedRuntimeBundles,
+} from "./runtime-bundles.js";
 import { loadHq2Config, readGlobalConfigStrict, readJsonFile, saveGlobalHq2Config, writeJsonAtomic } from "./config.js";
 import { readClaudeLiveSessionStates } from "./harnesses/claude.js";
 import { ensureGlobalHarnessHooks, mergeAgyHooksFile } from "./harnesses/hooks-install.js";
@@ -367,6 +378,10 @@ export interface Hq2DaemonOptions {
   };
   /** Max time (ms) to wait for an incumbent hq2d to exit on `--replace` (default 3000ms). */
   replaceExitTimeoutMs?: number;
+  /** Optional build ID override (defaults to `HQ2_BUILD_ID`; useful in tests). */
+  buildId?: string;
+  /** Optional `dist/` directory override for runtime bundle pinning (useful in tests). */
+  distDir?: string;
 }
 
 export type PidDaemonClassification = "hq2d" | "not_hq2d" | "dead" | "unknown";
@@ -501,7 +516,10 @@ export class Hq2Daemon {
   readonly mcpServer: Hq2McpServer;
   readonly ide2Bridge: Ide2BridgeManager;
   readonly teleportCoordinator: TeleportCoordinator;
+  readonly buildId: string;
+  readonly pinnedBundles: PinnedRuntimeBundles;
 
+  private lastPendingUpgradeKey: string | null = null;
   private embeddedPageServer: PageAuthorityServer | null = null;
   private unsubPageDispatchIntents: (() => void) | null = null;
   private externalPageEventsAbort: AbortController | null = null;
@@ -679,6 +697,20 @@ export class Hq2Daemon {
     this.hq2Home = getHq2Paths(options?.hq2Home).home;
     this.homeDirOverride = options?.homeDir;
     this.hostAlias = options?.hostAlias ?? "local";
+    this.buildId = options?.buildId?.trim() || HQ2_BUILD_ID;
+    try {
+      this.pinnedBundles = pinRuntimeBundles({
+        hq2Home: this.hq2Home,
+        buildId: this.buildId,
+        distDir: options?.distDir,
+      });
+    } catch {
+      this.pinnedBundles = { dir: join(this.hq2Home, "run", sanitizeBuildId(this.buildId)) };
+    }
+    const existingPendingOnInit = readPendingUpgradeNotice(this.hq2Home);
+    if (existingPendingOnInit && existingPendingOnInit.buildId === this.buildId) {
+      clearPendingUpgradeNotice(this.hq2Home);
+    }
     this.hq2Bin = options?.hq2Bin ?? resolveDefaultHq2Bin();
     if (options?.ide2Bin?.trim()) {
       const checked = validateIde2BinPath(options.ide2Bin);
@@ -979,7 +1011,15 @@ export class Hq2Daemon {
           "page.run",
           actor,
           resolvedParams as unknown as Record<string, unknown>,
-          () => runPageCodeMode(this.pageStore, actor, resolvedParams),
+          () =>
+            runPageCodeMode(
+              this.pageStore,
+              actor,
+              resolvedParams,
+              this.pinnedBundles.codemodeWorkerPath
+                ? { workerPath: this.pinnedBundles.codemodeWorkerPath }
+                : undefined,
+            ),
         );
         if (runRes.applyReceipt?.dispatchIntents?.length) {
           void this.pageAskBridge
@@ -1122,7 +1162,12 @@ export class Hq2Daemon {
           void this.refreshProbes().then(() => this.broadcastSnapshot());
         },
       },
-      { hq2Home: this.hq2Home },
+      {
+        hq2Home: this.hq2Home,
+        ...(this.pinnedBundles.pluginRunnerPath
+          ? { runnerPath: this.pinnedBundles.pluginRunnerPath }
+          : {}),
+      },
     );
 
     this.protocolManager = new ProtocolSessionManager(
@@ -1688,6 +1733,10 @@ export class Hq2Daemon {
       store: this.pageStore,
       host: "127.0.0.1",
       port: 0,
+      ...(this.pinnedBundles.webAssetsDir ? { webAssetsDir: this.pinnedBundles.webAssetsDir } : {}),
+      ...(this.pinnedBundles.codemodeWorkerPath
+        ? { codeModeOptions: { workerPath: this.pinnedBundles.codemodeWorkerPath } }
+        : {}),
       onDispatchIntents: (intents) => {
         void this.pageAskBridge.handleDispatchIntents(intents).catch(() => {});
       },
@@ -2853,6 +2902,12 @@ export class Hq2Daemon {
       await this.pluginHost.startAll();
     }
 
+    const pendingOnStart = readPendingUpgradeNotice(this.hq2Home);
+    if (pendingOnStart && pendingOnStart.buildId === this.buildId) {
+      clearPendingUpgradeNotice(this.hq2Home);
+    }
+    this.lastPendingUpgradeKey = JSON.stringify(this.readActivePendingUpgrade());
+
     await this.refreshProbes();
     if (this.enableBoardPolling) {
       void this.refreshBoardAuthStatus({ includeTeams: false }).catch(() => {});
@@ -2920,6 +2975,11 @@ export class Hq2Daemon {
       void this.connectExternalPageEventStream().catch(() => {});
       if (this.hasPendingRoleReconcileWork()) {
         void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
+      }
+      const nextPendingKey = JSON.stringify(this.readActivePendingUpgrade());
+      if (nextPendingKey !== this.lastPendingUpgradeKey) {
+        this.lastPendingUpgradeKey = nextPendingKey;
+        this.broadcastSnapshot();
       }
     }, this.watchdogIntervalMs);
     this.watchdogTimer.unref?.();
@@ -3150,11 +3210,21 @@ export class Hq2Daemon {
 
   // --- Public RPC / Control Operations ---
 
+  private readActivePendingUpgrade(): PendingUpgradeNotice | null {
+    const notice = readPendingUpgradeNotice(this.hq2Home);
+    if (!notice) return null;
+    if (notice.buildId === this.buildId) return null;
+    return notice;
+  }
+
   getSnapshot(): DaemonSnapshot {
     const target = this.boardRouter.getResolvedTarget();
+    const pendingUpgrade = this.readActivePendingUpgrade();
+    this.lastPendingUpgradeKey = JSON.stringify(pendingUpgrade);
     return {
       daemonPid: process.pid,
-      daemonBuildId: HQ2_BUILD_ID,
+      daemonBuildId: this.buildId,
+      ...(pendingUpgrade ? { pendingUpgrade } : {}),
       hostAlias: this.hostAlias,
       sessions: this.getMergedSessions(),
       teams: this.getMergedTeams(),
@@ -7650,7 +7720,7 @@ export class Hq2Daemon {
 
     return {
       daemonPid: process.pid,
-      daemonBuildId: HQ2_BUILD_ID,
+      daemonBuildId: this.buildId,
       hostAlias: this.hostAlias,
       hq2Home: paths.home,
       socketPath: paths.socketPath,
@@ -19571,7 +19641,15 @@ export class Hq2Daemon {
           "page.run",
           actor,
           runReq as unknown as Record<string, unknown>,
-          () => runPageCodeMode(this.pageStore, actor, runReq),
+          () =>
+            runPageCodeMode(
+              this.pageStore,
+              actor,
+              runReq,
+              this.pinnedBundles.codemodeWorkerPath
+                ? { workerPath: this.pinnedBundles.codemodeWorkerPath }
+                : undefined,
+            ),
         );
         if (runRes.applyReceipt?.dispatchIntents?.length) {
           void this.pageAskBridge

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -9,6 +9,7 @@ import {
   getEffectiveHomeDir,
   getHq2Paths,
 } from "../shared/paths.js";
+import type { PendingUpgradeNotice } from "../shared/protocol.js";
 import { Hq2Client, inspectExistingDaemonPid } from "./client.js";
 
 const execFileAsync = promisify(execFile);
@@ -480,6 +481,57 @@ export function formatWorkingAgentsSkipRestartMessage(workingCount: number): str
   return `${subject} working; run \`hq2 restart\` when idle (or rerun with --force-restart).`;
 }
 
+export function readPendingUpgradeNotice(hq2Home: string): PendingUpgradeNotice | null {
+  const filePath = getHq2Paths(hq2Home).pendingUpgradePath;
+  if (!existsSync(filePath)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    if (!raw || typeof raw !== "object") return null;
+    const buildId = typeof raw.buildId === "string" ? raw.buildId.trim() : "";
+    const installedAt = typeof raw.installedAt === "string" ? raw.installedAt.trim() : "";
+    const reason = raw.reason;
+    if (!buildId || !installedAt) return null;
+    if (reason !== "working_agents" && reason !== "unverified_daemon") return null;
+    const workingAgentsCount =
+      typeof raw.workingAgentsCount === "number" && Number.isFinite(raw.workingAgentsCount)
+        ? raw.workingAgentsCount
+        : undefined;
+    return {
+      buildId,
+      installedAt,
+      reason,
+      ...(workingAgentsCount !== undefined ? { workingAgentsCount } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writePendingUpgradeNotice(hq2Home: string, notice: PendingUpgradeNotice): void {
+  const filePath = getHq2Paths(hq2Home).pendingUpgradePath;
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
+  try {
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(tmpPath, `${JSON.stringify(notice, null, 2)}\n`, "utf8");
+    renameSync(tmpPath, filePath);
+  } catch {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+}
+
+export function clearPendingUpgradeNotice(hq2Home: string): void {
+  const filePath = getHq2Paths(hq2Home).pendingUpgradePath;
+  try {
+    if (existsSync(filePath)) unlinkSync(filePath);
+  } catch {
+    // ignore unlink failure
+  }
+}
+
 export const UNVERIFIED_DAEMON_SKIP_RESTART_MESSAGE =
   "Could not verify whether hq2d has working agents (diagnostic check failed or timed out); skipping restart — run `hq2 restart` when idle (or rerun with --force-restart).";
 
@@ -589,12 +641,14 @@ export async function installBootPersistence(
     }
 
     if (managedByLaunchd && serviceTarget && uid !== undefined) {
+      const expectedBuildId = params.buildId ?? (HQ2_BUILD_ID !== "dev" ? HQ2_BUILD_ID : undefined);
       const decision = await decideManagedUpgradeRestart({
         unitChanged,
         params,
         hq2Home: paths.home,
       });
       if (decision.action === "skip_same_build") {
+        clearPendingUpgradeNotice(paths.home);
         return {
           method: "launchd",
           filePath: plistPath,
@@ -605,6 +659,12 @@ export async function installBootPersistence(
         };
       }
       if (decision.action === "skip_working_agents") {
+        writePendingUpgradeNotice(paths.home, {
+          buildId: expectedBuildId || "newer build",
+          installedAt: new Date().toISOString(),
+          reason: "working_agents",
+          ...(decision.workingAgentsCount ? { workingAgentsCount: decision.workingAgentsCount } : {}),
+        });
         return {
           method: "launchd",
           filePath: plistPath,
@@ -616,6 +676,11 @@ export async function installBootPersistence(
         };
       }
       if (decision.action === "skip_unverified") {
+        writePendingUpgradeNotice(paths.home, {
+          buildId: expectedBuildId || "newer build",
+          installedAt: new Date().toISOString(),
+          reason: "unverified_daemon",
+        });
         return {
           method: "launchd",
           filePath: plistPath,
@@ -655,6 +720,9 @@ export async function installBootPersistence(
           }
         }
       }
+      if (activated) {
+        clearPendingUpgradeNotice(paths.home);
+      }
       return {
         method: "launchd",
         filePath: plistPath,
@@ -686,6 +754,9 @@ export async function installBootPersistence(
       activated = true;
     } catch {
       activated = false;
+    }
+    if (activated) {
+      clearPendingUpgradeNotice(paths.home);
     }
     return {
       method: "launchd",
@@ -744,29 +815,43 @@ export async function installBootPersistence(
 
       if (isManagedActive) {
         await exec("systemctl", ["--user", "enable", LINUX_SYSTEMD_UNIT_NAME]);
+        const expectedBuildId = params.buildId ?? (HQ2_BUILD_ID !== "dev" ? HQ2_BUILD_ID : undefined);
         const decision = await decideManagedUpgradeRestart({
           unitChanged,
           params,
           hq2Home: paths.home,
         });
         if (decision.action === "skip_same_build") {
+          clearPendingUpgradeNotice(paths.home);
           activated = true;
           restarted = false;
           skippedRestartReason = "same_build";
           message = decision.message;
         } else if (decision.action === "skip_working_agents") {
+          writePendingUpgradeNotice(paths.home, {
+            buildId: expectedBuildId || "newer build",
+            installedAt: new Date().toISOString(),
+            reason: "working_agents",
+            ...(decision.workingAgentsCount ? { workingAgentsCount: decision.workingAgentsCount } : {}),
+          });
           activated = true;
           restarted = false;
           skippedRestartReason = "working_agents";
           workingAgentsCount = decision.workingAgentsCount;
           message = decision.message;
         } else if (decision.action === "skip_unverified") {
+          writePendingUpgradeNotice(paths.home, {
+            buildId: expectedBuildId || "newer build",
+            installedAt: new Date().toISOString(),
+            reason: "unverified_daemon",
+          });
           activated = true;
           restarted = false;
           skippedRestartReason = "unverified_daemon";
           message = decision.message;
         } else {
           await exec("systemctl", ["--user", "restart", LINUX_SYSTEMD_UNIT_NAME]);
+          clearPendingUpgradeNotice(paths.home);
           activated = true;
           restarted = true;
           message = `Updated & restarted systemd user service (${unitPath})`;
@@ -781,6 +866,7 @@ export async function installBootPersistence(
           message = `Enabled systemd user service (${unitPath}); existing unmanaged hq2d${existing.pid ? ` (pid ${existing.pid})` : ""} was not restarted`;
         } else {
           await exec("systemctl", ["--user", "enable", "--now", LINUX_SYSTEMD_UNIT_NAME]);
+          clearPendingUpgradeNotice(paths.home);
           activated = true;
           restarted = false;
           message = `Installed & started systemd user service (${unitPath})`;

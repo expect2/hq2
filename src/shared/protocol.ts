@@ -1101,10 +1101,19 @@ export interface PersistedQueuedPrompt {
   preserveAcrossRestart?: boolean;
 }
 
+export interface PendingUpgradeNotice {
+  buildId: string;
+  installedAt: string;
+  reason: "working_agents" | "unverified_daemon";
+  workingAgentsCount?: number;
+}
+
 export interface DaemonSnapshot {
   daemonPid: number;
   /** Build fingerprint injected at bundle time so TUI detects stale background daemons (review 640). */
   daemonBuildId?: string;
+  /** Deferred upgrade notice written when `install.sh` / `install-boot` skipped restarting a live daemon. */
+  pendingUpgrade?: PendingUpgradeNotice | null;
   hostAlias: string;
   sessions: AgentSession[];
   teams: Team[];
