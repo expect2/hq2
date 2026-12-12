@@ -2255,4 +2255,95 @@ describe("Fable #88/#93: Runtime bundle pinning & deferred-restart Activity item
     expect(restarted.restarted).toBe(true);
     expect(readPendingUpgradeNotice(hq2Home)).toBeNull();
   });
+
+  it("never prunes an incumbent daemon's pinned run/<buildA>/ dir or clears pending-upgrade.json when a second Hq2Daemon (buildB) is constructed and refused without --replace", async () => {
+    const tmp = makeTempDir("hq2-incumbent-pin-guard-");
+    const hq2Home = join(tmp, ".hq2");
+    const fakeDist = join(tmp, "dist");
+    mkdirSync(hq2Home, { recursive: true });
+    mkdirSync(fakeDist, { recursive: true });
+
+    writeFileSync(join(fakeDist, "plugin-runner.mjs"), "// runner A\n", "utf8");
+    writeFileSync(join(fakeDist, "page-codemode-worker.mjs"), "// worker A\n", "utf8");
+    writeFileSync(join(fakeDist, "page-web.js"), "// web A\n", "utf8");
+    writeFileSync(join(fakeDist, "page-web.css"), "/* css A */\n", "utf8");
+
+    const fakeTmux = {
+      listSessions: async () => [],
+      hasSession: async () => false,
+      createSession: async () => {},
+      killSession: async () => {},
+      sendText: async () => {},
+      sendKey: async () => {},
+      capturePane: async () => "",
+      setWaitingBanner: async () => {},
+      setSessionOption: async () => {},
+      setSessionEnv: async () => {},
+      getPaneCurrentPath: async () => null,
+      switchClient: async () => {},
+    } as unknown as TmuxController;
+
+    const buildA = "aaa1111-1700000100";
+    const buildB = "bbb2222-1700000200";
+
+    // 1. Start live incumbent daemon on build A (pins <hq2Home>/run/<buildA>/ and listens on hq2d.sock)
+    const daemonA = new Hq2Daemon({
+      hq2Home,
+      homeDir: tmp,
+      buildId: buildA,
+      distDir: fakeDist,
+      tmux: fakeTmux,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+    });
+    cleanups.push(() => daemonA.shutdown());
+    await daemonA.start({ listenSocket: true });
+
+    const pinnedDirA = join(hq2Home, "run", buildA);
+    expect(existsSync(join(pinnedDirA, "plugin-runner.mjs"))).toBe(true);
+    expect(daemonA.pluginHost.getRunnerPath()).toBe(join(pinnedDirA, "plugin-runner.mjs"));
+
+    // Simulate deferred upgrade to build B writing pending-upgrade.json and updating dist/
+    writeFileSync(
+      join(hq2Home, "pending-upgrade.json"),
+      JSON.stringify({
+        buildId: buildB,
+        installedAt: new Date().toISOString(),
+        reason: "working_agents",
+        workingAgentsCount: 1,
+      }),
+      "utf8",
+    );
+    writeFileSync(join(fakeDist, "plugin-runner.mjs"), "// runner B\n", "utf8");
+
+    // 2. Construct a second Hq2Daemon on build B for the same hq2Home -> constructor MUST NOT prune buildA or clear pending-upgrade.json!
+    const daemonB = new Hq2Daemon({
+      hq2Home,
+      homeDir: tmp,
+      buildId: buildB,
+      distDir: fakeDist,
+      tmux: fakeTmux,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+    });
+
+    expect(existsSync(join(pinnedDirA, "plugin-runner.mjs"))).toBe(true);
+    expect(readFileSync(join(pinnedDirA, "plugin-runner.mjs"), "utf8")).toBe("// runner A\n");
+    expect(readPendingUpgradeNotice(hq2Home)?.buildId).toBe(buildB);
+
+    // 3. start() without --replace refuses takeover AND still leaves buildA's pinned dir and pending-upgrade.json intact!
+    await expect(daemonB.start({ listenSocket: true })).rejects.toThrow(
+      /hq2d is already running.*--replace/,
+    );
+    expect(existsSync(join(pinnedDirA, "plugin-runner.mjs"))).toBe(true);
+    expect(readFileSync(join(pinnedDirA, "plugin-runner.mjs"), "utf8")).toBe("// runner A\n");
+    expect(existsSync(join(hq2Home, "run", buildB))).toBe(false);
+    expect(readPendingUpgradeNotice(hq2Home)?.buildId).toBe(buildB);
+  });
 });

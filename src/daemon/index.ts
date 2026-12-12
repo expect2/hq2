@@ -517,8 +517,9 @@ export class Hq2Daemon {
   readonly ide2Bridge: Ide2BridgeManager;
   readonly teleportCoordinator: TeleportCoordinator;
   readonly buildId: string;
-  readonly pinnedBundles: PinnedRuntimeBundles;
+  pinnedBundles: PinnedRuntimeBundles;
 
+  private readonly distDirOverride?: string;
   private lastPendingUpgradeKey: string | null = null;
   private embeddedPageServer: PageAuthorityServer | null = null;
   private unsubPageDispatchIntents: (() => void) | null = null;
@@ -698,19 +699,8 @@ export class Hq2Daemon {
     this.homeDirOverride = options?.homeDir;
     this.hostAlias = options?.hostAlias ?? "local";
     this.buildId = options?.buildId?.trim() || HQ2_BUILD_ID;
-    try {
-      this.pinnedBundles = pinRuntimeBundles({
-        hq2Home: this.hq2Home,
-        buildId: this.buildId,
-        distDir: options?.distDir,
-      });
-    } catch {
-      this.pinnedBundles = { dir: join(this.hq2Home, "run", sanitizeBuildId(this.buildId)) };
-    }
-    const existingPendingOnInit = readPendingUpgradeNotice(this.hq2Home);
-    if (existingPendingOnInit && existingPendingOnInit.buildId === this.buildId) {
-      clearPendingUpgradeNotice(this.hq2Home);
-    }
+    this.distDirOverride = options?.distDir;
+    this.pinnedBundles = { dir: join(this.hq2Home, "run", sanitizeBuildId(this.buildId)) };
     this.hq2Bin = options?.hq2Bin ?? resolveDefaultHq2Bin();
     if (options?.ide2Bin?.trim()) {
       const checked = validateIde2BinPath(options.ide2Bin);
@@ -1162,12 +1152,7 @@ export class Hq2Daemon {
           void this.refreshProbes().then(() => this.broadcastSnapshot());
         },
       },
-      {
-        hq2Home: this.hq2Home,
-        ...(this.pinnedBundles.pluginRunnerPath
-          ? { runnerPath: this.pinnedBundles.pluginRunnerPath }
-          : {}),
-      },
+      { hq2Home: this.hq2Home },
     );
 
     this.protocolManager = new ProtocolSessionManager(
@@ -2898,8 +2883,20 @@ export class Hq2Daemon {
       }
     }
 
-    if (this.enablePlugins) {
-      await this.pluginHost.startAll();
+    if (this.buildId !== "dev" || Boolean(this.distDirOverride)) {
+      try {
+        this.pinnedBundles = pinRuntimeBundles({
+          hq2Home: this.hq2Home,
+          buildId: this.buildId,
+          distDir: this.distDirOverride,
+        });
+      } catch (err) {
+        this.log(
+          "warn",
+          `Failed to pin runtime bundles: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      this.pluginHost.setRunnerPath(this.pinnedBundles.pluginRunnerPath);
     }
 
     const pendingOnStart = readPendingUpgradeNotice(this.hq2Home);
@@ -2907,6 +2904,10 @@ export class Hq2Daemon {
       clearPendingUpgradeNotice(this.hq2Home);
     }
     this.lastPendingUpgradeKey = JSON.stringify(this.readActivePendingUpgrade());
+
+    if (this.enablePlugins) {
+      await this.pluginHost.startAll();
+    }
 
     await this.refreshProbes();
     if (this.enableBoardPolling) {

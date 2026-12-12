@@ -165,7 +165,7 @@ interface ActivePluginRecord {
 export class PluginHost {
   private readonly records = new Map<string, ActivePluginRecord>();
   private readonly hq2Home?: string;
-  private readonly runnerPath: string;
+  private runnerPath: string;
 
   constructor(
     private readonly registry: HarnessRegistry,
@@ -178,6 +178,10 @@ export class PluginHost {
 
   getRunnerPath(): string {
     return this.runnerPath;
+  }
+
+  setRunnerPath(preferredPath?: string): void {
+    this.runnerPath = resolveRunnerPath(preferredPath);
   }
 
   async startAll(): Promise<void> {
