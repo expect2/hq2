@@ -55,6 +55,7 @@ import type {
   BoardThread,
   BoardThreadSummary,
   ChatterChannelNotice,
+  ChatterUncertainDelivery,
   ConfigureBoardParams,
   CreateSessionParams,
   CreateTeamParams,
@@ -2909,6 +2910,10 @@ export class Hq2Daemon {
       }
     }, this.watchdogIntervalMs);
     this.watchdogTimer.unref?.();
+
+    // Reconcile any deferred chatter wakeups that were interrupted mid-write before the previous
+    // daemon exited (A100@2 two-phase write-ahead safety), BEFORE scheduling boot flushes.
+    this.reconcileSubmittingDeferredChatterWakeups();
 
     // Schedule flush for any persisted deferred chatter wakeups loaded from disk across restart
     if (this.state.deferredChatterWakeups?.length) {
@@ -9910,6 +9915,10 @@ export class Hq2Daemon {
           stateDirty = true;
           chatterSnapshotDirty = true;
         }
+        if (this.clearChatterUncertainDeliveriesInMemory(ch)) {
+          stateDirty = true;
+          chatterSnapshotDirty = true;
+        }
         // Only holds that existed strictly BEFORE this human message may be released by it.
         const seenForCh = heldKeysSeenByChannel.get(ch);
         if (seenForCh && seenForCh.size > 0) {
@@ -12977,18 +12986,21 @@ export class Hq2Daemon {
                 "role.reconcileRemoteWakeup",
               )
             : true;
-        if (remoteRoleKeys.length > 0) {
+        if (remoteRoleKeys.length > 0 || extraOpts?.onBeforePromptWrite) {
           remoteSubmitted = true;
-          this.markRoleWakeupsSubmitting(resolved.session.id, [effectiveEvent], {
-            handoffId,
-            host: resolved.remoteHost,
-            sessionId: resolved.session.id,
-            ...(customPromptText !== undefined ? { customPromptText } : {}),
-            ...(mirrorLocalRoot ? { mirrorLocalRoot } : {}),
-            createdAtMs,
-            expiresAtMs,
-            remoteReceiptCapableAtSend,
-          });
+          if (remoteRoleKeys.length > 0) {
+            this.markRoleWakeupsSubmitting(resolved.session.id, [effectiveEvent], {
+              handoffId,
+              host: resolved.remoteHost,
+              sessionId: resolved.session.id,
+              ...(customPromptText !== undefined ? { customPromptText } : {}),
+              ...(mirrorLocalRoot ? { mirrorLocalRoot } : {}),
+              createdAtMs,
+              expiresAtMs,
+              remoteReceiptCapableAtSend,
+            });
+          }
+          extraOpts?.onBeforePromptWrite?.();
         }
         const remoteRes = await proxy.call<{
           delivered: boolean;
@@ -16376,9 +16388,10 @@ export class Hq2Daemon {
   }
 
   private getActiveChatterChannelNotices(): ChatterChannelNotice[] {
-    const list = this.state.deferredChatterWakeups;
-    const trips = this.state.chatterConsecutiveTrips;
-    if (!list?.length || !trips) return [];
+    const list = this.state.deferredChatterWakeups ?? [];
+    const trips = this.state.chatterConsecutiveTrips ?? {};
+    const uncertainList = this.state.chatterUncertainDeliveries ?? [];
+    if (list.length === 0 && uncertainList.length === 0) return [];
     const eligibleIds = new Set(
       this.getMergedSessions()
         .filter((s) => s.desiredState === "running" && s.kind !== "work")
@@ -16386,38 +16399,204 @@ export class Hq2Daemon {
     );
     const byChannel = new Map<
       string,
-      { heldWakeCount: number; latestThreadId?: string; updatedAt: string }
+      {
+        heldWakeCount: number;
+        latestThreadId?: string;
+        uncertainCount: number;
+        latestUncertain?: ChatterChannelNotice["latestUncertain"];
+        updatedAt: string;
+      }
     >();
+    const ensureChan = (ch: string, at: string) => {
+      let existing = byChannel.get(ch);
+      if (!existing) {
+        existing = {
+          heldWakeCount: 0,
+          uncertainCount: 0,
+          updatedAt: at,
+        };
+        byChannel.set(ch, existing);
+      } else if (at > existing.updatedAt) {
+        existing.updatedAt = at;
+      }
+      return existing;
+    };
     for (const item of list) {
       if (!eligibleIds.has(item.sessionId)) continue;
       const ch = normalizeChannel(item.channel);
       if (!ch) continue;
-      const existing = byChannel.get(ch);
-      if (!existing) {
-        byChannel.set(ch, {
-          heldWakeCount: 1,
-          latestThreadId: item.threadId,
-          updatedAt: item.heldAt,
-        });
-      } else {
-        existing.heldWakeCount += 1;
-        existing.latestThreadId = item.threadId || existing.latestThreadId;
-        if (item.heldAt > existing.updatedAt) existing.updatedAt = item.heldAt;
+      const entry = ensureChan(ch, item.heldAt);
+      entry.heldWakeCount += 1;
+      entry.latestThreadId = item.threadId || entry.latestThreadId;
+    }
+    for (const unc of uncertainList) {
+      const ch = normalizeChannel(unc.channel);
+      if (!ch) continue;
+      const entry = ensureChan(ch, unc.at);
+      entry.uncertainCount += 1;
+      if (!entry.latestUncertain || unc.at >= entry.latestUncertain.at) {
+        entry.latestUncertain = {
+          threadId: unc.threadId,
+          messageId: unc.messageId,
+          sessionId: unc.sessionId,
+          ...(unc.sessionName ? { sessionName: unc.sessionName } : {}),
+          at: unc.at,
+        };
       }
     }
     const notices: ChatterChannelNotice[] = [];
     for (const [channel, info] of byChannel.entries()) {
       const consecutiveTrips = trips[channel] ?? 0;
-      if (consecutiveTrips < 2 || info.heldWakeCount <= 0) continue;
+      const hasHeldAlert = consecutiveTrips >= 2 && info.heldWakeCount > 0;
+      const hasUncertain = info.uncertainCount > 0;
+      if (!hasHeldAlert && !hasUncertain) continue;
       notices.push({
         channel,
         consecutiveTrips,
-        heldWakeCount: info.heldWakeCount,
+        heldWakeCount: hasHeldAlert ? info.heldWakeCount : 0,
         ...(info.latestThreadId ? { latestThreadId: info.latestThreadId } : {}),
+        ...(hasUncertain
+          ? {
+              uncertainCount: info.uncertainCount,
+              latestUncertain: info.latestUncertain,
+            }
+          : {}),
         updatedAt: info.updatedAt,
       });
     }
     return notices.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  private recordChatterUncertainDeliveryInMemory(entry: {
+    channel: string;
+    threadId: string;
+    messageId: string;
+    sessionId: string;
+    at?: string;
+  }): boolean {
+    const ch = normalizeChannel(entry.channel);
+    if (!ch) return false;
+    const list = (this.state.chatterUncertainDeliveries ??= []);
+    const exists = list.some(
+      (u) => u.sessionId === entry.sessionId && u.messageId === entry.messageId,
+    );
+    if (exists) return false;
+    const session = this.getMergedSessions().find((s) => s.id === entry.sessionId);
+    list.push({
+      channel: ch,
+      threadId: entry.threadId,
+      messageId: entry.messageId,
+      sessionId: entry.sessionId,
+      ...(session?.name ? { sessionName: session.name } : {}),
+      at: entry.at ?? new Date().toISOString(),
+    });
+    return true;
+  }
+
+  private clearChatterUncertainDeliveriesInMemory(channel: string): boolean {
+    const list = this.state.chatterUncertainDeliveries;
+    if (!list || list.length === 0) return false;
+    const ch = normalizeChannel(channel);
+    const remaining = list.filter((u) => normalizeChannel(u.channel) !== ch);
+    if (remaining.length === list.length) return false;
+    if (remaining.length === 0) {
+      delete this.state.chatterUncertainDeliveries;
+    } else {
+      this.state.chatterUncertainDeliveries = remaining;
+    }
+    return true;
+  }
+
+  private markDeferredChatterWakeupSubmitting(
+    channel: string,
+    sessionId: string,
+    messageId: string,
+  ): void {
+    const list = this.state.deferredChatterWakeups;
+    if (!list) return;
+    const ch = normalizeChannel(channel);
+    const entry = list.find(
+      (item) =>
+        normalizeChannel(item.channel) === ch &&
+        item.sessionId === sessionId &&
+        item.messageId === messageId,
+    );
+    if (!entry) return;
+    entry.submittingAt = new Date().toISOString();
+    this.saveState();
+  }
+
+  private hasDurableWakeupAcceptance(
+    sessionId: string,
+    messageId: string,
+    event?: WakeupEvent,
+  ): boolean {
+    const cleanMsgId = messageId.trim();
+    if (!cleanMsgId) return false;
+    if (this.teleportCoordinator.hasDeliveredId(sessionId, `board:${cleanMsgId}`)) {
+      return true;
+    }
+    if (event && this.teleportCoordinator.hasDeliveredId(sessionId, wakeupOutboxKey(event))) {
+      return true;
+    }
+    const session = this.state.sessions.find((s) => s.id === sessionId);
+    if (
+      session?.queuedWakeups?.some(
+        (w) =>
+          w.messageId?.trim() === cleanMsgId ||
+          w.messages?.some((m) => m.id?.trim() === cleanMsgId),
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Reconciles any `DeferredChatterWakeup` records whose `submittingAt` marker was persisted right
+   * before a native prompt write when the previous daemon crashed/restarted (A100@2):
+   * - If durable acceptance evidence exists (e.g. `teleportDeliveredIds` / `queuedWakeups`), removes
+   *   the deferred record cleanly with no uncertain warning and no duplicate send.
+   * - Otherwise retires the record under terminal-uncertainty policy (NEVER auto-re-sending a
+   *   duplicate prompt), logs `WARN [board.wake] event=uncertain_deferred_delivery`, and records it
+   *   on `state.chatterUncertainDeliveries` for human visibility in Activity.
+   */
+  private reconcileSubmittingDeferredChatterWakeups(): void {
+    const list = this.state.deferredChatterWakeups;
+    if (!list || list.length === 0) return;
+    const submitting = list.filter((item) => Boolean(item.submittingAt));
+    if (submitting.length === 0) return;
+
+    let changed = false;
+    for (const item of submitting) {
+      const ch = normalizeChannel(item.channel);
+      if (this.hasDurableWakeupAcceptance(item.sessionId, item.messageId, item.event)) {
+        if (this.removeDeferredChatterWakeup(ch, item.sessionId, item.messageId)) {
+          changed = true;
+        }
+        continue;
+      }
+      if (this.removeDeferredChatterWakeup(ch, item.sessionId, item.messageId)) {
+        changed = true;
+      }
+      this.recordChatterUncertainDeliveryInMemory({
+        channel: ch,
+        threadId: item.threadId,
+        messageId: item.messageId,
+        sessionId: item.sessionId,
+      });
+      changed = true;
+      appendLog(
+        getDaemonLogPath(this.hq2Home),
+        "warn",
+        "board.wake",
+        `source=restart_reconcile event=uncertain_deferred_delivery msgId=${item.messageId} threadId=${item.threadId} channel=${ch} sessionId=${item.sessionId}`,
+      );
+    }
+    if (changed) {
+      this.saveState();
+      this.broadcastSnapshot();
+    }
   }
 
   private recordChannelChatterPass(channel: string): boolean {
@@ -16576,13 +16755,14 @@ export class Hq2Daemon {
     if (!ch) return;
     this.boardRouter.resetChannelChatter(ch);
     const clearedTrips = this.recordChannelChatterPass(ch);
+    const clearedUncertain = this.clearChatterUncertainDeliveriesInMemory(ch);
     this.clearChatterFlushTimer(ch);
     const flushed = await this.flushDeferredChatterWakeups({
       channel: ch,
       nowMs,
       bypassChatterBudget: true,
     });
-    if (clearedTrips && flushed.flushedMessages === 0) {
+    if ((clearedTrips || clearedUncertain) && flushed.flushedMessages === 0) {
       this.saveState();
       this.broadcastSnapshot();
     }
@@ -16682,6 +16862,36 @@ export class Hq2Daemon {
 
           await Promise.all(
             group.map(async (item) => {
+              // Belt-and-suspenders: if an item still carries a stale `submittingAt` marker from a
+              // prior crash (e.g. direct flush call before `start()`), reconcile instead of re-sending.
+              if (item.submittingAt) {
+                if (this.hasDurableWakeupAcceptance(item.sessionId, item.messageId, item.event)) {
+                  if (this.removeDeferredChatterWakeup(ch, item.sessionId, item.messageId)) {
+                    removedCount += 1;
+                    this.saveState();
+                  }
+                } else {
+                  if (this.removeDeferredChatterWakeup(ch, item.sessionId, item.messageId)) {
+                    removedCount += 1;
+                  }
+                  this.recordChatterUncertainDeliveryInMemory({
+                    channel: ch,
+                    threadId: item.threadId,
+                    messageId: item.messageId,
+                    sessionId: item.sessionId,
+                  });
+                  this.saveState();
+                  appendLog(
+                    getDaemonLogPath(this.hq2Home),
+                    "warn",
+                    "board.wake",
+                    `source=deferred_flush event=uncertain_deferred_delivery msgId=${item.messageId} threadId=${item.threadId} channel=${ch} sessionId=${item.sessionId}`,
+                  );
+                }
+                return;
+              }
+
+              let writeStarted = false;
               let res:
                 | {
                     delivered: boolean;
@@ -16693,9 +16903,40 @@ export class Hq2Daemon {
                   }
                 | undefined;
               try {
-                res = await this.sendWakeupToSession(item.sessionId, item.event);
+                res = await this.sendWakeupToSession(
+                  item.sessionId,
+                  item.event,
+                  undefined,
+                  undefined,
+                  {
+                    onBeforePromptWrite: () => {
+                      writeStarted = true;
+                      this.markDeferredChatterWakeupSubmitting(ch, item.sessionId, item.messageId);
+                    },
+                  },
+                );
               } catch {
-                // Definite pre-write failure -> retain ONLY this recipient on disk for retry.
+                if (writeStarted) {
+                  // Crossed the native write boundary before throwing -> terminal uncertain (no duplicate retry).
+                  if (this.removeDeferredChatterWakeup(ch, item.sessionId, item.messageId)) {
+                    removedCount += 1;
+                  }
+                  this.recordChatterUncertainDeliveryInMemory({
+                    channel: ch,
+                    threadId: item.threadId,
+                    messageId: item.messageId,
+                    sessionId: item.sessionId,
+                  });
+                  this.saveState();
+                  appendLog(
+                    getDaemonLogPath(this.hq2Home),
+                    "warn",
+                    "board.wake",
+                    `source=deferred_flush event=uncertain_deferred_delivery msgId=${item.messageId} threadId=${item.threadId} channel=${ch} sessionId=${item.sessionId}`,
+                  );
+                  return;
+                }
+                // Definite pre-write failure (before `onBeforePromptWrite`) -> retain ONLY this recipient on disk for retry.
                 retainedCount += 1;
                 return;
               }
@@ -16723,12 +16964,18 @@ export class Hq2Daemon {
                 return;
               }
 
-              if (res?.uncertain) {
-                // Uncertain delivery outcome: retire from retry queue with WARN log so recovery never double-sends.
+              if (res?.uncertain || writeStarted) {
+                // Uncertain delivery outcome: retire from retry queue with WARN log + Activity notice so recovery never double-sends.
                 if (this.removeDeferredChatterWakeup(ch, item.sessionId, item.messageId)) {
                   removedCount += 1;
-                  this.saveState();
                 }
+                this.recordChatterUncertainDeliveryInMemory({
+                  channel: ch,
+                  threadId: item.threadId,
+                  messageId: item.messageId,
+                  sessionId: item.sessionId,
+                });
+                this.saveState();
                 appendLog(
                   getDaemonLogPath(this.hq2Home),
                   "warn",
@@ -16738,7 +16985,7 @@ export class Hq2Daemon {
                 return;
               }
 
-              // Definite pre-write refusal (!accepted && !uncertain) -> retain ONLY this recipient on disk.
+              // Definite pre-write refusal (!accepted && !uncertain && !writeStarted) -> retain ONLY this recipient on disk.
               retainedCount += 1;
             }),
           );
@@ -21359,6 +21606,20 @@ export class Hq2Daemon {
           parsed.chatterConsecutiveTrips && typeof parsed.chatterConsecutiveTrips === "object"
             ? parsed.chatterConsecutiveTrips
             : undefined,
+        chatterUncertainDeliveries: Array.isArray(parsed.chatterUncertainDeliveries)
+          ? parsed.chatterUncertainDeliveries.filter(
+              (item): item is ChatterUncertainDelivery =>
+                Boolean(
+                  item &&
+                    typeof item === "object" &&
+                    typeof item.channel === "string" &&
+                    typeof item.threadId === "string" &&
+                    typeof item.messageId === "string" &&
+                    typeof item.sessionId === "string" &&
+                    typeof item.at === "string",
+                ),
+            )
+          : undefined,
       };
       // Promote any leftover `"submitting"` remote wakeup receipts from an abruptly terminated
       // remote daemon to `"uncertain"` on startup so a post-write crash never replays twice (A50@14).

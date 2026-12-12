@@ -838,10 +838,12 @@ export function buildActivityItems(options: {
     });
   }
 
-  // 3d. Channel anti-loop chatter holds (one deduplicated item per channel after >= 2 consecutive trips)
+  // 3d. Channel anti-loop chatter holds & uncertain deferred deliveries (one deduplicated item per channel)
   for (const notice of snapshot.chatterChannelNotices ?? []) {
     const chan = normalizeChannel(notice.channel);
     if (!chan || removedChannels.has(chan)) continue;
+    const uncertainCount = notice.uncertainCount ?? 0;
+    if (notice.heldWakeCount <= 0 && uncertainCount <= 0) continue;
     const team = teamsByChannel.get(chan);
     const group = groupsByChannel.get(chan);
     const target: WorkspaceNavTarget = team
@@ -851,7 +853,20 @@ export function buildActivityItems(options: {
         : { kind: "activity" };
     const placeLabel = team ? `#${team.name}` : group ? `#${group.name}` : `#${chan}`;
     const wakesLabel = notice.heldWakeCount === 1 ? "1 wake held" : `${notice.heldWakeCount} wakes held`;
-    const message = `Agents in #${chan} are messaging each other a lot; ${wakesLabel}`;
+    const latestRecip = notice.latestUncertain?.sessionName
+      ? ` for ${notice.latestUncertain.sessionName}`
+      : "";
+    const uncertainLabel =
+      uncertainCount === 1
+        ? `1 uncertain delivery${latestRecip} (check thread)`
+        : `${uncertainCount} uncertain deliveries${latestRecip} (check thread)`;
+    const message =
+      notice.heldWakeCount > 0 && uncertainCount > 0
+        ? `Agents in #${chan} are messaging each other a lot; ${wakesLabel} · ${uncertainLabel}`
+        : notice.heldWakeCount > 0
+          ? `Agents in #${chan} are messaging each other a lot; ${wakesLabel}`
+          : `Chatter recovery in #${chan}: ${uncertainLabel}`;
+    const threadId = notice.latestUncertain?.threadId ?? notice.latestThreadId;
     awaiting.push({
       id: `chatter-hold:${chan}`,
       group: "awaiting",
@@ -864,7 +879,7 @@ export function buildActivityItems(options: {
       createdAt: notice.updatedAt,
       unread: true,
       target,
-      ...(notice.latestThreadId ? { threadId: notice.latestThreadId } : {}),
+      ...(threadId ? { threadId } : {}),
     });
   }
 

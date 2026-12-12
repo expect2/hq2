@@ -1101,6 +1101,8 @@ export interface Hq2DaemonState {
   deferredChatterWakeups?: DeferredChatterWakeup[];
   /** Consecutive chatter circuit-breaker trip count per normalized channel (reset on pass or authorized human message). */
   chatterConsecutiveTrips?: Record<string, number>;
+  /** Unresolved uncertain deferred chatter deliveries awaiting human review (cleared when an authorized human posts in the channel). */
+  chatterUncertainDeliveries?: ChatterUncertainDelivery[];
 }
 
 export interface DeferredChatterWakeup {
@@ -1118,17 +1120,44 @@ export interface DeferredChatterWakeup {
   event: WakeupEvent;
   /** ISO timestamp when this wakeup was held. */
   heldAt: string;
+  /** ISO timestamp persisted right BEFORE the native prompt write (two-phase crash-recovery marker). */
+  submittingAt?: string;
+}
+
+export interface ChatterUncertainDelivery {
+  /** Normalized channel (without leading `#`). */
+  channel: string;
+  /** Originating thread ID. */
+  threadId: string;
+  /** Originating message ID. */
+  messageId: string;
+  /** Target session ID whose delivery outcome was uncertain. */
+  sessionId: string;
+  /** Optional display name of the target session. */
+  sessionName?: string;
+  /** ISO timestamp when the uncertain outcome was recorded. */
+  at: string;
 }
 
 export interface ChatterChannelNotice {
   /** Normalized channel (without leading `#`). */
   channel: string;
-  /** Consecutive chatter trip count (>= 2 when surfaced). */
+  /** Consecutive chatter trip count (>= 2 when surfaced for held wakes). */
   consecutiveTrips: number;
   /** Current number of held wakes waiting in this channel. */
   heldWakeCount: number;
   /** Most recent thread ID where a wake was held. */
   latestThreadId?: string;
+  /** Count of unresolved uncertain deferred deliveries in this channel. */
+  uncertainCount?: number;
+  /** Most recent uncertain deferred delivery in this channel. */
+  latestUncertain?: {
+    threadId: string;
+    messageId: string;
+    sessionId: string;
+    sessionName?: string;
+    at: string;
+  };
   /** ISO timestamp when this notice was last updated. */
   updatedAt: string;
 }

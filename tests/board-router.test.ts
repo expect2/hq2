@@ -2540,4 +2540,191 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
     expect(loadedHeld![0]!.messageId).toBe("msg_burst_1");
     expect(loadedHeld![204]!.messageId).toBe("msg_burst_205");
   });
+
+  it("A100@2: persists submittingAt before native write so restart-at-write and restart-after-receipt both deliver totalFrames=1 (uncertain vs confirmed) while pre-write failure still retries", async () => {
+    const { writeFileSync } = await import("node:fs");
+    const runCrashScenario = async (mode: "restart-at-write" | "restart-after-receipt") => {
+      const hq2Home = mkdtempSync(join(tmpdir(), `hq2-chatter-${mode}-`));
+      cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+      const threadChannels = new Map<string, string>();
+      let msgSeq = 1;
+      const makeRouter = () =>
+        new BoardRouter({
+          boardConfig: { scope: "acme", name: "hq2" },
+          chatterMaxWakeups: 1,
+          chatterWindowMs: 5 * 60_000,
+          runner: async (_cmd, args) => {
+            const sub = args[1];
+            if (sub === "reply") {
+              const threadId = args[2]!;
+              const text = args[3]!;
+              const asIdx = args.indexOf("--as");
+              const asProfile = asIdx >= 0 ? args[asIdx + 1] : undefined;
+              const channel = threadChannels.get(threadId) ?? "hq/improve";
+              const id = `msg_ack_${msgSeq++}`;
+              return {
+                stdout: JSON.stringify({
+                  id,
+                  channel,
+                  threadId,
+                  parentId: threadId,
+                  text,
+                  createdAt: new Date().toISOString(),
+                  by: asProfile ? { profile: asProfile } : { handle: "operator" },
+                }),
+                stderr: "",
+              };
+            }
+            return { stdout: JSON.stringify({ messages: [], cursor: "cur_ack" }), stderr: "" };
+          },
+        });
+
+      let totalFrames = 0;
+      let capturedStateAtCrash: string | null = null;
+      let watchingHeldMsgId: string | null = null;
+
+      const makeSpawner = (): SpawnProcessFn => (_cmd, _args, _opts) => {
+        const child = new AutoAckProtocolChild();
+        child.stdin.on("data", (chunk: Buffer) => {
+          const text = chunk.toString();
+          if (watchingHeldMsgId && text.includes(watchingHeldMsgId)) {
+            totalFrames += 1;
+            if (mode === "restart-at-write" && capturedStateAtCrash === null) {
+              // Snapshot state.json RIGHT AT native stdin write (BEFORE sendMessage returns / BEFORE recordBoardWakeupObserved)
+              capturedStateAtCrash = readFileSync(join(hq2Home, "state.json"), "utf8");
+            }
+          }
+        });
+        return child as unknown as ChildProcess;
+      };
+
+      const d1 = new Hq2Daemon({
+        hq2Home,
+        tmux: makeFakeTmux(hq2Home),
+        boardRouter: makeRouter(),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        spawnProtocolProcess: makeSpawner(),
+      });
+      await d1.start({ listenSocket: false });
+
+      const { team } = await d1.createTeam({ name: "improve", cwd: hq2Home, slots: [] });
+      const neon = await d1.createSession({
+        name: "neon",
+        harness: "claude",
+        cwd: hq2Home,
+        teamId: team.id,
+        boardProfile: "improve-neon",
+      });
+      const fable = await d1.createSession({
+        name: "fable",
+        harness: "claude",
+        cwd: hq2Home,
+        teamId: team.id,
+        boardProfile: "improve-fable",
+      });
+      const threadId = `th_${mode}`;
+      threadChannels.set(threadId, team.boardChannel);
+
+      // Consume 1/1 slot, then hold a message for fable
+      await d1.replyBoardThread(threadId, "@fable prime slot", { asProfile: neon.boardProfile });
+      const held = await d1.replyBoardThread(threadId, "@fable critical sign-off", {
+        asProfile: neon.boardProfile,
+      });
+      expect(held?.hq2Delivery?.suppressedSessionIds).toEqual([fable.id]);
+      watchingHeldMsgId = held!.id;
+
+      if (mode === "restart-after-receipt") {
+        // Intercept `removeDeferredChatterWakeup` to capture state.json AFTER sendWakeupToSession
+        // persisted `teleportDeliveredIds` receipt, right BEFORE the deferred row is deleted!
+        const d1Any = d1 as unknown as {
+          removeDeferredChatterWakeup: (ch: string, sid: string, mid: string) => boolean;
+        };
+        const origRemove = d1Any.removeDeferredChatterWakeup.bind(d1);
+        d1Any.removeDeferredChatterWakeup = (ch: string, sid: string, mid: string) => {
+          if (mid === held!.id && capturedStateAtCrash === null) {
+            capturedStateAtCrash = readFileSync(join(hq2Home, "state.json"), "utf8");
+          }
+          return origRemove(ch, sid, mid);
+        };
+      }
+
+      // Flush on Daemon 1 after the chatter window clears
+      await d1.flushDeferredChatterWakeups({ nowMs: Date.now() + 6 * 60_000 });
+      expect(totalFrames).toBe(1);
+      expect(capturedStateAtCrash).not.toBeNull();
+
+      // Verify the crashed state.json ALREADY had `submittingAt` persisted before the native write!
+      const crashedParsed = JSON.parse(capturedStateAtCrash!) as {
+        deferredChatterWakeups?: Array<{ messageId: string; submittingAt?: string }>;
+      };
+      expect(crashedParsed.deferredChatterWakeups).toHaveLength(1);
+      expect(crashedParsed.deferredChatterWakeups![0]!.messageId).toBe(held!.id);
+      expect(typeof crashedParsed.deferredChatterWakeups![0]!.submittingAt).toBe("string");
+
+      await d1.shutdown({ stopSessions: false });
+
+      // Simulate Daemon 2 booting from the exact crashed state.json in a fresh log dir
+      const restartHome = mkdtempSync(join(tmpdir(), `hq2-chatter-${mode}-d2-`));
+      cleanups.push(() => rmSync(restartHome, { recursive: true, force: true }));
+      writeFileSync(join(restartHome, "state.json"), capturedStateAtCrash!, "utf8");
+
+      const d2 = new Hq2Daemon({
+        hq2Home: restartHome,
+        tmux: makeFakeTmux(restartHome),
+        boardRouter: makeRouter(),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        spawnProtocolProcess: makeSpawner(),
+      });
+      cleanups.push(() => d2.shutdown({ stopSessions: true }).catch(() => {}));
+      await d2.start({ listenSocket: false });
+      await d2.flushDeferredChatterWakeups({ nowMs: Date.now() + 12 * 60_000 });
+      await new Promise((r) => setTimeout(r, 30));
+
+      // In BOTH crash boundaries, native protocol child received EXACTLY 1 frame (zero duplicate!)
+      expect(totalFrames).toBe(1);
+      const afterRestartState = JSON.parse(
+        readFileSync(join(restartHome, "state.json"), "utf8"),
+      ) as { deferredChatterWakeups?: unknown[] };
+      expect(afterRestartState.deferredChatterWakeups).toBeUndefined();
+
+      const d2Notices = d2.getSnapshot().chatterChannelNotices ?? [];
+      if (mode === "restart-at-write") {
+        // Unresolved write -> retired as uncertain, WARN logged, surfaced in Activity until human replies
+        expect(d2Notices).toHaveLength(1);
+        expect(d2Notices[0]).toMatchObject({
+          channel: team.boardChannel,
+          uncertainCount: 1,
+          latestUncertain: {
+            threadId,
+            messageId: held!.id,
+            sessionId: fable.id,
+            sessionName: "fable",
+          },
+        });
+        const d2Log = readFileSync(getDaemonLogPath(restartHome), "utf8");
+        expect(d2Log).toContain("[WARN] [board.wake]");
+        expect(d2Log).toContain("event=uncertain_deferred_delivery");
+        expect(d2Log).toContain(`msgId=${held!.id}`);
+        expect(d2Log).toContain(`threadId=${threadId}`);
+        expect(d2Log).toContain(`sessionId=${fable.id}`);
+
+        // Human reply clears the uncertain notice
+        await d2.replyBoardThread(threadId, "Checked thread, all good");
+        expect(d2.getSnapshot().chatterChannelNotices).toBeUndefined();
+      } else {
+        // Confirmed accepted before crash -> cleaned silently, ZERO uncertain warning!
+        expect(d2Notices).toEqual([]);
+      }
+    };
+
+    await runCrashScenario("restart-at-write");
+    await runCrashScenario("restart-after-receipt");
+  });
 });
