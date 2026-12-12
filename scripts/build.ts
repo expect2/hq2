@@ -1,24 +1,70 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync } from "node:fs";
-import { resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import * as esbuild from "esbuild";
 
 const rootDir = resolve(import.meta.dirname, "..");
 const distDir = resolve(rootDir, "dist");
 mkdirSync(distDir, { recursive: true });
 
+function hashSourceTree(baseDir: string): string {
+  const hash = createHash("sha256");
+  const addPath = (relPath: string) => {
+    const abs = join(baseDir, relPath);
+    let st;
+    try {
+      st = statSync(abs);
+    } catch {
+      return;
+    }
+    if (st.isDirectory()) {
+      for (const entry of readdirSync(abs).sort()) {
+        if (entry === "node_modules" || entry === ".git" || entry === "dist") continue;
+        addPath(join(relPath, entry));
+      }
+      return;
+    }
+    if (st.isFile()) {
+      hash.update(relPath);
+      hash.update("\0");
+      hash.update(readFileSync(abs));
+      hash.update("\0");
+    }
+  };
+  addPath("package.json");
+  addPath("bin");
+  addPath("src");
+  return hash.digest("hex").slice(0, 12);
+}
+
 function computeBuildId(): string {
-  let sha = "nogit";
   try {
-    sha = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+    const sha = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
       cwd: rootDir,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
-    }).trim() || "nogit";
+    }).trim();
+    if (sha) {
+      const commitTs = execFileSync("git", ["show", "-s", "--format=%ct", "HEAD"], {
+        cwd: rootDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      const status = execFileSync("git", ["status", "--porcelain", "--", "src", "bin", "package.json"], {
+        cwd: rootDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (!status) {
+        return commitTs ? `${sha}-${commitTs}` : sha;
+      }
+      return `${sha}-dirty-${hashSourceTree(rootDir)}`;
+    }
   } catch {
-    // ignore outside git checkout
+    // ignore outside git checkout (or worktree without parent .git access)
   }
-  return `${sha}-${Math.floor(Date.now() / 1000)}`;
+  return `nogit-${hashSourceTree(rootDir)}`;
 }
 
 const buildId = computeBuildId();

@@ -41,6 +41,8 @@ export function requestKindWord(kind: ActivityItem["kind"]): string {
       return "error";
     case "undelivered_message":
       return "undelivered";
+    case "pending_upgrade":
+      return "upgrade";
     case "chatter_hold":
       return "chatter limit";
     case "review":
@@ -171,12 +173,16 @@ export const ActivityPane = memo(function ActivityPane({
                 item.kind === "native_prompt"
                   ? "Enter opens the agent's terminal to answer."
                   : item.kind === "session_error"
-                    ? "Enter opens the agent; install the CLI and hq2 will detect it."
+                    ? item.title.includes("crashed")
+                      ? "Enter opens the agent; run `hq2 start <name>` or press r to resume."
+                      : "Enter opens the agent; install the CLI and hq2 will detect it."
                     : item.kind === "undelivered_message"
                       ? "No agent received this message; restart or add an agent."
-                      : item.kind === "chatter_hold"
-                        ? "Held wakes deliver once the chatter window clears, or post in the channel to flush now."
-                        : LIT_HELP,
+                      : item.kind === "pending_upgrade"
+                        ? "Run `hq2 restart` when agents are idle (or rerun `install.sh --force-restart`)."
+                        : item.kind === "chatter_hold"
+                          ? "Held wakes deliver once the chatter window clears, or post in the channel to flush now."
+                          : LIT_HELP,
                 lineW,
               )}
             </text>

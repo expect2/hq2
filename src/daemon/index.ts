@@ -94,6 +94,7 @@ import type {
   NotificationPriority,
   NotificationStatusSnapshot,
   PendingNotificationAuthRequest,
+  PendingUpgradeNotice,
   PendingWorkCleanupRequest,
   QuotaSignal,
   RenderedSystemPromptPreview,
@@ -246,7 +247,17 @@ import {
   type ResolvedPointPerson,
   type SavedPaneSlot,
 } from "../shared/workspace.js";
-import { isHq2DaemonCommand } from "./boot.js";
+import {
+  clearPendingUpgradeNotice,
+  isHq2DaemonCommand,
+  readLinuxProcCmdline,
+  readPendingUpgradeNotice,
+} from "./boot.js";
+import {
+  pinRuntimeBundles,
+  sanitizeBuildId,
+  type PinnedRuntimeBundles,
+} from "./runtime-bundles.js";
 import { loadHq2Config, readGlobalConfigStrict, readJsonFile, saveGlobalHq2Config, writeJsonAtomic } from "./config.js";
 import { readClaudeLiveSessionStates } from "./harnesses/claude.js";
 import { ensureGlobalHarnessHooks, mergeAgyHooksFile } from "./harnesses/hooks-install.js";
@@ -372,6 +383,10 @@ export interface Hq2DaemonOptions {
   };
   /** Max time (ms) to wait for an incumbent hq2d to exit on `--replace` (default 3000ms). */
   replaceExitTimeoutMs?: number;
+  /** Optional build ID override (defaults to `HQ2_BUILD_ID`; useful in tests). */
+  buildId?: string;
+  /** Optional `dist/` directory override for runtime bundle pinning (useful in tests). */
+  distDir?: string;
 }
 
 export type PidDaemonClassification = "hq2d" | "not_hq2d" | "dead" | "unknown";
@@ -388,6 +403,8 @@ export function classifyPidAsHq2Daemon(
   pid: number,
   options?: {
     readCommandLine?: (pid: number) => string | null;
+    readProcCmdline?: (pid: number) => string | null;
+    platform?: NodeJS.Platform;
     execPs?: (pid: number) => { status: number | null; stdout?: string; stderr?: string; error?: Error };
     probePidAlive?: (pid: number) => "alive" | "dead" | "eperm";
   },
@@ -402,7 +419,40 @@ export function classifyPidAsHq2Daemon(
     return isHq2DaemonCommand(trimmed) ? "hq2d" : "not_hq2d";
   }
 
-  if (process.platform === "win32" && !options?.execPs) {
+  const probeAlive = (): "alive" | "dead" | "eperm" =>
+    options?.probePidAlive
+      ? options.probePidAlive(pid)
+      : (() => {
+          try {
+            process.kill(pid, 0);
+            return "alive" as const;
+          } catch (err) {
+            return (err as NodeJS.ErrnoException).code === "EPERM"
+              ? ("eperm" as const)
+              : ("dead" as const);
+          }
+        })();
+
+  const effectivePlatform = options?.platform ?? (options?.readProcCmdline ? "linux" : process.platform);
+  const tryProcFirst = Boolean(options?.readProcCmdline) || effectivePlatform === "linux";
+
+  if (tryProcFirst) {
+    const procRes = readLinuxProcCmdline(pid, options?.readProcCmdline);
+    if (procRes.ok) {
+      if (procRes.cmd) {
+        return isHq2DaemonCommand(procRes.cmd) ? "hq2d" : "not_hq2d";
+      }
+      if (probeAlive() === "dead") {
+        return "dead";
+      }
+      // Empty cmdline on a live PID -> fall back to ps
+    } else if (procRes.code === "ENOENT" && probeAlive() === "dead") {
+      return "dead";
+    }
+    // EACCES/EPERM or unreadable /proc -> fall back to ps
+  }
+
+  if (effectivePlatform === "win32" && !options?.execPs) {
     return "unknown";
   }
 
@@ -430,18 +480,7 @@ export function classifyPidAsHq2Daemon(
 
   // Non-zero exit from `ps`: distinguish genuinely exited PID (`ESRCH` -> `"dead"`)
   // from a live/EPERM PID that `ps` failed to inspect (sandbox, permissions -> `"unknown"`).
-  const aliveCheck = options?.probePidAlive
-    ? options.probePidAlive(pid)
-    : (() => {
-        try {
-          process.kill(pid, 0);
-          return "alive" as const;
-        } catch (err) {
-          return (err as NodeJS.ErrnoException).code === "EPERM"
-            ? ("eperm" as const)
-            : ("dead" as const);
-        }
-      })();
+  const aliveCheck = probeAlive();
   return aliveCheck === "dead" ? "dead" : "unknown";
 }
 
@@ -482,7 +521,11 @@ export class Hq2Daemon {
   readonly mcpServer: Hq2McpServer;
   readonly ide2Bridge: Ide2BridgeManager;
   readonly teleportCoordinator: TeleportCoordinator;
+  readonly buildId: string;
+  pinnedBundles: PinnedRuntimeBundles;
 
+  private readonly distDirOverride?: string;
+  private lastPendingUpgradeKey: string | null = null;
   private embeddedPageServer: PageAuthorityServer | null = null;
   private unsubPageDispatchIntents: (() => void) | null = null;
   private readonly chatterFlushTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -662,6 +705,9 @@ export class Hq2Daemon {
     this.hq2Home = getHq2Paths(options?.hq2Home).home;
     this.homeDirOverride = options?.homeDir;
     this.hostAlias = options?.hostAlias ?? "local";
+    this.buildId = options?.buildId?.trim() || HQ2_BUILD_ID;
+    this.distDirOverride = options?.distDir;
+    this.pinnedBundles = { dir: join(this.hq2Home, "run", sanitizeBuildId(this.buildId)) };
     this.hq2Bin = options?.hq2Bin ?? resolveDefaultHq2Bin();
     if (options?.ide2Bin?.trim()) {
       const checked = validateIde2BinPath(options.ide2Bin);
@@ -963,7 +1009,15 @@ export class Hq2Daemon {
           "page.run",
           actor,
           resolvedParams as unknown as Record<string, unknown>,
-          () => runPageCodeMode(this.pageStore, actor, resolvedParams),
+          () =>
+            runPageCodeMode(
+              this.pageStore,
+              actor,
+              resolvedParams,
+              this.pinnedBundles.codemodeWorkerPath
+                ? { workerPath: this.pinnedBundles.codemodeWorkerPath }
+                : undefined,
+            ),
         );
         if (runRes.applyReceipt?.dispatchIntents?.length) {
           void this.pageAskBridge
@@ -1672,6 +1726,10 @@ export class Hq2Daemon {
       store: this.pageStore,
       host: "127.0.0.1",
       port: 0,
+      ...(this.pinnedBundles.webAssetsDir ? { webAssetsDir: this.pinnedBundles.webAssetsDir } : {}),
+      ...(this.pinnedBundles.codemodeWorkerPath
+        ? { codeModeOptions: { workerPath: this.pinnedBundles.codemodeWorkerPath } }
+        : {}),
       onDispatchIntents: (intents) => {
         void this.pageAskBridge.handleDispatchIntents(intents).catch(() => {});
       },
@@ -2833,6 +2891,32 @@ export class Hq2Daemon {
       }
     }
 
+    if (this.buildId !== "dev" || Boolean(this.distDirOverride)) {
+      try {
+        this.pinnedBundles = pinRuntimeBundles({
+          hq2Home: this.hq2Home,
+          buildId: this.buildId,
+          distDir: this.distDirOverride,
+        });
+      } catch (err) {
+        this.log(
+          "warn",
+          `Failed to pin runtime bundles: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      this.pluginHost.setRunnerPath(this.pinnedBundles.pluginRunnerPath);
+    }
+
+    const pendingOnStart = readPendingUpgradeNotice(this.hq2Home);
+    if (
+      pendingOnStart &&
+      pendingOnStart.buildId === this.buildId &&
+      !pendingOnStart.serviceConfigChanged
+    ) {
+      clearPendingUpgradeNotice(this.hq2Home);
+    }
+    this.lastPendingUpgradeKey = JSON.stringify(this.readActivePendingUpgrade());
+
     if (this.enablePlugins) {
       await this.pluginHost.startAll();
     }
@@ -2904,6 +2988,11 @@ export class Hq2Daemon {
       void this.connectExternalPageEventStream().catch(() => {});
       if (this.hasPendingRoleReconcileWork()) {
         void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
+      }
+      const nextPendingKey = JSON.stringify(this.readActivePendingUpgrade());
+      if (nextPendingKey !== this.lastPendingUpgradeKey) {
+        this.lastPendingUpgradeKey = nextPendingKey;
+        this.broadcastSnapshot();
       }
       if (this.state.deferredChatterWakeups?.length) {
         void this.flushDeferredChatterWakeups().catch(() => {});
@@ -3153,11 +3242,21 @@ export class Hq2Daemon {
 
   // --- Public RPC / Control Operations ---
 
+  private readActivePendingUpgrade(): PendingUpgradeNotice | null {
+    const notice = readPendingUpgradeNotice(this.hq2Home);
+    if (!notice) return null;
+    if (notice.buildId === this.buildId && !notice.serviceConfigChanged) return null;
+    return notice;
+  }
+
   getSnapshot(): DaemonSnapshot {
     const target = this.boardRouter.getResolvedTarget();
+    const pendingUpgrade = this.readActivePendingUpgrade();
+    this.lastPendingUpgradeKey = JSON.stringify(pendingUpgrade);
     return {
       daemonPid: process.pid,
-      daemonBuildId: HQ2_BUILD_ID,
+      daemonBuildId: this.buildId,
+      ...(pendingUpgrade ? { pendingUpgrade } : {}),
       hostAlias: this.hostAlias,
       sessions: this.getMergedSessions(),
       teams: this.getMergedTeams(),
@@ -5326,8 +5425,15 @@ export class Hq2Daemon {
       this.broadcast({ type: "notice", level: "warn", text: undeliveredReason });
       this.broadcast({ type: "board.activity", channel, threadId: rootThreadId });
       this.broadcastSnapshot();
+      const hq2Delivery = {
+        deliveredSessionIds: [],
+        steeredSessionIds: [],
+        queuedSessionIds: [],
+        held: true,
+        undeliveredReason,
+      };
       return {
-        message: msg,
+        message: { ...msg, hq2Delivery },
         deliveredSessionIds: [],
         steeredSessionIds: [],
         queuedSessionIds: [],
@@ -7652,6 +7758,7 @@ export class Hq2Daemon {
 
     return {
       daemonPid: process.pid,
+      daemonBuildId: this.buildId,
       hostAlias: this.hostAlias,
       hq2Home: paths.home,
       socketPath: paths.socketPath,
@@ -7700,6 +7807,10 @@ export class Hq2Daemon {
         runtimeMode: s.runtimeMode ?? "interactive",
         status: s.status,
         statusDetail: s.statusDetail ?? null,
+        hasPendingInteraction: Boolean(
+          s.pendingInteraction || (s.pendingInteractions && s.pendingInteractions.length > 0),
+        ),
+        pendingInteraction: s.pendingInteraction ?? s.pendingInteractions?.[0] ?? null,
         boardProfile: s.boardProfile ?? null,
         lastActivityAt: s.lastActivityAt,
       })),
@@ -8565,6 +8676,7 @@ export class Hq2Daemon {
         nudgePrompt,
       });
       await this.refreshRemoteSnapshot(resolved.remoteHost);
+      await this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
       return updated;
     }
 
@@ -8580,6 +8692,13 @@ export class Hq2Daemon {
         this.markSessionMissingBinaryError(session, missingMsg);
         throw new Error(missingMsg);
       }
+    }
+    if (
+      session.status === "crashed" ||
+      session.status === "error" ||
+      session.status === "stopped"
+    ) {
+      await this.protocolManager.stopSession(session.id, { forAttach: true }).catch(() => {});
     }
     session.desiredState = "running";
     session.restartCountWindow = [];
@@ -8603,7 +8722,7 @@ export class Hq2Daemon {
       }
       // Deliver any completed helper results that finished while this owner was stopped
       void this.flushUndeliveredWorkResultsForOwner(session);
-      void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
+      await this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
       return session;
     }
 
@@ -8616,7 +8735,7 @@ export class Hq2Daemon {
     this.saveState();
     this.broadcast({ type: "session.updated", session });
     this.broadcastSnapshot();
-    void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
+    await this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
     return session;
   }
 
@@ -12685,6 +12804,13 @@ export class Hq2Daemon {
         this.broadcastSnapshot();
       }
       this.updateWaitingBanner();
+      if (
+        session.status === "completed" &&
+        session.kind !== "assistant" &&
+        session.kind !== "work"
+      ) {
+        void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
+      }
     }
 
     if (
@@ -16165,6 +16291,29 @@ export class Hq2Daemon {
         throw new Error("Group removed — cannot reply to a removed group conversation.");
       }
       const cleanProfile = options?.asProfile?.trim().replace(/^@/, "");
+      const isLocalHelperThread = this.state.sessions.some(
+        (s) => s.kind === "work" && s.work?.helperThreadId === threadId,
+      );
+      if (
+        !cleanProfile &&
+        !isLocalHelperThread &&
+        (found.conversationId.startsWith("team:") ||
+          found.conversationId.startsWith("group:") ||
+          found.conversationId.startsWith("standalone:"))
+      ) {
+        const localRes = await this.sendLocalConversationPost({
+          conversationId: found.conversationId,
+          threadId,
+          text,
+          labels: options?.labels,
+        });
+        this.broadcast({
+          type: "local.reply",
+          conversationId: found.conversationId,
+          message: localRes.message,
+        });
+        return localRes.message;
+      }
       const authorSession = cleanProfile
         ? this.getMergedSessions().find(
             (s) => s.boardProfile?.toLowerCase() === cleanProfile.toLowerCase(),
@@ -17123,12 +17272,21 @@ export class Hq2Daemon {
       });
     }
     const nowMs = Date.now();
+    const baseRoutingCtx = this.buildWorkspaceRoutingContext();
+    const heldConvIds: string[] = [];
+    const routingCtx: WorkspaceRoutingContext = {
+      ...baseRoutingCtx,
+      onWaitingRoleMessage: (item) => {
+        heldConvIds.push(item.conversationId);
+        baseRoutingCtx.onWaitingRoleMessage?.(item);
+      },
+    };
     const { wakeups, suppressed } = this.boardRouter.evaluateWakeupsDetailed(
       [msg],
       this.getMergedSessions(),
       this.getMergedTeams(),
       nowMs,
-      this.buildWorkspaceRoutingContext(),
+      routingCtx,
     );
     const suppressedSessionIds = [...new Set(suppressed.flatMap((s) => s.sessionIds))];
     const suppressedReason = suppressed[0]?.reason;
@@ -17170,6 +17328,10 @@ export class Hq2Daemon {
       if (suppressedSessionIds.length > 0) {
         delivery.suppressedSessionIds = suppressedSessionIds;
         delivery.suppressedReason = suppressedReason ?? "chatter_limit";
+      }
+      if (heldConvIds.length > 0 && !delivery.held) {
+        delivery.held = true;
+        delivery.undeliveredReason = this.buildUndeliveredRoleNotice(heldConvIds[0]!);
       }
       this.logBoardWakeDecision({
         source: "immediate",
@@ -20581,7 +20743,15 @@ export class Hq2Daemon {
           "page.run",
           actor,
           runReq as unknown as Record<string, unknown>,
-          () => runPageCodeMode(this.pageStore, actor, runReq),
+          () =>
+            runPageCodeMode(
+              this.pageStore,
+              actor,
+              runReq,
+              this.pinnedBundles.codemodeWorkerPath
+                ? { workerPath: this.pinnedBundles.codemodeWorkerPath }
+                : undefined,
+            ),
         );
         if (runRes.applyReceipt?.dispatchIntents?.length) {
           void this.pageAskBridge

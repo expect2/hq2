@@ -109,7 +109,13 @@ export const Sidebar = memo(function Sidebar({
   }, [focused, selectedIndex, items.length]);
 
   const liveAgents = snapshot.sessions.filter(
-    (s) => s.kind !== "assistant" && s.kind !== "work" && s.desiredState === "running" && s.status !== "stopped",
+    (s) =>
+      s.kind !== "assistant" &&
+      s.kind !== "work" &&
+      s.desiredState === "running" &&
+      s.status !== "stopped" &&
+      s.status !== "error" &&
+      s.status !== "crashed",
   ).length;
   const connectedHosts = snapshot.hosts.filter((h) => h.status === "connected").length;
   const hostCount = Math.max(1, connectedHosts);

@@ -379,11 +379,12 @@ export async function runDaemonCli(
         return { exitCode: 0 };
       }
       if (kind === "unknown") {
-        // Conservative on failed ps: preserve hq2d.pid and err on the side of alive!
-        stdout.write(
-          `hq2d may already be running (pid ${pidInfo.pid}; unable to verify via ps, preserving hq2d.pid)\n`,
+        // Conservative when PID cannot be verified via /proc or ps: preserve hq2d.pid,
+        // write the error to stderr, and exit non-zero so systemd Restart=on-failure retries.
+        stderr.write(
+          `Error: hq2d could not verify existing pid ${pidInfo.pid} in ${paths.pidPath} (unable to inspect via /proc or ps, preserving hq2d.pid).\n`,
         );
-        return { exitCode: 0 };
+        return setExitCode(1);
       }
       // Verified unrelated recycled PID or dead process: unlink stale PID file and start cleanly!
       try {

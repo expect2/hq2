@@ -11,6 +11,7 @@ set -euo pipefail
 #   HQ2_REPO_URL         Git remote URL (default: https://github.com/expect2/hq2.git)
 #   HQ2_REF              Optional branch, tag, or commit SHA to install
 #   HQ2_SKIP_BOOT=1      Skip launchd/systemd boot service setup
+#   HQ2_FORCE_RESTART=1  Restart hq2d even if same build or agents are working (also --force-restart)
 #   HQ2_NO_MODIFY_PATH=1 Skip updating ~/.zprofile or ~/.profile when BIN_DIR is not on PATH
 
 HQ2_HOME="${HQ2_HOME:-$HOME/.hq2}"
@@ -18,6 +19,15 @@ INSTALL_DIR="$HQ2_HOME/app"
 BIN_DIR="${HQ2_BIN_DIR:-$HOME/.local/bin}"
 REPO_URL="${HQ2_REPO_URL:-https://github.com/expect2/hq2.git}"
 HQ2_REF="${HQ2_REF:-}"
+FORCE_RESTART="${HQ2_FORCE_RESTART:-0}"
+
+for arg in "$@"; do
+  case "$arg" in
+    --force-restart)
+      FORCE_RESTART=1
+      ;;
+  esac
+done
 
 say() { printf "\033[1m[hq2]\033[0m %s\n" "$*"; }
 warn() { printf "\033[33m[hq2] warning:\033[0m %s\n" "$*" >&2; }
@@ -303,7 +313,11 @@ if [ "${HQ2_SKIP_BOOT:-0}" != "1" ]; then
   say "Configuring user-space hq2d boot persistence..."
   BOOT_OUT=""
   BOOT_RC=0
-  BOOT_OUT="$("$BIN_DIR/hq2" internal install-boot 2>&1)" || BOOT_RC=$?
+  BOOT_ARGS=("internal" "install-boot")
+  if [ "$FORCE_RESTART" = "1" ]; then
+    BOOT_ARGS+=("--force-restart")
+  fi
+  BOOT_OUT="$("$BIN_DIR/hq2" "${BOOT_ARGS[@]}" 2>&1)" || BOOT_RC=$?
   if [ -n "$BOOT_OUT" ]; then
     printf "%s\n" "$BOOT_OUT"
   fi
@@ -315,7 +329,13 @@ else
   if [ -f "$HQ2_HOME/hq2d.pid" ]; then
     RUNNING_PID="$(tr -d '[:space:]' < "$HQ2_HOME/hq2d.pid" 2>/dev/null || true)"
     if [ -n "$RUNNING_PID" ] && kill -0 "$RUNNING_PID" 2>/dev/null; then
-      RUNNING_CMD="$(ps -p "$RUNNING_PID" -o command= 2>/dev/null || true)"
+      RUNNING_CMD=""
+      if [ -r "/proc/$RUNNING_PID/cmdline" ]; then
+        RUNNING_CMD="$(tr '\0' ' ' < "/proc/$RUNNING_PID/cmdline" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
+      fi
+      if [ -z "$RUNNING_CMD" ]; then
+        RUNNING_CMD="$(ps -p "$RUNNING_PID" -o command= 2>/dev/null || true)"
+      fi
       HQ2D_CMD_RE='^([^[:space:]]*/)?hq2d([[:space:]]|$)|^([^[:space:]]*/)?(bun|node)[[:space:]]+(run[[:space:]]+)?([^[:space:]]*/)?hq2d\.mjs([[:space:]]|$)|^([^[:space:]]*/)?hq2d\.mjs([[:space:]]|$)|^(([^[:space:]]*/)?(bun|node)[[:space:]]+(run[[:space:]]+)?)?([^[:space:]]*/)?hq2(\.mjs)?[[:space:]]+daemon([[:space:]]|$)|^([^[:space:]]*/)?(bun|node)[[:space:]]+(run[[:space:]]+)?([^[:space:]]*/)?src/daemon/entry\.ts([[:space:]]|$)'
       if printf "%s" "$RUNNING_CMD" | grep -Eq "$HQ2D_CMD_RE"; then
         warn "An unmanaged hq2d process (pid $RUNNING_PID) is already running and boot setup was skipped (HQ2_SKIP_BOOT=1). Restart it (e.g. 'hq2 down && hq2') so it picks up the new build."

@@ -37,6 +37,7 @@ export function getHq2Paths(home = getHq2Home()) {
     pagesDir: join(home, "pages"),
     configPath: join(home, "config.json"),
     pidPath: join(home, "hq2d.pid"),
+    pendingUpgradePath: join(home, "pending-upgrade.json"),
     logPath: join(home, "hq2d.log"),
     tmuxConfPath: join(home, "tmux.conf"),
     reposDir: join(home, "repos"),

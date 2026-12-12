@@ -108,6 +108,7 @@ import {
   computeResponsiveLayout,
   findArtifactForMessage,
   busyDeliveryText,
+  formatDaemonBuildMismatchBanner,
   formatDeliveryStatusToast,
   formatHumanStatus,
   navTargetToConversationId,
@@ -1713,7 +1714,7 @@ export function WorkspaceApp({
       },
     ];
     const awaitingForSession = (sessionId: string) =>
-      awaiting.filter((a) => a.sessionId === sessionId).length;
+      awaiting.filter((a) => a.sessionId === sessionId && a.kind !== "session_error").length;
     // Per-agent `· N helpers` suffix is kept ONLY for standalone agents without a teamId.
     const activeStandaloneWorksByOwner = new Map<string, number>();
     for (const s of snapshot.sessions) {
@@ -1826,7 +1827,10 @@ export function WorkspaceApp({
     const solos = snapshot.sessions.filter((s) => !s.teamId && s.kind !== "assistant" && s.kind !== "work");
     for (const session of solos) {
       const aw = awaiting.filter(
-        (a) => a.sessionId === session.id || (a.target.kind === "standalone" && a.target.sessionId === session.id),
+        (a) =>
+          a.kind !== "session_error" &&
+          (a.sessionId === session.id ||
+            (a.target.kind === "standalone" && a.target.sessionId === session.id)),
       ).length;
       out.push({
         kind: "standalone",
@@ -8274,9 +8278,12 @@ export function WorkspaceApp({
         <box height={1} flexShrink={0} width={columns} paddingLeft={2} backgroundColor={T.elevated}>
           <text fg={T.warn}>
             {truncateToWidth(
-              snapshot.previewMode
-                ? `▲ Older preview daemon (pid ${snapshot.daemonPid}) — /quit, kill ${snapshot.daemonPid}, relaunch`
-                : `▲ Older daemon (pid ${snapshot.daemonPid}) — /quit, kill ${snapshot.daemonPid}, relaunch`,
+              formatDaemonBuildMismatchBanner({
+                daemonPid: snapshot.daemonPid,
+                daemonBuildId: snapshot.daemonBuildId,
+                clientBuildId,
+                previewMode: snapshot.previewMode,
+              }),
               Math.max(20, columns - 4),
             )}
           </text>

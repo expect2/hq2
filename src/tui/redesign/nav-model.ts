@@ -521,14 +521,14 @@ export function agentStateWord(
   opts: { typing?: boolean; asksYou?: boolean } = {},
 ): { word: string; tone: AgentStateTone } {
   const status: string = session.status;
+  if (session.desiredState !== "running" || status === "stopped") return { word: "stopped", tone: "muted" };
+  if (status === "error") return { word: "error", tone: "danger" };
+  if (status === "crashed") return { word: "crashed", tone: "danger" };
   if (session.pendingInteraction) return { word: session.pendingInteraction.kind, tone: "warn" };
   if (status === "waiting_for_input" || status === "needs_permission") return { word: "waiting", tone: "warn" };
   if (opts.asksYou) {
     return { word: "asks you", tone: "warn" };
   }
-  if (session.desiredState !== "running" || status === "stopped") return { word: "stopped", tone: "muted" };
-  if (status === "error") return { word: "error", tone: "danger" };
-  if (status === "crashed") return { word: "crashed", tone: "danger" };
   if (status === "quota_limited") return { word: "out of quota", tone: "warn" };
   if (opts.typing) return { word: "typing…", tone: "working" };
   if (status === "working") return { word: "working…", tone: "working" };

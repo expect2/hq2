@@ -17,7 +17,9 @@ import { PassThrough } from "node:stream";
 import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  formatDaemonConnectFailureDiagnosis,
   handleDaemonRestart,
+  handleTeam,
   runCli,
   waitForSupervisedDaemonReady,
 } from "../src/cli/index.js";
@@ -503,17 +505,20 @@ describe("N1 — Safe `hq2 daemon` CLI flags & never kill a healthy running daem
     // 3. Conservative failed-ps handling: ps error returns "unknown", preserves hq2d.pid, and NEVER sends SIGTERM!
     expect(
       classifyPidAsHq2Daemon(4242, {
+        platform: "darwin",
         execPs: () => ({ status: null, error: new Error("EPERM: ps blocked by sandbox") }),
       }),
     ).toBe("unknown");
     expect(
       classifyPidAsHq2Daemon(4242, {
+        platform: "darwin",
         execPs: () => ({ status: 1, stdout: "", stderr: "Operation not permitted" }),
         probePidAlive: () => "alive",
       }),
     ).toBe("unknown");
     expect(
       classifyPidAsHq2Daemon(4242, {
+        platform: "darwin",
         execPs: () => ({ status: 1, stdout: "", stderr: "" }),
         probePidAlive: () => "dead",
       }),
@@ -542,8 +547,9 @@ describe("N1 — Safe `hq2 daemon` CLI flags & never kill a healthy running daem
       setProcessExitCode: false,
       classifyPid: () => "unknown",
     });
-    expect(cliPsRes.exitCode).toBe(0);
-    expect(outPs.read()).toContain("preserving hq2d.pid");
+    // R4: exiting non-zero (1) on unknown-PID refusal lets systemd Restart=on-failure retry while preserving hq2d.pid
+    expect(cliPsRes.exitCode).toBe(1);
+    expect(errPs.read()).toContain("preserving hq2d.pid");
     expect(existsSync(psFailPidPath)).toBe(true);
     expect(readFileSync(psFailPidPath, "utf8").trim()).toBe(String(psFailSleeper.pid));
 
@@ -1696,5 +1702,429 @@ describe("N10 & N9 — First-launch Welcome screen CLI guidance & Assistant two-
     expect(settingsFrame).toContain("Assistant & General Settings");
     // N4: opening Settings triggered harnesses.refresh!
     expect(refreshHarnesses).toHaveBeenCalled();
+  });
+});
+
+describe("Onboarding Batch D (R3, R4, R6)", () => {
+  it("R3: holds messages when all team agents are crashed, surfaces crashed agent + undelivered message in Activity, and delivers once on hq2 start", async () => {
+    const home = makeTempDir("hq2-r3-crashed-recover-");
+    const deliveredPrompts: string[] = [];
+
+    const daemon = new Hq2Daemon({
+      hq2Home: home,
+      homeDir: home,
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+      spawnProtocolProcess: (_cmd, _args, _opts) => {
+        const stdin = new PassThrough();
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        let buf = "";
+        stdin.on("data", (chunk: Buffer | string) => {
+          buf += chunk.toString();
+          let nl = buf.indexOf("\n");
+          while (nl !== -1) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (line) {
+              deliveredPrompts.push(line);
+              stdout.write(
+                `${JSON.stringify({
+                  type: "result",
+                  subtype: "success",
+                  is_error: false,
+                  result: "ack",
+                  session_id: "sess-r3-1",
+                })}\n`,
+              );
+            }
+            nl = buf.indexOf("\n");
+          }
+        });
+        const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+        const fakeProc = {
+          pid: 90001,
+          stdin,
+          stdout,
+          stderr,
+          killed: false,
+          kill: () => {
+            fakeProc.killed = true;
+            for (const fn of listeners.get("close") ?? []) fn(0, null);
+            return true;
+          },
+          on: (evt: string, fn: (...args: unknown[]) => void) => {
+            const set = listeners.get(evt) ?? new Set();
+            set.add(fn);
+            listeners.set(evt, set);
+            return fakeProc;
+          },
+          once: (evt: string, fn: (...args: unknown[]) => void) => {
+            const wrap = (...args: unknown[]) => {
+              listeners.get(evt)?.delete(wrap);
+              fn(...args);
+            };
+            const set = listeners.get(evt) ?? new Set();
+            set.add(wrap);
+            listeners.set(evt, set);
+            return fakeProc;
+          },
+          off: (evt: string, fn: (...args: unknown[]) => void) => {
+            listeners.get(evt)?.delete(fn);
+            return fakeProc;
+          },
+        };
+        return fakeProc as unknown as import("node:child_process").ChildProcess;
+      },
+    });
+    cleanups.push(() => daemon.shutdown());
+    await daemon.start({ listenSocket: false });
+
+    const { team, sessions } = await daemon.createTeam({
+      name: "outage",
+      cwd: home,
+      slots: [
+        { name: "miles", harness: "claude" },
+        { name: "monk", harness: "claude" },
+      ],
+    });
+    const convId = teamConversationId(team.id);
+
+    // Crash every agent in the team
+    for (const s of sessions) {
+      const live = (daemon as unknown as { state: Hq2DaemonState }).state.sessions.find(
+        (x) => x.id === s.id,
+      )!;
+      live.status = "crashed";
+      live.statusDetail = "CLI exited with status 1";
+    }
+
+    // 1. User posts while all agents are crashed -> held in unassignedRoleQueue
+    const postRes = await daemon.sendLocalConversationPost({
+      conversationId: convId,
+      text: "Please check the deploy logs once you are back",
+    });
+    expect(postRes.held).toBe(true);
+    expect(postRes.deliveredSessionIds).toEqual([]);
+    expect(daemon.getHeldRoleQueue(convId)).toHaveLength(1);
+    expect(daemon.getSnapshot().heldRoleMessages).toHaveLength(1);
+
+    // 2. Activity surfaces BOTH the undelivered message AND crashed agents!
+    const beforeActivity = buildActivityItems({
+      snapshot: daemon.getSnapshot(),
+      threads: [],
+      transcriptsBySession: new Map(),
+    });
+    const undeliveredItem = beforeActivity.awaiting.find((a) => a.kind === "undelivered_message");
+    expect(undeliveredItem).toBeDefined();
+    expect(undeliveredItem!.detail).toContain("Please check the deploy logs");
+    const crashedItems = beforeActivity.awaiting.filter((a) => a.kind === "session_error");
+    expect(crashedItems).toHaveLength(2);
+    expect(crashedItems.some((c) => c.title.includes("miles crashed"))).toBe(true);
+    expect(crashedItems.some((c) => c.title.includes("monk crashed"))).toBe(true);
+
+    // 3. `hq2 start miles` resumes the point person -> held message delivered EXACTLY ONCE and cleared!
+    const miles = sessions.find((s) => s.name === "miles")!;
+    await daemon.startSession(miles.id);
+
+    expect(daemon.getHeldRoleQueue(convId)).toHaveLength(0);
+    expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(0);
+    expect(
+      deliveredPrompts.filter((p) => p.includes("Please check the deploy logs once you are back")),
+    ).toHaveLength(1);
+
+    // Reconciling again must NEVER duplicate delivery!
+    await daemon.reconcileRoleAssignmentsAndHeldQueue();
+    expect(
+      deliveredPrompts.filter((p) => p.includes("Please check the deploy logs once you are back")),
+    ).toHaveLength(1);
+
+    // Activity clears the undelivered message and miles's crashed item
+    const afterActivity = buildActivityItems({
+      snapshot: daemon.getSnapshot(),
+      threads: [],
+      transcriptsBySession: new Map(),
+    });
+    expect(afterActivity.awaiting.filter((a) => a.kind === "undelivered_message")).toHaveLength(0);
+    expect(
+      afterActivity.awaiting.filter((a) => a.kind === "session_error" && a.sessionId === miles.id),
+    ).toHaveLength(0);
+  });
+
+  it("R4: classifies Linux PIDs via /proc/<pid>/cmdline without ps and explains stale/unverified PIDs in hq2 doctor", () => {
+    const missingPs = () => ({
+      status: null,
+      error: Object.assign(new Error("spawnSync ps ENOENT"), { code: "ENOENT" }),
+    });
+
+    // Stale recycled sleep 600 -> not_hq2d even with ps missing
+    expect(
+      classifyPidAsHq2Daemon(55501, {
+        platform: "linux",
+        readProcCmdline: () => "sleep\x00600\x00",
+        execPs: missingPs,
+      }),
+    ).toBe("not_hq2d");
+
+    // Live hq2d process -> hq2d even with ps missing
+    expect(
+      classifyPidAsHq2Daemon(55502, {
+        platform: "linux",
+        readProcCmdline: () => "/home/ubuntu/.bun/bin/bun\0/home/ubuntu/.hq2/app/dist/hq2d.mjs\0",
+        execPs: missingPs,
+      }),
+    ).toBe("hq2d");
+
+    // /proc ENOENT + kill(pid,0) ESRCH -> dead
+    expect(
+      classifyPidAsHq2Daemon(55503, {
+        platform: "linux",
+        readProcCmdline: () => {
+          const err = new Error("ENOENT") as NodeJS.ErrnoException;
+          err.code = "ENOENT";
+          throw err;
+        },
+        probePidAlive: () => "dead",
+        execPs: missingPs,
+      }),
+    ).toBe("dead");
+
+    // /proc EACCES + ps missing -> unknown (conservative fail-safe)
+    expect(
+      classifyPidAsHq2Daemon(55504, {
+        platform: "linux",
+        readProcCmdline: () => {
+          const err = new Error("EACCES") as NodeJS.ErrnoException;
+          err.code = "EACCES";
+          throw err;
+        },
+        probePidAlive: () => "alive",
+        execPs: missingPs,
+      }),
+    ).toBe("unknown");
+
+    // hq2 doctor actionable explanation when socket fails with ECONNREFUSED while hq2d.pid exists
+    const home = makeTempDir("hq2-r4-doctor-");
+    writeFileSync(join(home, "hq2d.pid"), "55504\n", "utf8");
+    const connRefused = Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+
+    const unverifiedMsg = formatDaemonConnectFailureDiagnosis(connRefused, {
+      hq2Home: home,
+      platform: "linux",
+      inspectPid: () => ({ pid: 55504, alive: true, sandboxBlocked: false }),
+      classifyPid: () => "unknown",
+    });
+    expect(unverifiedMsg).toContain("unverified live PID (55504");
+    expect(unverifiedMsg).toContain("procps/ps");
+    expect(unverifiedMsg).toContain("hq2d.pid");
+
+    const staleMsg = formatDaemonConnectFailureDiagnosis(connRefused, {
+      hq2Home: home,
+      platform: "linux",
+      inspectPid: () => ({ pid: 55501, alive: true, sandboxBlocked: false }),
+      classifyPid: () => "not_hq2d",
+    });
+    expect(staleMsg).toContain("stale/recycled PID (55501)");
+    expect(staleMsg).toContain("hq2 restart");
+
+    // When hq2d.pid does not exist and socket connect fails with ENOENT -> clear not-running diagnostic
+    const emptyHome = makeTempDir("hq2-r4-doctor-empty-");
+    const enoentErr = Object.assign(new Error("connect ENOENT"), { code: "ENOENT" });
+    const notRunningMsg = formatDaemonConnectFailureDiagnosis(enoentErr, {
+      hq2Home: emptyHome,
+      platform: "linux",
+    });
+    expect(notRunningMsg).toBe(
+      `hq2d is not running at ${join(emptyHome, "hq2d.sock")}. Run hq2 or hq2 restart to start it.`,
+    );
+  });
+
+  it("R4: `hq2 doctor` does not auto-start a failing daemon when hq2d is stopped and fails fast with a clear message", async () => {
+    const emptyHome = makeTempDir("hq2-r4-doctor-nostart-");
+    const prevHome = process.env.HQ2_HOME;
+    process.env.HQ2_HOME = emptyHome;
+    try {
+      const startedAt = Date.now();
+      await expect(runCli(["doctor"])).rejects.toThrow(
+        new RegExp(`hq2d is not running at .*hq2d\\.sock\\. Run hq2 or hq2 restart to start it\\.`),
+      );
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(existsSync(join(emptyHome, "hq2d.pid"))).toBe(false);
+    } finally {
+      if (prevHome === undefined) delete process.env.HQ2_HOME;
+      else process.env.HQ2_HOME = prevHome;
+    }
+  });
+
+  it("R6: `hq2 team start` blocks uninstalled CLI with install hint unless --allow-missing-cli is passed", async () => {
+    const createCalls: unknown[] = [];
+    const makeMockClient = (installed: Array<"claude" | "codex" | "agy" | "grok">) =>
+      ({
+        snapshot: async () => makeSnapshot({ harnesses: makeFakeHarnessProbes(installed) }),
+        call: async (method: string, params?: unknown) => {
+          if (method === "team.create") {
+            createCalls.push(params);
+            return {
+              team: {
+                id: "t-r6",
+                name: "alpha",
+                boardChannel: "hq/alpha",
+                cwd: "/tmp",
+                createdAt: new Date().toISOString(),
+              },
+              sessions: [],
+            };
+          }
+          return [];
+        },
+      }) as unknown as Hq2Client;
+
+    // 1. Uninstalled claude -> fails non-zero with install hint and never calls team.create
+    await expect(
+      handleTeam(makeMockClient([]), ["start", "alpha", "--harness", "claude", "--agents", "2"]),
+    ).rejects.toThrow(/Claude Code isn’t installed — install with:.*--allow-missing-cli/);
+    expect(createCalls).toHaveLength(0);
+
+    // 2. Explicit --allow-missing-cli override proceeds
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await handleTeam(makeMockClient([]), [
+        "start",
+        "alpha",
+        "--harness",
+        "claude",
+        "--agents",
+        "2",
+        "--allow-missing-cli",
+      ]);
+      expect(createCalls).toHaveLength(1);
+
+      // 3. Installed codex harness succeeds without override
+      await handleTeam(makeMockClient(["codex"]), [
+        "start",
+        "beta",
+        "--harness",
+        "codex",
+        "--agents",
+        "1",
+      ]);
+      expect(createCalls).toHaveLength(2);
+
+      // 4. Unconditionally calls harnesses.refresh even when snap.harnesses already has stale entries
+      let refreshCount = 0;
+      const staleFalseClient = {
+        snapshot: async () => makeSnapshot({ harnesses: makeFakeHarnessProbes([]) }), // stale: claude available: false
+        call: async (method: string, params?: unknown) => {
+          if (method === "harnesses.refresh") {
+            refreshCount += 1;
+            return makeFakeHarnessProbes(["claude"]); // freshly installed claude!
+          }
+          if (method === "team.create") {
+            createCalls.push(params);
+            return {
+              team: {
+                id: "t-r6-fresh",
+                name: "gamma",
+                boardChannel: "hq/gamma",
+                cwd: "/tmp",
+                createdAt: new Date().toISOString(),
+              },
+              sessions: [],
+            };
+          }
+          return [];
+        },
+      } as unknown as Hq2Client;
+      await handleTeam(staleFalseClient, ["start", "gamma", "--harness", "claude", "--agents", "1"]);
+      expect(refreshCount).toBe(1);
+      expect(createCalls).toHaveLength(3);
+
+      // 5. Conversely, catches newly uninstalled CLI when snap.harnesses still had stale available: true
+      let removedRefreshCount = 0;
+      const staleTrueClient = {
+        snapshot: async () => makeSnapshot({ harnesses: makeFakeHarnessProbes(["claude"]) }), // stale: available: true
+        call: async (method: string, params?: unknown) => {
+          if (method === "harnesses.refresh") {
+            removedRefreshCount += 1;
+            return makeFakeHarnessProbes([]); // claude was uninstalled!
+          }
+          if (method === "team.create") {
+            createCalls.push(params);
+          }
+          return [];
+        },
+      } as unknown as Hq2Client;
+      await expect(
+        handleTeam(staleTrueClient, ["start", "delta", "--harness", "claude", "--agents", "1"]),
+      ).rejects.toThrow(/Claude Code isn’t installed — install with:/);
+      expect(removedRefreshCount).toBe(1);
+      expect(createCalls).toHaveLength(3);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it("R6: excludes errored/crashed agents from sidebar 'N live' footer count and shows 'error'/'crashed' instead of 'asks you'", async () => {
+    const team: Team = {
+      id: "t-r6-ui",
+      name: "ops",
+      boardChannel: "hq/ops",
+      cwd: "/tmp/repo",
+      createdAt: new Date().toISOString(),
+    };
+    const mkSess = (id: string, name: string, status: AgentSession["status"]): AgentSession => ({
+      id,
+      name,
+      teamId: team.id,
+      harness: "claude",
+      host: "local",
+      cwd: "/tmp/repo",
+      tmuxSession: `hq2-${id}`,
+      desiredState: "running",
+      status,
+      statusDetail: status === "error" ? "Claude Code isn’t installed" : status === "crashed" ? "Exited 1" : undefined,
+      runtimeMode: "protocol",
+      attachedClients: 0,
+      queuedWakeups: [],
+      restartCountWindow: [],
+      settings: {},
+      createdAt: new Date().toISOString(),
+      lastActivityAt: new Date().toISOString(),
+    });
+
+    const snap = makeSnapshot({
+      teams: [team],
+      sessions: [
+        mkSess("s-live", "miles", "completed"),
+        mkSess("s-err", "monk", "error"),
+        mkSess("s-crash", "coltrane", "crashed"),
+      ],
+      harnesses: makeFakeHarnessProbes(["claude"]),
+    });
+    const { backend } = makeTuiBackend(snap);
+    const tui = await renderTui(
+      createElement(WorkspaceApp, {
+        initialSnapshot: snap,
+        backend,
+        cwd: "/tmp/repo",
+      }),
+      { columns: 130, rows: 30 },
+    );
+    cleanups.push(() => tui.unmount());
+    await tui.settle();
+
+    const frame = tui.lastFrame();
+    // Only miles is live (not 3 live!)
+    expect(frame).toContain("1 live");
+    expect(frame).not.toContain("3 live");
+    // Sidebar agent rows show 'error' and 'crashed', NEVER 'asks you' for those agents
+    expect(frame).toMatch(/monk\s+error/);
+    expect(frame).toMatch(/coltrane\s+crashed/);
+    expect(frame).not.toMatch(/monk\s+asks you/);
+    expect(frame).not.toMatch(/coltrane\s+asks you/);
   });
 });
