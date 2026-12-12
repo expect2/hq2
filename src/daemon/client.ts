@@ -300,6 +300,18 @@ function shouldAllowOnDemandOnQueryFailure(
   endpoint: DaemonEndpoint,
   inspection: Extract<EndpointSupervisorInspection, { kind: "manager_query_failed" }>,
 ): boolean {
+  // On-demand fallback on service-manager query failure is strictly Linux-only:
+  // on macOS, a matching LaunchAgent plist always waits for its socket or reports the query failure
+  // rather than spawning a detached daemon (A104@4 #2).
+  if (inspection.manager !== "systemd") {
+    return false;
+  }
+  // Filesystem enablement link (`default.target.wants/hq2d.service`) ALWAYS wins over any stale
+  // `on_demand` marker (e.g. promotion from on-demand to enabled systemd before socket readiness,
+  // or a crash between `systemctl enable` and retiring boot.json; A104@2 #2, A104@4 #1).
+  if (inspection.unitEnabledOnDisk === true) {
+    return false;
+  }
   const marker =
     inspection.bootMarker !== undefined
       ? inspection.bootMarker
@@ -310,14 +322,13 @@ function shouldAllowOnDemandOnQueryFailure(
   if (marker?.mode === "managed") {
     return false;
   }
-  // Legacy pre-marker enabled Linux service (`default.target.wants/hq2d.service` symlink present):
-  // NEVER spawn a detached daemon even when the caller's restricted shell PATH lacks `systemctl` (A104@2 #2).
-  if (inspection.unitEnabledOnDisk === true) {
-    return false;
-  }
   // No confirmed managed marker and no on-disk enablement link (e.g. legacy unactivated WSL/container unit):
-  // allow on-demand auto-start when manager binary is missing (`ENOENT`) or host is explicitly unbooted (`systemdBooted === false`).
-  if (inspection.errorCode === "ENOENT" || inspection.systemdBooted === false) {
+  // allow on-demand auto-start only when host is NOT booted with systemd (`systemdBooted === false`)
+  // or manager binary is missing on a non-systemd-booted host.
+  if (inspection.systemdBooted === false) {
+    return true;
+  }
+  if (inspection.errorCode === "ENOENT" && inspection.systemdBooted !== true) {
     return true;
   }
   return false;

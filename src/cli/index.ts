@@ -5039,10 +5039,12 @@ export function enrichDiagnosticsWithServiceManager(
 
   if (supervisor.kind === "manager_query_failed") {
     const isStaleOnDemandUnit =
-      supervisor.bootMarker?.mode === "on_demand" ||
-      (supervisor.bootMarker?.mode !== "managed" &&
-        supervisor.unitEnabledOnDisk !== true &&
-        (supervisor.errorCode === "ENOENT" || supervisor.systemdBooted === false));
+      supervisor.manager === "systemd" &&
+      supervisor.unitEnabledOnDisk !== true &&
+      (supervisor.bootMarker?.mode === "on_demand" ||
+        (supervisor.bootMarker?.mode !== "managed" &&
+          (supervisor.systemdBooted === false ||
+            (supervisor.errorCode === "ENOENT" && supervisor.systemdBooted !== true))));
     diag.serviceManager = supervisor.manager;
     diag.serviceManagerService = supervisor.serviceId;
     diag.serviceManagerFilePath = supervisor.serviceFilePath;

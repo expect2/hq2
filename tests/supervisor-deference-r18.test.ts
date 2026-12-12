@@ -1046,6 +1046,7 @@ describe("R18 (Fable #177 + Astra #179 / Page seq 42): Supervisor deference & ve
       homeDir: staleHome,
       env: {},
       execFile: enoentExec,
+      isSystemdBooted: () => false,
     });
     expect(staleInspect).toMatchObject({ kind: "manager_query_failed", errorCode: "ENOENT" });
 
@@ -1064,6 +1065,7 @@ describe("R18 (Fable #177 + Astra #179 / Page seq 42): Supervisor deference & ve
         homeDir: staleHome,
         env: {},
         execFile: enoentExec,
+        isSystemdBooted: () => false,
         spawnDaemon: ({ hq2Home: targetHome }) => {
           staleSpawns += 1;
           const d = new Hq2Daemon({
@@ -1629,5 +1631,168 @@ describe("R18 (Fable #177 + Astra #179 / Page seq 42): Supervisor deference & ve
     wslConn.socket.destroy();
     wslConn.socket.unref?.();
     expect(wslSockSpawns).toBe(1);
+  });
+
+  it("Pass 5 (A104@4 #1 & #2): promoting Linux on_demand -> enabled systemd retires on_demand & gives enablement link precedence, and macOS LaunchAgent missing launchctl never spawns or suggests removal", async () => {
+    // 1. Linux promotion: initial on-demand install -> later systemd enable --now before socket ready
+    const linuxHome = makeTempDir("hq2-r18-p5-promote-");
+    const linuxHq2Home = join(linuxHome, ".hq2");
+    mkdirSync(linuxHq2Home, { recursive: true });
+    const unitPath = join(linuxHome, ".config", "systemd", "user", LINUX_SYSTEMD_UNIT_NAME);
+    const installOpts = {
+      homeDir: linuxHome,
+      hq2Home: linuxHq2Home,
+      hq2Bin: join(linuxHome, "bin", "hq2"),
+      platform: "linux" as const,
+      username: "tester",
+      detectRunningDaemon: () => ({ alive: false, pid: null }),
+      probeSocket: async () => ({ healthy: false, pid: null, sandboxBlocked: false }),
+    };
+
+    const first = await installBootPersistence({
+      ...installOpts,
+      execFile: async () => {
+        throw new Error("Failed to connect to bus: No medium found");
+      },
+    });
+    expect(first.skipped).toBe(true);
+    expect(readBootOwnershipMarker(linuxHq2Home)?.mode).toBe("on_demand");
+
+    const later = await installBootPersistence({
+      ...installOpts,
+      execFile: async (file, args) => {
+        if (args.includes("is-active")) {
+          throw Object.assign(new Error("inactive"), { code: 3, stdout: "inactive" });
+        }
+        if (args.includes("enable") && args.includes("--now")) {
+          const wantsDir = join(dirname(unitPath), "default.target.wants");
+          mkdirSync(wantsDir, { recursive: true });
+          symlinkSync("../hq2d.service", join(wantsDir, LINUX_SYSTEMD_UNIT_NAME));
+        }
+        return { stdout: file === "loginctl" ? "yes\n" : "", stderr: "" };
+      },
+    });
+    expect(later.activated).toBe(true);
+    // Stale on_demand marker retired immediately; managed/confirmedAt stays unset until PID match is verified
+    expect(readBootOwnershipMarker(linuxHq2Home)).toBeNull();
+
+    // Even if a crash left a stale on_demand marker alongside default.target.wants, filesystem enablement link MUST win!
+    writeBootOwnershipMarker(linuxHq2Home, {
+      mode: "on_demand",
+      updatedAt: new Date().toISOString(),
+    });
+    const enoentExec = async () => {
+      throw Object.assign(new Error("service client missing from this shell PATH"), {
+        code: "ENOENT",
+      });
+    };
+    const linuxSup = await inspectEndpointSupervisor({
+      hq2Home: linuxHq2Home,
+      socketPath: join(linuxHq2Home, "hq2d.sock"),
+      platform: "linux",
+      homeDir: linuxHome,
+      execFile: enoentExec,
+      isSystemdBooted: () => true,
+    });
+    expect(linuxSup).toMatchObject({
+      kind: "manager_query_failed",
+      manager: "systemd",
+      unitEnabledOnDisk: true,
+    });
+    const linuxDiag: Record<string, unknown> = {};
+    enrichDiagnosticsWithServiceManager(linuxDiag, linuxSup, {
+      hq2Home: linuxHq2Home,
+      socketPid: null,
+    });
+    expect(linuxDiag.serviceManagerState).toBe("query_failed");
+    expect(linuxDiag.serviceManagerStaleUnitWarning).toBeUndefined();
+
+    const linuxSpawnSpy = vi.fn();
+    const linuxHooks: DaemonSupervisorHooks = {
+      platform: "linux",
+      homeDir: linuxHome,
+      execFile: enoentExec,
+      isSystemdBooted: () => true,
+      managedWaitTimeoutMs: 50,
+      spawnDaemon: linuxSpawnSpy,
+    };
+    const linuxClient = new Hq2Client({
+      hq2Home: linuxHq2Home,
+      autoStart: true,
+      connectTimeoutMs: 60,
+      supervisor: linuxHooks,
+    });
+    cleanups.push(() => linuxClient.close());
+    await expect(linuxClient.connect()).rejects.toThrow(/service manager \(systemd\) isn't reachable/i);
+    await expect(
+      connectOrStartDaemonSocket({
+        hq2Home: linuxHq2Home,
+        autoStart: true,
+        connectTimeoutMs: 60,
+        supervisor: linuxHooks,
+      }),
+    ).rejects.toThrow(/service manager \(systemd\) isn't reachable/i);
+    expect(linuxSpawnSpy).not.toHaveBeenCalled();
+
+    // 2. macOS legacy LaunchAgent queried from a restricted shell missing `launchctl` (ENOENT):
+    //    0 detached spawns on BOTH client paths and doctor MUST NOT mark stale_unit or suggest removing plist!
+    const macHome = makeTempDir("hq2-r18-p5-mac-enoent-");
+    const macHq2Home = join(macHome, ".hq2");
+    mkdirSync(macHq2Home, { recursive: true });
+    const plistPath = join(macHome, "Library", "LaunchAgents", `${MACOS_LAUNCH_AGENT_LABEL}.plist`);
+    mkdirSync(dirname(plistPath), { recursive: true });
+    writeFileSync(
+      plistPath,
+      renderLaunchdPlist({ hq2Home: macHq2Home, homeDir: macHome, hq2Bin: join(macHome, "bin", "hq2") }),
+      "utf8",
+    );
+    const macSup = await inspectEndpointSupervisor({
+      hq2Home: macHq2Home,
+      socketPath: join(macHq2Home, "hq2d.sock"),
+      platform: "darwin",
+      homeDir: macHome,
+      uid: 501,
+      execFile: enoentExec,
+    });
+    expect(macSup).toMatchObject({
+      kind: "manager_query_failed",
+      manager: "launchd",
+      errorCode: "ENOENT",
+    });
+    const macDiag: Record<string, unknown> = {};
+    enrichDiagnosticsWithServiceManager(macDiag, macSup, {
+      hq2Home: macHq2Home,
+      socketPid: null,
+    });
+    expect(macDiag.serviceManagerState).toBe("query_failed");
+    expect(macDiag.serviceManagerMismatch).toBe(true);
+    expect(macDiag.serviceManagerStaleUnitWarning).toBeUndefined();
+
+    const macSpawnSpy = vi.fn();
+    const macHooks: DaemonSupervisorHooks = {
+      platform: "darwin",
+      homeDir: macHome,
+      uid: 501,
+      execFile: enoentExec,
+      managedWaitTimeoutMs: 50,
+      spawnDaemon: macSpawnSpy,
+    };
+    const macClient = new Hq2Client({
+      hq2Home: macHq2Home,
+      autoStart: true,
+      connectTimeoutMs: 60,
+      supervisor: macHooks,
+    });
+    cleanups.push(() => macClient.close());
+    await expect(macClient.connect()).rejects.toThrow(/service manager \(launchd\) isn't reachable/i);
+    await expect(
+      connectOrStartDaemonSocket({
+        hq2Home: macHq2Home,
+        autoStart: true,
+        connectTimeoutMs: 60,
+        supervisor: macHooks,
+      }),
+    ).rejects.toThrow(/service manager \(launchd\) isn't reachable/i);
+    expect(macSpawnSpy).not.toHaveBeenCalled();
   });
 });

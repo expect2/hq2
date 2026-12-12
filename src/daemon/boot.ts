@@ -1133,6 +1133,12 @@ export async function installBootPersistence(
     };
   };
 
+  const retireOnDemandBootMarker = (): void => {
+    if (readBootOwnershipMarker(paths.home)?.mode === "on_demand") {
+      clearBootOwnershipMarker(paths.home);
+    }
+  };
+
   const maybeBackfillVerifiedManagedMarker = async (opts: {
     manager: ServiceManagerKind;
     serviceFilePath: string;
@@ -1408,6 +1414,7 @@ export async function installBootPersistence(
         }
       }
       if (activated && (!decision.serviceConfigChanged || reloadedPlist)) {
+        retireOnDemandBootMarker();
         clearPendingUpgradeNotice(paths.home);
         await maybeBackfillVerifiedManagedMarker({
           manager: "launchd",
@@ -1485,6 +1492,7 @@ export async function installBootPersistence(
       activated = false;
     }
     if (activated) {
+      retireOnDemandBootMarker();
       clearPendingUpgradeNotice(paths.home);
       await maybeBackfillVerifiedManagedMarker({
         manager: "launchd",
@@ -1663,6 +1671,7 @@ export async function installBootPersistence(
 
       if (isManagedActive) {
         await exec("systemctl", ["--user", "enable", LINUX_SYSTEMD_UNIT_NAME]);
+        retireOnDemandBootMarker();
         const decision = await decideManagedUpgradeRestart({
           unitChanged,
           params,
@@ -1727,6 +1736,7 @@ export async function installBootPersistence(
         const existing = await detectDaemon();
         if (existing.alive) {
           await exec("systemctl", ["--user", "enable", LINUX_SYSTEMD_UNIT_NAME]);
+          retireOnDemandBootMarker();
           const handover = await attemptVerifiedUnmanagedHandover({
             manager: "systemd",
             serviceFilePath: unitPath,
@@ -1762,6 +1772,7 @@ export async function installBootPersistence(
           }
         } else {
           await exec("systemctl", ["--user", "enable", "--now", LINUX_SYSTEMD_UNIT_NAME]);
+          retireOnDemandBootMarker();
           clearPendingUpgradeNotice(paths.home);
           await maybeBackfillVerifiedManagedMarker({
             manager: "systemd",
