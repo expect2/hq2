@@ -435,8 +435,8 @@ describe("N1 — Safe `hq2 daemon` CLI flags & never kill a healthy running daem
     expect(isPidHq2Daemon(123, () => "/usr/local/bin/bun /repo/dist/hq2d.mjs")).toBe(true);
     expect(isPidHq2Daemon(123, () => "bun bin/hq2.mjs daemon --replace")).toBe(true);
     expect(isPidHq2Daemon(123, () => "bun src/daemon/entry.ts --stdio")).toBe(true);
-    expect(isPidHq2Daemon(123, () => "bun /Users/meir/.local/bin/hq2 daemon")).toBe(true);
-    expect(isHq2DaemonCommand("bun /Users/meir/.local/bin/hq2 daemon")).toBe(true);
+    expect(isPidHq2Daemon(123, () => "bun /home/test-user/.local/bin/hq2 daemon")).toBe(true);
+    expect(isHq2DaemonCommand("bun /home/test-user/.local/bin/hq2 daemon")).toBe(true);
     // Strict negative fixtures (Fable #42 + Astra #43): never misclassify log tailers, editors, unrelated entry.ts, or dist/cli.mjs
     expect(isPidHq2Daemon(123, () => "tail -f /var/log/hq2d.log")).toBe(false);
     expect(isPidHq2Daemon(123, () => "vim hq2-daemon-notes.md")).toBe(false);
@@ -458,6 +458,7 @@ describe("N1 — Safe `hq2 daemon` CLI flags & never kill a healthy running daem
     });
     writeFileSync(join(home1, "hq2d.pid"), `${sleeper.pid}\n`, "utf8");
 
+    const daemon1QueriedPids: number[] = [];
     const daemon1 = new Hq2Daemon({
       hq2Home: home1,
       tmux: makeFakeTmux(),
@@ -466,11 +467,18 @@ describe("N1 — Safe `hq2 daemon` CLI flags & never kill a healthy running daem
       installGlobalHooks: false,
       watchdogIntervalMs: 60_000,
       harnessRefreshIntervalMs: 0,
+      classifyPid: (pid) => {
+        daemon1QueriedPids.push(pid);
+        return classifyPidAsHq2Daemon(pid, {
+          readCommandLine: (q) => (q === sleeper.pid ? "sleep 30" : null),
+        });
+      },
     });
     cleanups.push(() => daemon1.shutdown());
     await daemon1.start({ listenSocket: true });
 
     // Sleeper is STILL alive (never received SIGTERM!) and daemon took over cleanly
+    expect(daemon1QueriedPids).toContain(sleeper.pid);
     expect(() => process.kill(sleeper.pid!, 0)).not.toThrow();
     expect(readFileSync(join(home1, "hq2d.pid"), "utf8").trim()).toBe(String(process.pid));
 
@@ -1230,15 +1238,23 @@ describe("N4 & N5 — Dynamic CLI re-detection, lazy skill linking, Assistant au
     writeFileSync(stalePidPath, `${sleeper.pid}\n`, "utf8");
     const waitUnmanaged = vi.fn(async () => 7777);
 
+    const restartQueriedPids: number[] = [];
     await handleDaemonRestart([], {
       platform: "linux",
       homeDir: unmanagedHome,
       hq2Home: unmanagedHome,
       exists: () => false, // unmanaged fallback
+      classifyPid: (pid) => {
+        restartQueriedPids.push(pid);
+        return classifyPidAsHq2Daemon(pid, {
+          readCommandLine: (q) => (q === sleeper.pid ? "sleep 30" : null),
+        });
+      },
       waitForUnmanagedReady: waitUnmanaged,
     });
 
     // Unrelated sleep process MUST still be alive, stale PID file unlinked, and fresh daemon started!
+    expect(restartQueriedPids).toContain(sleeper.pid);
     expect(() => process.kill(sleeper.pid!, 0)).not.toThrow();
     expect(existsSync(stalePidPath)).toBe(false);
     expect(waitUnmanaged).toHaveBeenCalledWith(unmanagedHome, 10_000);
