@@ -16,19 +16,27 @@ import { getHq2Paths } from "../shared/paths.js";
 import type { DaemonEvent, DaemonSnapshot } from "../shared/protocol.js";
 import { type Hq2HandshakePayload, NdjsonRpcPeer } from "../shared/rpc-stdio.js";
 import {
+  type BootOwnershipRecord,
+  clearBootOwnershipMarker,
   type EndpointSupervisorInspection,
   type InspectEndpointSupervisorOptions,
   inspectEndpointSupervisor,
   nudgeEndpointSupervisor,
+  readBootOwnershipMarker,
   sameFilesystemEndpointPath,
   type ServiceManagerKind,
   type SupervisorExecFile,
+  writeBootOwnershipMarker,
 } from "./supervisor.js";
 
 export {
+  clearBootOwnershipMarker,
   inspectEndpointSupervisor,
   nudgeEndpointSupervisor,
+  readBootOwnershipMarker,
   sameFilesystemEndpointPath,
+  writeBootOwnershipMarker,
+  type BootOwnershipRecord,
   type EndpointSupervisorInspection,
   type InspectEndpointSupervisorOptions,
   type ServiceManagerKind,
@@ -286,12 +294,31 @@ async function nudgeSupervisorForClient(
   });
 }
 
+function shouldAllowOnDemandOnQueryFailure(
+  endpoint: DaemonEndpoint,
+  inspection: Extract<EndpointSupervisorInspection, { kind: "manager_query_failed" }>,
+): boolean {
+  const marker =
+    inspection.bootMarker !== undefined
+      ? inspection.bootMarker
+      : readBootOwnershipMarker(endpoint.hq2Home);
+  if (marker?.mode === "on_demand") {
+    return true;
+  }
+  if (inspection.errorCode === "ENOENT" && marker?.mode !== "managed") {
+    return true;
+  }
+  return false;
+}
+
 function formatManagerQueryFailedError(
   endpoint: DaemonEndpoint,
   inspection: Extract<EndpointSupervisorInspection, { kind: "manager_query_failed" }>,
 ): Error {
+  const hint =
+    inspection.manager === "systemd" ? " (e.g. missing XDG_RUNTIME_DIR)" : "";
   return new Error(
-    `Refusing to spawn an unmanaged hq2d for ${endpoint.socketPath}: this endpoint is managed by ${inspection.manager} (${inspection.serviceFilePath}), but querying ${inspection.manager} failed (${inspection.error}). Restore ${inspection.manager} access or run \`hq2 restart\`.`,
+    `Refusing to spawn an unmanaged hq2d for ${endpoint.socketPath}: hq2's service manager (${inspection.manager}) isn't reachable from this shell${hint} (${inspection.error}); start hq2d from a login session or run \`hq2 restart\`.`,
   );
 }
 
@@ -328,7 +355,25 @@ export async function connectOrStartDaemonSocket(options?: {
   }
 
   const supervisor = await inspectSupervisorForClient(endpoint, hooks);
-  if (supervisor.kind === "manager_query_failed") {
+  if (
+    supervisor.kind === "manager_query_failed" &&
+    !shouldAllowOnDemandOnQueryFailure(endpoint, supervisor)
+  ) {
+    // Preserve managed ownership (0 client spawns!), while still polling the socket for the
+    // managed wait window in case the supervised daemon is briefly restarting.
+    const waitBudget =
+      hooks?.managedWaitTimeoutMs ?? Math.max(connectTimeoutMs, MANAGED_SUPERVISOR_MIN_WAIT_MS);
+    const deadline = Date.now() + waitBudget;
+    while (true) {
+      try {
+        const socket = await connectUnixSocket(endpoint.socketPath);
+        return { socket, endpoint };
+      } catch {
+        // Keep waiting until managed window expires
+      }
+      if (Date.now() >= deadline) break;
+      await delay(Math.min(100, Math.max(1, deadline - Date.now())));
+    }
     throw formatManagerQueryFailedError(endpoint, supervisor);
   }
 
@@ -489,7 +534,26 @@ export class Hq2Client {
       pidPath: this.pidPath,
     };
     const supervisor = await inspectSupervisorForClient(endpoint, this.supervisorHooks);
-    if (supervisor.kind === "manager_query_failed") {
+    if (
+      supervisor.kind === "manager_query_failed" &&
+      !shouldAllowOnDemandOnQueryFailure(endpoint, supervisor)
+    ) {
+      // Preserve managed ownership (0 client spawns!), while still polling the socket for the
+      // managed wait window in case the supervised daemon is briefly restarting.
+      const waitBudget =
+        this.supervisorHooks?.managedWaitTimeoutMs ??
+        Math.max(this.connectTimeoutMs, MANAGED_SUPERVISOR_MIN_WAIT_MS);
+      const deadline = Date.now() + waitBudget;
+      while (!this.closedByUser) {
+        try {
+          await this.tryConnectOnce();
+          return;
+        } catch {
+          // Keep waiting until managed window expires
+        }
+        if (Date.now() >= deadline) break;
+        await delay(Math.min(120, Math.max(1, deadline - Date.now())));
+      }
       throw formatManagerQueryFailedError(endpoint, supervisor);
     }
 

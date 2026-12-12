@@ -12,23 +12,37 @@ import {
 import type { PendingUpgradeNotice } from "../shared/protocol.js";
 import { Hq2Client, inspectExistingDaemonPid } from "./client.js";
 import {
+  backfillManagedBootMarkerIfNeeded,
+  type BootOwnershipRecord,
+  clearBootOwnershipMarker,
   type EndpointSupervisorInspection,
+  formatSupervisorQueryError,
   inspectEndpointSupervisor,
+  isLaunchctlNotFoundError,
+  isSystemdInactiveError,
+  isSystemdUserManagerUnavailableError,
   LINUX_SYSTEMD_UNIT_NAME,
   MACOS_LAUNCH_AGENT_LABEL,
   nudgeEndpointSupervisor,
   parseLaunchctlPrintOutput,
+  readBootOwnershipMarker,
   sameFilesystemEndpointPath,
   type ServiceManagerKind,
+  writeBootOwnershipMarker,
 } from "./supervisor.js";
 
 export {
+  backfillManagedBootMarkerIfNeeded,
+  clearBootOwnershipMarker,
   inspectEndpointSupervisor,
   LINUX_SYSTEMD_UNIT_NAME,
   MACOS_LAUNCH_AGENT_LABEL,
   nudgeEndpointSupervisor,
   parseLaunchctlPrintOutput,
+  readBootOwnershipMarker,
   sameFilesystemEndpointPath,
+  writeBootOwnershipMarker,
+  type BootOwnershipRecord,
   type EndpointSupervisorInspection,
   type ServiceManagerKind,
 };
@@ -178,6 +192,7 @@ export interface BootInstallResult {
   method: "launchd" | "systemd" | "crontab" | "none";
   filePath?: string;
   activated: boolean;
+  skipped?: boolean;
   restarted?: boolean;
   handedOver?: boolean;
   verifiedPid?: number;
@@ -1102,6 +1117,12 @@ export async function installBootPersistence(
     }
 
     clearPendingUpgradeNotice(paths.home);
+    writeBootOwnershipMarker(paths.home, {
+      mode: "managed",
+      manager: opts.manager,
+      serviceFilePath: opts.serviceFilePath,
+      confirmedAt: new Date().toISOString(),
+    });
     return {
       handled: true,
       activated: true,
@@ -1110,6 +1131,37 @@ export async function installBootPersistence(
       verifiedPid: verified.pid,
       message: `Handed over unmanaged hq2d (pid ${incumbentPid}) to ${opts.manager} (pid ${verified.pid}; ${opts.serviceFilePath})`,
     };
+  };
+
+  const maybeBackfillVerifiedManagedMarker = async (opts: {
+    manager: ServiceManagerKind;
+    serviceFilePath: string;
+    uid?: number;
+  }): Promise<void> => {
+    if (!params.probeSocket && !existsSync(paths.socketPath)) return;
+    try {
+      const probe = await probeSocket(paths.socketPath, 400);
+      if (!probe.healthy || probe.pid === null) return;
+      const sup = params.inspectSupervisor
+        ? await params.inspectSupervisor()
+        : await inspectEndpointSupervisor({
+            hq2Home: paths.home,
+            socketPath: paths.socketPath,
+            platform,
+            homeDir: home,
+            uid: opts.uid,
+            execFile: exec,
+          });
+      if (sup.kind === "managed" && sup.active && sup.pid !== null && sup.pid === probe.pid) {
+        backfillManagedBootMarkerIfNeeded({
+          hq2Home: paths.home,
+          manager: opts.manager,
+          serviceFilePath: opts.serviceFilePath,
+        });
+      }
+    } catch {
+      // Never fail install on best-effort marker backfill
+    }
   };
 
   if (platform === "darwin") {
@@ -1146,14 +1198,45 @@ export async function installBootPersistence(
 
     let managedByLaunchd = false;
     let launchdPrintStdout = "";
+    let launchdQueryError: string | null = null;
     if (serviceTarget) {
       try {
         const printRes = await exec("launchctl", ["print", serviceTarget]);
         managedByLaunchd = true;
         launchdPrintStdout = printRes.stdout;
-      } catch {
-        managedByLaunchd = false;
+      } catch (err) {
+        if (isLaunchctlNotFoundError(err)) {
+          managedByLaunchd = false;
+        } else {
+          launchdQueryError = formatSupervisorQueryError(err);
+        }
       }
+    }
+
+    if (launchdQueryError !== null) {
+      // A104@1 #1: Indeterminate manager ownership query (e.g. ETIMEDOUT) MUST NEVER signal an
+      // incumbent daemon or attempt bootstrap/handover.
+      const existing = await detectDaemon();
+      if (unitChanged || existing.alive) {
+        writePendingUpgradeNotice(paths.home, {
+          buildId: expectedBuildId || "newer build",
+          installedAt: new Date().toISOString(),
+          reason: "unverified_daemon",
+          ...(unitChanged ? { serviceConfigChanged: true } : {}),
+          ...(existing.pid ? { deferredForPid: existing.pid } : {}),
+        });
+      }
+      const incumbentNote = existing.alive
+        ? `left running hq2d${existing.pid ? ` (pid ${existing.pid})` : ""} untouched`
+        : "did not activate LaunchAgent";
+      return {
+        method: "launchd",
+        filePath: plistPath,
+        activated: false,
+        restarted: false,
+        skippedRestartReason: "unverified_daemon",
+        message: `Could not check launchd service ownership (${launchdQueryError}); ${incumbentNote} — retry \`hq2 internal install-boot\` or \`hq2 restart\` once launchd is responsive.`,
+      };
     }
 
     const activateLaunchdService = async (reloadLoaded: boolean): Promise<boolean> => {
@@ -1236,6 +1319,11 @@ export async function installBootPersistence(
       });
       if (decision.action === "skip_same_build") {
         clearPendingUpgradeNotice(paths.home);
+        await maybeBackfillVerifiedManagedMarker({
+          manager: "launchd",
+          serviceFilePath: plistPath,
+          uid,
+        });
         return {
           method: "launchd",
           filePath: plistPath,
@@ -1316,6 +1404,11 @@ export async function installBootPersistence(
       }
       if (activated && (!decision.serviceConfigChanged || reloadedPlist)) {
         clearPendingUpgradeNotice(paths.home);
+        await maybeBackfillVerifiedManagedMarker({
+          manager: "launchd",
+          serviceFilePath: plistPath,
+          uid,
+        });
       } else if (decision.serviceConfigChanged) {
         writePendingUpgradeNotice(paths.home, {
           buildId: expectedBuildId || "newer build",
@@ -1388,6 +1481,11 @@ export async function installBootPersistence(
     }
     if (activated) {
       clearPendingUpgradeNotice(paths.home);
+      await maybeBackfillVerifiedManagedMarker({
+        manager: "launchd",
+        serviceFilePath: plistPath,
+        uid,
+      });
     }
     return {
       method: "launchd",
@@ -1415,13 +1513,69 @@ export async function installBootPersistence(
         message: `Would write systemd user unit to ${unitPath}`,
       };
     }
-    const existingUnit = existsSync(unitPath) ? readFileSync(unitPath, "utf8") : null;
+
+    const expectedBuildId = params.buildId ?? (HQ2_BUILD_ID !== "dev" ? HQ2_BUILD_ID : undefined);
+    const hadUnitBefore = existsSync(unitPath);
+
+    // Fable #200/#203: Probe systemd user manager BEFORE writing hq2d.service so fresh Linux
+    // hosts without a systemd user manager stay cleanly in on-demand mode with zero orphan unit file.
+    try {
+      await exec("systemctl", ["--user", "show-environment"]);
+    } catch (err) {
+      if (isSystemdUserManagerUnavailableError(err)) {
+        if (!hadUnitBefore) {
+          writeBootOwnershipMarker(paths.home, {
+            mode: "on_demand",
+            updatedAt: new Date().toISOString(),
+          });
+          return {
+            method: "none",
+            activated: false,
+            skipped: true,
+            message:
+              "no systemd user manager found; hq2d will start on demand (agents stop when you log out)",
+          };
+        }
+        // An existing unit file is already on disk — do not delete or overwrite ownership silently;
+        // surface indeterminate status without touching any running incumbent.
+        const existing = await detectDaemon();
+        const errMsg = formatSupervisorQueryError(err);
+        return {
+          method: "systemd",
+          filePath: unitPath,
+          activated: false,
+          restarted: false,
+          skippedRestartReason: "unverified_daemon",
+          message: `Could not check systemd service ownership (${errMsg}); ${
+            existing.alive
+              ? `left running hq2d${existing.pid ? ` (pid ${existing.pid})` : ""} untouched`
+              : "did not modify service"
+          } — retry from a systemd login session or run \`hq2 restart\`.`,
+        };
+      }
+      // Transient query failure / timeout (e.g. ETIMEDOUT): NEVER touch incumbent or write on_demand
+      const existing = await detectDaemon();
+      const errMsg = formatSupervisorQueryError(err);
+      return {
+        method: "systemd",
+        filePath: unitPath,
+        activated: false,
+        restarted: false,
+        skippedRestartReason: "unverified_daemon",
+        message: `Could not check systemd service ownership (${errMsg}); ${
+          existing.alive
+            ? `left running hq2d${existing.pid ? ` (pid ${existing.pid})` : ""} untouched`
+            : "did not activate systemd unit"
+        } — retry \`hq2 internal install-boot\` or \`hq2 restart\` once systemd is responsive.`,
+      };
+    }
+
+    const existingUnit = hadUnitBefore ? readFileSync(unitPath, "utf8") : null;
     const unitChanged = existingUnit !== unit;
     if (unitChanged) {
       mkdirSync(dirname(unitPath), { recursive: true });
       writeFileSync(unitPath, unit, "utf8");
     }
-    const expectedBuildId = params.buildId ?? (HQ2_BUILD_ID !== "dev" ? HQ2_BUILD_ID : undefined);
     const existingPendingOnEntry = readPendingUpgradeNotice(paths.home);
     let pendingServiceConfigChanged =
       unitChanged || Boolean(existingPendingOnEntry?.serviceConfigChanged);
@@ -1430,6 +1584,7 @@ export async function installBootPersistence(
       await exec("systemctl", ["--user", "daemon-reload"]);
 
       let isManagedActive = false;
+      let systemdQueryError: string | null = null;
       try {
         const activeRes = await exec("systemctl", [
           "--user",
@@ -1438,8 +1593,38 @@ export async function installBootPersistence(
         ]);
         const state = activeRes.stdout.trim().toLowerCase();
         isManagedActive = state !== "inactive" && state !== "failed" && state !== "deactivating";
-      } catch {
-        isManagedActive = false;
+      } catch (err) {
+        if (isSystemdInactiveError(err)) {
+          isManagedActive = false;
+        } else {
+          systemdQueryError = formatSupervisorQueryError(err);
+        }
+      }
+
+      if (systemdQueryError !== null) {
+        // A104@1 #1: Indeterminate systemd ownership query (e.g. ETIMEDOUT) MUST NEVER signal
+        // an incumbent daemon or start/enable the service blindly.
+        const existing = await detectDaemon();
+        if (pendingServiceConfigChanged || existing.alive) {
+          writePendingUpgradeNotice(paths.home, {
+            buildId: expectedBuildId || "newer build",
+            installedAt: new Date().toISOString(),
+            reason: "unverified_daemon",
+            ...(pendingServiceConfigChanged ? { serviceConfigChanged: true } : {}),
+            ...(existing.pid ? { deferredForPid: existing.pid } : {}),
+          });
+        }
+        const incumbentNote = existing.alive
+          ? `left running hq2d${existing.pid ? ` (pid ${existing.pid})` : ""} untouched`
+          : "did not activate systemd service";
+        return {
+          method: "systemd",
+          filePath: unitPath,
+          activated: false,
+          restarted: false,
+          skippedRestartReason: "unverified_daemon",
+          message: `Could not check systemd service ownership (${systemdQueryError}); ${incumbentNote} — retry \`hq2 internal install-boot\` or \`hq2 restart\` once systemd is responsive.`,
+        };
       }
 
       let activated = false;
@@ -1460,6 +1645,10 @@ export async function installBootPersistence(
         });
         if (decision.action === "skip_same_build") {
           clearPendingUpgradeNotice(paths.home);
+          await maybeBackfillVerifiedManagedMarker({
+            manager: "systemd",
+            serviceFilePath: unitPath,
+          });
           pendingServiceConfigChanged = false;
           activated = true;
           restarted = false;
@@ -1500,6 +1689,10 @@ export async function installBootPersistence(
           pendingDeferredForPid = decision.deferredForPid;
           await exec("systemctl", ["--user", "restart", LINUX_SYSTEMD_UNIT_NAME]);
           clearPendingUpgradeNotice(paths.home);
+          await maybeBackfillVerifiedManagedMarker({
+            manager: "systemd",
+            serviceFilePath: unitPath,
+          });
           pendingServiceConfigChanged = false;
           activated = true;
           restarted = true;
@@ -1545,6 +1738,10 @@ export async function installBootPersistence(
         } else {
           await exec("systemctl", ["--user", "enable", "--now", LINUX_SYSTEMD_UNIT_NAME]);
           clearPendingUpgradeNotice(paths.home);
+          await maybeBackfillVerifiedManagedMarker({
+            manager: "systemd",
+            serviceFilePath: unitPath,
+          });
           pendingServiceConfigChanged = false;
           activated = true;
           restarted = false;
@@ -1622,6 +1819,7 @@ export async function uninstallBootPersistence(
     | {
         platform?: NodeJS.Platform;
         homeDir?: string;
+        hq2Home?: string;
         uid?: number;
         execFile?: BootExecFile;
       },
@@ -1632,6 +1830,7 @@ export async function uninstallBootPersistence(
       : (platformOrOptions ?? {});
   const platform = opts.platform ?? process.platform;
   const home = opts.homeDir ?? getEffectiveHomeDir();
+  const hq2Home = opts.hq2Home ?? join(home, ".hq2");
   const exec = opts.execFile ?? defaultExecFile;
   const removedPaths: string[] = [];
 
@@ -1654,6 +1853,7 @@ export async function uninstallBootPersistence(
       unlinkSync(plistPath);
       removedPaths.push(plistPath);
     }
+    clearBootOwnershipMarker(hq2Home);
   } else if (platform === "linux") {
     const unitPath = join(home, ".config", "systemd", "user", LINUX_SYSTEMD_UNIT_NAME);
     if (existsSync(unitPath)) {
@@ -1664,6 +1864,7 @@ export async function uninstallBootPersistence(
       await exec("systemctl", ["--user", "daemon-reload"]).catch(() => {});
       removedPaths.push(unitPath);
     }
+    clearBootOwnershipMarker(hq2Home);
   }
 
   return { removedPaths };

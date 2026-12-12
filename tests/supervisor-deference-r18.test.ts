@@ -14,8 +14,11 @@ import {
   installBootPersistence,
   LINUX_SYSTEMD_UNIT_NAME,
   MACOS_LAUNCH_AGENT_LABEL,
+  readBootOwnershipMarker,
   renderLaunchdPlist,
   renderSystemdUnit,
+  uninstallBootPersistence,
+  writeBootOwnershipMarker,
 } from "../src/daemon/boot.js";
 import {
   connectOrStartDaemonSocket,
@@ -449,7 +452,7 @@ describe("R18 (Fable #177 + Astra #179 / Page seq 42): Supervisor deference & ve
       homeDir: unmanagedHome,
       env: {},
     });
-    expect(unmanagedInspect).toEqual({ kind: "unmanaged", reason: "service_not_installed" });
+    expect(unmanagedInspect).toMatchObject({ kind: "unmanaged", reason: "service_not_installed" });
 
     let unmanagedSpawnCount = 0;
     const unmanagedClient = new Hq2Client({
@@ -569,6 +572,7 @@ describe("R18 (Fable #177 + Astra #179 / Page seq 42): Supervisor deference & ve
       env: {},
       execFile: failingExec,
       spawnDaemon: failSpawnSpy,
+      managedWaitTimeoutMs: 150,
     };
 
     const failClient = new Hq2Client({
@@ -578,7 +582,7 @@ describe("R18 (Fable #177 + Astra #179 / Page seq 42): Supervisor deference & ve
     });
     cleanups.push(() => failClient.close());
     await expect(failClient.connect()).rejects.toThrow(
-      /Refusing to spawn an unmanaged hq2d.*managed by systemd.*No medium found/i,
+      /Refusing to spawn an unmanaged hq2d.*service manager \(systemd\) isn't reachable.*No medium found/i,
     );
     await expect(
       connectOrStartDaemonSocket({
@@ -587,7 +591,7 @@ describe("R18 (Fable #177 + Astra #179 / Page seq 42): Supervisor deference & ve
         supervisor: failHooks,
       }),
     ).rejects.toThrow(
-      /Refusing to spawn an unmanaged hq2d.*managed by systemd.*No medium found/i,
+      /Refusing to spawn an unmanaged hq2d.*service manager \(systemd\) isn't reachable.*No medium found/i,
     );
     expect(failSpawnSpy).not.toHaveBeenCalled();
   });
@@ -949,5 +953,359 @@ describe("R18 (Fable #177 + Astra #179 / Page seq 42): Supervisor deference & ve
       expect(idleInstall.handedOver).toBe(true);
       expect(idleInstall.verifiedPid).toBe(managedPid2);
     }
+  });
+
+  it("Pass 2 (Fable #200/#203): fresh Linux on-demand install (no systemd user manager) writes no unit file, records boot.json on_demand, and lets both client paths auto-start", async () => {
+    const homeDir = makeTempDir("hq2-r18-p2-ondemand-");
+    const hq2Home = join(homeDir, ".hq2");
+    mkdirSync(hq2Home, { recursive: true });
+    const unitPath = join(homeDir, ".config", "systemd", "user", LINUX_SYSTEMD_UNIT_NAME);
+
+    const res = await installBootPersistence({
+      hq2Bin: join(homeDir, ".local", "bin", "hq2"),
+      hq2Home,
+      homeDir,
+      platform: "linux",
+      username: "tester",
+      execFile: async (file, args) => {
+        if (file === "systemctl" && args.includes("show-environment")) {
+          throw Object.assign(new Error("Failed to connect to bus: No medium found"), {
+            stderr: "Failed to connect to bus: No medium found",
+          });
+        }
+        throw new Error(`Unexpected command after show-environment failed: ${file} ${args.join(" ")}`);
+      },
+    });
+
+    expect(res.activated).toBe(false);
+    expect(res.skipped).toBe(true);
+    expect(res.message).toBe(
+      "no systemd user manager found; hq2d will start on demand (agents stop when you log out)",
+    );
+    // MUST NOT write orphan unit file!
+    expect(existsSync(unitPath)).toBe(false);
+    // MUST record durable boot.json on_demand marker
+    const marker = readBootOwnershipMarker(hq2Home);
+    expect(marker?.mode).toBe("on_demand");
+
+    // Both Hq2Client.connect() and connectOrStartDaemonSocket() auto-start cleanly on demand
+    let spawns = 0;
+    const spawnLive = ({ hq2Home: targetHome }: { hq2Home: string }) => {
+      spawns += 1;
+      const d = new Hq2Daemon({
+        hq2Home: targetHome,
+        homeDir,
+        tmux: makeFakeTmux(),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        harnessRefreshIntervalMs: 0,
+      });
+      cleanups.push(() => d.shutdown());
+      void d.start({ listenSocket: true });
+    };
+
+    const client = new Hq2Client({
+      hq2Home,
+      autoStart: true,
+      connectTimeoutMs: 2_000,
+      supervisor: {
+        platform: "linux",
+        homeDir,
+        env: {},
+        spawnDaemon: spawnLive,
+      },
+    });
+    cleanups.push(() => client.close());
+    await client.connect();
+    expect(spawns).toBe(1);
+
+    // Second path (`connectOrStartDaemonSocket`) against another on-demand home with stale unit file + ENOENT
+    const staleHome = makeTempDir("hq2-r18-p2-stale-unit-");
+    const staleHq2Home = join(staleHome, ".hq2");
+    mkdirSync(staleHq2Home, { recursive: true });
+    const staleUnitPath = join(staleHome, ".config", "systemd", "user", LINUX_SYSTEMD_UNIT_NAME);
+    mkdirSync(dirname(staleUnitPath), { recursive: true });
+    writeFileSync(
+      staleUnitPath,
+      renderSystemdUnit({ hq2Bin: join(staleHome, ".local", "bin", "hq2"), homeDir: staleHome }),
+      "utf8",
+    );
+
+    const enoentExec = async () => {
+      throw Object.assign(new Error("spawn systemctl ENOENT"), { code: "ENOENT" });
+    };
+    const staleInspect = await inspectEndpointSupervisor({
+      hq2Home: staleHq2Home,
+      socketPath: join(staleHq2Home, "hq2d.sock"),
+      platform: "linux",
+      homeDir: staleHome,
+      env: {},
+      execFile: enoentExec,
+    });
+    expect(staleInspect).toMatchObject({ kind: "manager_query_failed", errorCode: "ENOENT" });
+
+    // Doctor warns about stale unit file
+    const staleDiag: Record<string, unknown> = { daemonPid: 1234, hostAlias: "local" };
+    enrichDiagnosticsWithServiceManager(staleDiag, staleInspect, { socketPid: 1234 });
+    expect(String(staleDiag.serviceManagerStaleUnitWarning ?? "")).toContain(staleUnitPath);
+
+    let staleSpawns = 0;
+    const rawConn = await connectOrStartDaemonSocket({
+      hq2Home: staleHq2Home,
+      autoStart: true,
+      connectTimeoutMs: 2_000,
+      supervisor: {
+        platform: "linux",
+        homeDir: staleHome,
+        env: {},
+        execFile: enoentExec,
+        spawnDaemon: ({ hq2Home: targetHome }) => {
+          staleSpawns += 1;
+          const d = new Hq2Daemon({
+            hq2Home: targetHome,
+            homeDir: staleHome,
+            tmux: makeFakeTmux(),
+            enableBoardPolling: false,
+            enablePlugins: false,
+            installGlobalHooks: false,
+            watchdogIntervalMs: 60_000,
+            harnessRefreshIntervalMs: 0,
+          });
+          cleanups.push(() => d.shutdown());
+          void d.start({ listenSocket: true });
+        },
+      },
+    });
+    rawConn.socket.destroy();
+    rawConn.socket.unref?.();
+    expect(staleSpawns).toBe(1);
+  });
+
+  it("Pass 2 (Astra #204): legacy pre-marker unit AND confirmed managed boot.json both spawn 0 daemons when shell lacks user bus, reconnect when supervised daemon returns, and surface clear diagnostic when still down", async () => {
+    for (const hasConfirmedMarker of [false, true]) {
+      const homeDir = makeTempDir(`hq2-r18-p2-nobus-${hasConfirmedMarker ? "marked" : "legacy"}-`);
+      const hq2Home = join(homeDir, ".hq2");
+      mkdirSync(hq2Home, { recursive: true });
+      const unitPath = join(homeDir, ".config", "systemd", "user", LINUX_SYSTEMD_UNIT_NAME);
+      mkdirSync(dirname(unitPath), { recursive: true });
+      writeFileSync(
+        unitPath,
+        renderSystemdUnit({ hq2Bin: join(homeDir, ".local", "bin", "hq2"), homeDir }),
+        "utf8",
+      );
+      if (hasConfirmedMarker) {
+        writeBootOwnershipMarker(hq2Home, {
+          mode: "managed",
+          manager: "systemd",
+          serviceFilePath: unitPath,
+          confirmedAt: new Date().toISOString(),
+        });
+      }
+
+      const busMissingExec = async () => {
+        throw Object.assign(new Error("Failed to connect to bus: No medium found"), {
+          stderr: "Failed to connect to bus: No medium found",
+        });
+      };
+      const spawnSpy = vi.fn();
+
+      // 1. Socket stays down -> 0 spawns + clear diagnostic on BOTH client paths
+      const downHooks: DaemonSupervisorHooks = {
+        platform: "linux",
+        homeDir,
+        env: {},
+        execFile: busMissingExec,
+        spawnDaemon: spawnSpy,
+        managedWaitTimeoutMs: 120,
+      };
+      const downClient = new Hq2Client({ hq2Home, autoStart: true, supervisor: downHooks });
+      cleanups.push(() => downClient.close());
+      await expect(downClient.connect()).rejects.toThrow(
+        /service manager \(systemd\) isn't reachable from this shell.*XDG_RUNTIME_DIR/i,
+      );
+      await expect(
+        connectOrStartDaemonSocket({ hq2Home, autoStart: true, supervisor: downHooks }),
+      ).rejects.toThrow(
+        /service manager \(systemd\) isn't reachable from this shell.*XDG_RUNTIME_DIR/i,
+      );
+      expect(spawnSpy).not.toHaveBeenCalled();
+
+      // 2. Socket briefly down (supervised daemon restarting) -> 0 spawns, BOTH client paths reconnect cleanly!
+      const restartTimer = setTimeout(() => {
+        const d = new Hq2Daemon({
+          hq2Home,
+          homeDir,
+          buildId: "supervised-returned",
+          tmux: makeFakeTmux(),
+          enableBoardPolling: false,
+          enablePlugins: false,
+          installGlobalHooks: false,
+          watchdogIntervalMs: 60_000,
+          harnessRefreshIntervalMs: 0,
+        });
+        cleanups.push(() => d.shutdown());
+        void d.start({ listenSocket: true });
+      }, 180);
+      cleanups.push(() => clearTimeout(restartTimer));
+
+      const waitHooks: DaemonSupervisorHooks = {
+        platform: "linux",
+        homeDir,
+        env: {},
+        execFile: busMissingExec,
+        spawnDaemon: spawnSpy,
+        managedWaitTimeoutMs: 3_000,
+      };
+      const liveClient = new Hq2Client({ hq2Home, autoStart: true, supervisor: waitHooks });
+      cleanups.push(() => liveClient.close());
+      const [snap, rawConn] = await Promise.all([
+        liveClient.snapshot(),
+        connectOrStartDaemonSocket({ hq2Home, autoStart: true, supervisor: waitHooks }),
+      ]);
+      rawConn.socket.destroy();
+      rawConn.socket.unref?.();
+      expect(spawnSpy).not.toHaveBeenCalled();
+      expect(snap.daemonBuildId).toBe("supervised-returned");
+    }
+  });
+
+  it("Pass 2: backfills boot.json on verified managed ownership and clears it on uninstallBootPersistence", async () => {
+    const homeDir = makeTempDir("hq2-r18-p2-backfill-");
+    const hq2Home = join(homeDir, ".hq2");
+    mkdirSync(hq2Home, { recursive: true });
+    const unitPath = join(homeDir, ".config", "systemd", "user", LINUX_SYSTEMD_UNIT_NAME);
+    mkdirSync(dirname(unitPath), { recursive: true });
+    writeFileSync(
+      unitPath,
+      renderSystemdUnit({ hq2Bin: join(homeDir, ".local", "bin", "hq2"), homeDir }),
+      "utf8",
+    );
+
+    expect(readBootOwnershipMarker(hq2Home)).toBeNull();
+
+    // Verified ownership observed in doctor backfills boot.json
+    const verifiedSup: EndpointSupervisorInspection = {
+      kind: "managed",
+      manager: "systemd",
+      serviceId: LINUX_SYSTEMD_UNIT_NAME,
+      serviceTarget: LINUX_SYSTEMD_UNIT_NAME,
+      serviceFilePath: unitPath,
+      loaded: true,
+      enabled: true,
+      active: true,
+      state: "active",
+      subState: "running",
+      pid: 5511,
+    };
+    const diag: Record<string, unknown> = { daemonPid: 5511, hostAlias: "local" };
+    enrichDiagnosticsWithServiceManager(diag, verifiedSup, { socketPid: 5511, hq2Home });
+    expect(diag.serviceManagerMismatch).toBe(false);
+    expect(readBootOwnershipMarker(hq2Home)).toMatchObject({
+      mode: "managed",
+      manager: "systemd",
+      serviceFilePath: unitPath,
+    });
+
+    // uninstallBootPersistence removes unit AND clears boot.json
+    const removed = await uninstallBootPersistence({
+      platform: "linux",
+      homeDir,
+      hq2Home,
+      execFile: async () => ({ stdout: "", stderr: "" }),
+    });
+    expect(removed.removedPaths).toContain(unitPath);
+    expect(readBootOwnershipMarker(hq2Home)).toBeNull();
+  });
+
+  it("Pass 2 (A104@1 #1 & #2): installer query timeout leaves incumbent untouched (0 signals) on darwin & linux, and Linux restart active-different-PID (42002 vs busy 41001) defers with 0 actions", async () => {
+    const incumbentPid = 41001;
+    const managerPid = 42002;
+
+    // 1. Installer query timeout (ETIMEDOUT) on both darwin & linux -> 0 signals, activated: false, unverified_daemon
+    for (const platform of ["darwin", "linux"] as const) {
+      const homeDir = makeTempDir(`hq2-r18-p2-timeout-${platform}-`);
+      const hq2Home = join(homeDir, ".hq2");
+      mkdirSync(hq2Home, { recursive: true });
+      const signals: string[] = [];
+      const res = await installBootPersistence({
+        hq2Bin: join(homeDir, ".local", "bin", "hq2"),
+        hq2Home,
+        homeDir,
+        platform,
+        uid: 501,
+        username: "tester",
+        detectRunningDaemon: () => ({ alive: true, pid: incumbentPid }),
+        probeSocket: async () => ({ healthy: true, pid: incumbentPid, sandboxBlocked: false }),
+        classifyPid: () => "hq2d",
+        isPidAlive: () => true,
+        signalPid: (_pid, sig) => signals.push(sig),
+        inspectRunningDaemon: async () => ({
+          alive: true,
+          pid: incumbentPid,
+          buildId: "old",
+          workingSessionsCount: 0,
+        }),
+        execFile: async (file, args) => {
+          if (args.includes("is-active") || args.includes("show") || args[0] === "print") {
+            throw Object.assign(new Error("manager query timed out"), {
+              code: "ETIMEDOUT",
+              stderr: "manager query timed out",
+            });
+          }
+          return { stdout: file === "loginctl" ? "yes\n" : "", stderr: "" };
+        },
+      });
+      expect(signals).toEqual([]);
+      expect(res.activated).toBe(false);
+      expect(res.skippedRestartReason).toBe("unverified_daemon");
+      expect(res.message).toMatch(/Could not check .* service ownership/i);
+    }
+
+    // 2. Linux handleDaemonRestart with active unit MainPID=42002 vs busy socket PID=41001 (NO inspectSupervisor override!)
+    const restartHome = makeTempDir("hq2-r18-p2-active-mismatch-");
+    const restartHq2Home = join(restartHome, ".hq2");
+    mkdirSync(restartHq2Home, { recursive: true });
+    const unitPath = join(restartHome, ".config", "systemd", "user", LINUX_SYSTEMD_UNIT_NAME);
+    mkdirSync(dirname(unitPath), { recursive: true });
+    writeFileSync(
+      unitPath,
+      renderSystemdUnit({ hq2Bin: join(restartHome, ".local", "bin", "hq2"), homeDir: restartHome }),
+      "utf8",
+    );
+
+    let busyChecks = 0;
+    const actions: string[] = [];
+    await expect(
+      handleDaemonRestart([], {
+        platform: "linux",
+        homeDir: restartHome,
+        hq2Home: restartHq2Home,
+        readPid: () => ({ alive: true, pid: incumbentPid, sandboxBlocked: false }),
+        probeSocket: async () => ({ healthy: true, pid: incumbentPid, sandboxBlocked: false }),
+        classifyPid: () => "hq2d",
+        isPidHq2Daemon: () => true,
+        isPidAlive: () => true,
+        inspectRunningDaemon: async () => {
+          busyChecks += 1;
+          return { alive: true, pid: incumbentPid, buildId: "old", workingSessionsCount: 1 };
+        },
+        signalPid: (_pid, sig) => actions.push(sig),
+        runCmd: (cmd, args) => {
+          if (args.includes("show")) {
+            return {
+              status: 0,
+              stdout: `LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\nMainPID=${managerPid}\n`,
+              stderr: "",
+            };
+          }
+          actions.push(`${cmd} ${args.join(" ")}`);
+          return { status: 0, stdout: "", stderr: "" };
+        },
+      }),
+    ).rejects.toThrow(/1 agent is working.*--force-restart/i);
+    expect(busyChecks).toBe(1);
+    expect(actions).toEqual([]);
   });
 });

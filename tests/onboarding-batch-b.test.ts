@@ -1146,7 +1146,7 @@ describe("N4 & N5 — Dynamic CLI re-detection, lazy skill linking, Assistant au
     expect(launchdProbeIdx).toBe(3);
     expect(logSpy.mock.calls.flat().join("\n")).toContain("Restarted hq2d via launchd (pid 2222");
 
-    // 2. Linux systemd: detected via `is-active` (even if disabled) AND never calls unmanaged autoStart
+    // 2. Linux systemd: detected via shared inspectEndpointSupervisor (`systemctl --user show`, active even if disabled) AND never calls unmanaged autoStart
     logSpy.mockClear();
     const systemdActiveCmds: Array<{ cmd: string; args: string[] }> = [];
     const waitUnmanagedSystemd1 = vi.fn(async () => 9999);
@@ -1159,28 +1159,54 @@ describe("N4 & N5 — Dynamic CLI re-detection, lazy skill linking, Assistant au
       exists: (p) => p.endsWith("hq2d.service"),
       runCmd: (cmd, args) => {
         systemdActiveCmds.push({ cmd, args });
-        if (args.includes("is-active")) return { status: 0, stdout: "active\n", stderr: "" };
-        if (args.includes("is-enabled")) return { status: 1, stdout: "disabled\n", stderr: "" };
+        if (args.includes("show")) {
+          return {
+            status: 0,
+            stdout: "LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=3333\nUnitFileState=disabled\n",
+            stderr: "",
+          };
+        }
         return { status: 0, stdout: "", stderr: "" };
       },
       readPid: () => ({ pid: 3333, alive: true, sandboxBlocked: false }),
       probeSocket: async () =>
         systemdProbe1++ === 0
-          ? { healthy: false, pid: null, sandboxBlocked: false }
-          : { healthy: true, pid: 4444, sandboxBlocked: false },
+          ? { healthy: true, pid: 3333, sandboxBlocked: false }
+          : systemdProbe1 === 2
+            ? { healthy: false, pid: null, sandboxBlocked: false }
+            : { healthy: true, pid: 4444, sandboxBlocked: false },
       waitForUnmanagedReady: waitUnmanagedSystemd1,
       pollIntervalMs: 5,
       timeoutMs: 2_000,
     });
 
-    expect(systemdActiveCmds).toEqual([
-      { cmd: "systemctl", args: ["--user", "is-active", "hq2d.service"] },
-      { cmd: "systemctl", args: ["--user", "restart", "hq2d.service"] },
-    ]);
+    expect(systemdActiveCmds[0]).toEqual({
+      cmd: "systemctl",
+      args: [
+        "--user",
+        "show",
+        "hq2d.service",
+        "-p",
+        "LoadState",
+        "-p",
+        "ActiveState",
+        "-p",
+        "SubState",
+        "-p",
+        "MainPID",
+        "-p",
+        "UnitFileState",
+        "--no-pager",
+      ],
+    });
+    expect(systemdActiveCmds).toContainEqual({
+      cmd: "systemctl",
+      args: ["--user", "restart", "hq2d.service"],
+    });
     expect(waitUnmanagedSystemd1).not.toHaveBeenCalled();
     expect(logSpy.mock.calls.flat().join("\n")).toContain("Restarted hq2d via systemd (pid 4444");
 
-    // 3. Linux systemd: detected via `is-enabled` when `is-active` is non-zero (e.g. inactive service)
+    // 3. Linux systemd: detected via `UnitFileState=enabled` when `ActiveState=inactive` (no live incumbent)
     logSpy.mockClear();
     const systemdEnabledCmds: Array<{ cmd: string; args: string[] }> = [];
     const waitUnmanagedSystemd2 = vi.fn(async () => 9999);
@@ -1192,8 +1218,13 @@ describe("N4 & N5 — Dynamic CLI re-detection, lazy skill linking, Assistant au
       exists: (p) => p.endsWith("hq2d.service"),
       runCmd: (cmd, args) => {
         systemdEnabledCmds.push({ cmd, args });
-        if (args.includes("is-active")) return { status: 3, stdout: "inactive\n", stderr: "" };
-        if (args.includes("is-enabled")) return { status: 0, stdout: "enabled\n", stderr: "" };
+        if (args.includes("show")) {
+          return {
+            status: 0,
+            stdout: "LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\nUnitFileState=enabled\n",
+            stderr: "",
+          };
+        }
         return { status: 0, stdout: "", stderr: "" };
       },
       readPid: () => ({ pid: null, alive: false, sandboxBlocked: false }),
@@ -1203,11 +1234,11 @@ describe("N4 & N5 — Dynamic CLI re-detection, lazy skill linking, Assistant au
       timeoutMs: 2_000,
     });
 
-    expect(systemdEnabledCmds).toEqual([
-      { cmd: "systemctl", args: ["--user", "is-active", "hq2d.service"] },
-      { cmd: "systemctl", args: ["--user", "is-enabled", "hq2d.service"] },
-      { cmd: "systemctl", args: ["--user", "restart", "hq2d.service"] },
-    ]);
+    expect(systemdEnabledCmds[0]?.args).toContain("show");
+    expect(systemdEnabledCmds).toContainEqual({
+      cmd: "systemctl",
+      args: ["--user", "restart", "hq2d.service"],
+    });
     expect(waitUnmanagedSystemd2).not.toHaveBeenCalled();
     expect(logSpy.mock.calls.flat().join("\n")).toContain("Restarted hq2d via systemd (pid 5555");
 

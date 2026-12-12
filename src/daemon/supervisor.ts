@@ -1,5 +1,14 @@
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { getEffectiveHomeDir, getHq2Paths } from "../shared/paths.js";
@@ -10,6 +19,97 @@ export const MACOS_LAUNCH_AGENT_LABEL = "dev.expect2.hq2d";
 export const LINUX_SYSTEMD_UNIT_NAME = "hq2d.service";
 
 export type ServiceManagerKind = "launchd" | "systemd";
+
+export type BootOwnershipRecord =
+  | {
+      mode: "managed";
+      manager: ServiceManagerKind;
+      serviceFilePath: string;
+      confirmedAt: string;
+    }
+  | {
+      mode: "on_demand";
+      updatedAt: string;
+    };
+
+export function readBootOwnershipMarker(hq2Home: string): BootOwnershipRecord | null {
+  const filePath = getHq2Paths(hq2Home).bootStatePath;
+  if (!existsSync(filePath)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    if (!raw || typeof raw !== "object") return null;
+    if (raw.mode === "managed") {
+      const manager = raw.manager === "launchd" || raw.manager === "systemd" ? raw.manager : null;
+      const serviceFilePath =
+        typeof raw.serviceFilePath === "string" && raw.serviceFilePath.trim().length > 0
+          ? raw.serviceFilePath.trim()
+          : "";
+      const confirmedAt =
+        typeof raw.confirmedAt === "string" && raw.confirmedAt.trim().length > 0
+          ? raw.confirmedAt.trim()
+          : "";
+      if (!manager || !serviceFilePath || !confirmedAt) return null;
+      return { mode: "managed", manager, serviceFilePath, confirmedAt };
+    }
+    if (raw.mode === "on_demand") {
+      const updatedAt =
+        typeof raw.updatedAt === "string" && raw.updatedAt.trim().length > 0
+          ? raw.updatedAt.trim()
+          : "";
+      if (!updatedAt) return null;
+      return { mode: "on_demand", updatedAt };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeBootOwnershipMarker(hq2Home: string, record: BootOwnershipRecord): void {
+  const filePath = getHq2Paths(hq2Home).bootStatePath;
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
+  try {
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(tmpPath, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+    renameSync(tmpPath, filePath);
+  } catch {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+}
+
+export function clearBootOwnershipMarker(hq2Home: string): void {
+  const filePath = getHq2Paths(hq2Home).bootStatePath;
+  try {
+    if (existsSync(filePath)) unlinkSync(filePath);
+  } catch {
+    // ignore unlink failure
+  }
+}
+
+export function backfillManagedBootMarkerIfNeeded(options: {
+  hq2Home: string;
+  manager: ServiceManagerKind;
+  serviceFilePath: string;
+}): void {
+  const existing = readBootOwnershipMarker(options.hq2Home);
+  if (
+    existing?.mode === "managed" &&
+    existing.manager === options.manager &&
+    existing.serviceFilePath === options.serviceFilePath
+  ) {
+    return;
+  }
+  writeBootOwnershipMarker(options.hq2Home, {
+    mode: "managed",
+    manager: options.manager,
+    serviceFilePath: options.serviceFilePath,
+    confirmedAt: new Date().toISOString(),
+  });
+}
 
 export type SupervisorExecFile = (
   file: string,
@@ -43,6 +143,7 @@ export type EndpointSupervisorInspection =
       state: string;
       subState?: string;
       pid: number | null;
+      bootMarker?: BootOwnershipRecord | null;
     }
   | {
       kind: "unmanaged";
@@ -50,8 +151,10 @@ export type EndpointSupervisorInspection =
         | "preview_mode"
         | "unsupported_platform"
         | "service_not_installed"
-        | "endpoint_mismatch";
+        | "endpoint_mismatch"
+        | "on_demand";
       serviceFilePath?: string;
+      bootMarker?: BootOwnershipRecord | null;
     }
   | {
       kind: "manager_query_failed";
@@ -59,6 +162,8 @@ export type EndpointSupervisorInspection =
       serviceId: string;
       serviceFilePath: string;
       error: string;
+      errorCode?: string;
+      bootMarker?: BootOwnershipRecord | null;
     };
 
 export interface InspectEndpointSupervisorOptions {
@@ -279,17 +384,73 @@ export function parseSystemdShowOutput(stdout: string): {
   };
 }
 
-function formatSupervisorQueryError(err: unknown): string {
+export function formatSupervisorQueryError(err: unknown): string {
   const e = err as { stderr?: string; stdout?: string; message?: string; code?: string | number };
   const detail = (e?.stderr?.trim() || e?.stdout?.trim() || e?.message?.trim() || String(err)).trim();
   return detail || "unknown supervisor query error";
 }
 
-function isLaunchctlNotFoundError(err: unknown): boolean {
+export function extractSupervisorErrorCode(err: unknown): string | undefined {
+  const e = err as { code?: string | number; errno?: string | number; stderr?: string; message?: string };
+  if (typeof e?.code === "string" && e.code.trim()) return e.code.trim();
+  if (typeof e?.errno === "string" && e.errno.trim()) return e.errno.trim();
+  const text = `${e?.stderr ?? ""}\n${e?.message ?? ""}`;
+  if (/\bENOENT\b|not found:.*(?:systemctl|launchctl)|command not found/i.test(text)) {
+    return "ENOENT";
+  }
+  if (/\bETIMEDOUT\b|timed out/i.test(text)) {
+    return "ETIMEDOUT";
+  }
+  return undefined;
+}
+
+export function isLaunchctlNotFoundError(err: unknown): boolean {
   const e = err as { code?: string | number; status?: number; stderr?: string; stdout?: string; message?: string };
+  if (e?.code === "ETIMEDOUT" || e?.code === "ENOENT") return false;
   const text = `${e?.stderr ?? ""}\n${e?.stdout ?? ""}\n${e?.message ?? ""}`;
+  if (/timed out/i.test(text)) return false;
   if (e?.code === 113 || e?.status === 113) return true;
   return /could not find service|service not found|not loaded/i.test(text);
+}
+
+/**
+ * Returns true ONLY when a `systemctl --user is-active` error represents a genuine inactive/stopped
+ * unit (standard exit code 3 or explicit inactive state string), NEVER on timeouts (`ETIMEDOUT`),
+ * bus errors, or missing binaries.
+ */
+export function isSystemdInactiveError(err: unknown): boolean {
+  const e = err as { code?: string | number; status?: number; stderr?: string; stdout?: string; message?: string };
+  if (e?.code === "ETIMEDOUT" || e?.code === "ENOENT") return false;
+  const text = `${e?.stderr ?? ""}\n${e?.stdout ?? ""}\n${e?.message ?? ""}`;
+  if (/timed out|failed to connect to bus|system has not been booted|no medium found|transport endpoint/i.test(text)) {
+    return false;
+  }
+  if (e?.code === 3 || e?.status === 3) return true;
+  const trimmedOut = (e?.stdout ?? "").trim();
+  const trimmedMsg = (e?.message ?? "").trim();
+  const trimmedErr = (e?.stderr ?? "").trim();
+  const inactiveTokenRe = /^(inactive|failed|deactivating|dead|unknown|not-found)$/i;
+  return (
+    inactiveTokenRe.test(trimmedOut) ||
+    inactiveTokenRe.test(trimmedMsg) ||
+    inactiveTokenRe.test(trimmedErr)
+  );
+}
+
+/**
+ * Returns true when `systemctl --user` is genuinely unavailable on this host (no systemd user
+ * manager: missing `systemctl` binary, D-Bus unavailable, not booted with systemd, or missing
+ * `XDG_RUNTIME_DIR` causing bus failure). Never returns true on transient `ETIMEDOUT`.
+ */
+export function isSystemdUserManagerUnavailableError(err: unknown): boolean {
+  const e = err as { code?: string | number; stderr?: string; stdout?: string; message?: string };
+  if (e?.code === "ETIMEDOUT") return false;
+  if (e?.code === "ENOENT") return true;
+  const text = `${e?.stderr ?? ""}\n${e?.stdout ?? ""}\n${e?.message ?? ""}`;
+  if (/timed out/i.test(text)) return false;
+  return /ENOENT|command not found|failed to connect to bus|system has not been booted with systemd|no medium found|transport endpoint is not connected|cannot connect to user bus|XDG_RUNTIME_DIR/i.test(
+    text,
+  );
 }
 
 /**
@@ -329,8 +490,14 @@ export async function inspectEndpointSupervisor(
       ? join(homeDir, "Library", "LaunchAgents", `${MACOS_LAUNCH_AGENT_LABEL}.plist`)
       : join(homeDir, ".config", "systemd", "user", LINUX_SYSTEMD_UNIT_NAME);
 
+  const bootMarker = readBootOwnershipMarker(options.hq2Home);
+
   if (!checkExists(serviceFilePath)) {
-    return { kind: "unmanaged", reason: "service_not_installed" };
+    return {
+      kind: "unmanaged",
+      reason: bootMarker?.mode === "on_demand" ? "on_demand" : "service_not_installed",
+      bootMarker,
+    };
   }
 
   let fileContent = "";
@@ -355,6 +522,7 @@ export async function inspectEndpointSupervisor(
       kind: "unmanaged",
       reason: "endpoint_mismatch",
       serviceFilePath,
+      bootMarker,
     };
   }
 
@@ -372,6 +540,7 @@ export async function inspectEndpointSupervisor(
         serviceId,
         serviceFilePath,
         error: "Unable to determine user UID for launchctl query",
+        bootMarker,
       };
     }
     const serviceTarget = `gui/${uid}/${MACOS_LAUNCH_AGENT_LABEL}`;
@@ -389,6 +558,7 @@ export async function inspectEndpointSupervisor(
         active: parsed.active,
         state: parsed.state,
         pid: parsed.pid,
+        bootMarker,
       };
     } catch (err) {
       if (isLaunchctlNotFoundError(err)) {
@@ -403,6 +573,7 @@ export async function inspectEndpointSupervisor(
           active: false,
           state: "unloaded",
           pid: null,
+          bootMarker,
         };
       }
       return {
@@ -411,6 +582,8 @@ export async function inspectEndpointSupervisor(
         serviceId,
         serviceFilePath,
         error: formatSupervisorQueryError(err),
+        errorCode: extractSupervisorErrorCode(err),
+        bootMarker,
       };
     }
   }
@@ -463,6 +636,7 @@ export async function inspectEndpointSupervisor(
       state: parsed.activeState || "unknown",
       ...(parsed.subState ? { subState: parsed.subState } : {}),
       pid: runningPid,
+      bootMarker,
     };
   } catch (err) {
     return {
@@ -471,6 +645,8 @@ export async function inspectEndpointSupervisor(
       serviceId,
       serviceFilePath,
       error: formatSupervisorQueryError(err),
+      errorCode: extractSupervisorErrorCode(err),
+      bootMarker,
     };
   }
 }

@@ -19,6 +19,7 @@ import { createInterface } from "node:readline";
 import { createElement } from "react";
 import { normalizeChannel, parseBoardMessagesJson } from "../daemon/board-router.js";
 import {
+  backfillManagedBootMarkerIfNeeded,
   type BootExecFile,
   checkLinuxLingerStatus,
   clearPendingUpgradeNotice,
@@ -37,6 +38,7 @@ import {
   uninstallBootPersistence,
   UNVERIFIED_DAEMON_SKIP_RESTART_MESSAGE,
   verifySupervisedHandover,
+  writeBootOwnershipMarker,
 } from "../daemon/boot.js";
 import {
   resolveServiceFileEndpoint,
@@ -412,6 +414,7 @@ export async function runCli(argv: string[]): Promise<void> {
         });
         enrichDiagnosticsWithServiceManager(diag, supervisorInfo, {
           socketPid: client.handshake?.pid ?? null,
+          hq2Home: diagHq2Home,
         });
         if (flags.has("json")) {
           console.log(JSON.stringify(diag, null, 2));
@@ -4441,6 +4444,7 @@ export async function handleDaemonRestart(
 
   const runVerifiedHandover = async (opts: {
     manager: "launchd" | "systemd";
+    serviceFilePath: string;
     incumbentPid: number;
     sandboxBlocked: boolean;
     uid?: number | null;
@@ -4522,6 +4526,12 @@ export async function handleDaemonRestart(
       throw new Error(verified.error);
     }
     clearPendingUpgradeNotice(paths.home);
+    writeBootOwnershipMarker(paths.home, {
+      mode: "managed",
+      manager: opts.manager,
+      serviceFilePath: opts.serviceFilePath,
+      confirmedAt: new Date().toISOString(),
+    });
     console.log(
       `Handed over hq2d to ${opts.manager} (pid ${verified.pid}; tmux sessions preserved).`,
     );
@@ -4613,6 +4623,7 @@ export async function handleDaemonRestart(
             ) {
               await runVerifiedHandover({
                 manager: "launchd",
+                serviceFilePath: plistPath,
                 incumbentPid: livePid,
                 sandboxBlocked: Boolean(liveProbe?.sandboxBlocked || previousPidInfo.sandboxBlocked),
                 uid,
@@ -4681,6 +4692,7 @@ export async function handleDaemonRestart(
         if (incumbentPid !== null) {
           await runVerifiedHandover({
             manager: "launchd",
+            serviceFilePath: plistPath,
             incumbentPid,
             sandboxBlocked: Boolean(liveProbe?.sandboxBlocked || previousPidInfo.sandboxBlocked),
             uid,
@@ -4708,47 +4720,53 @@ export async function handleDaemonRestart(
     }
   } else if (platform === "linux") {
     const unitPath = join(userHome, ".config", "systemd", "user", "hq2d.service");
-    if (serviceFileMatchesEndpoint("systemd", unitPath)) {
-      const supervisorOverride = deps?.inspectSupervisor ? await deps.inspectSupervisor() : null;
-      if (supervisorOverride?.kind === "manager_query_failed") {
-        throw new Error(
-          `Cannot restart systemd-managed hq2d (${unitPath}): querying systemd failed (${supervisorOverride.error}).`,
-        );
+    const supervisor = deps?.inspectSupervisor
+      ? await deps.inspectSupervisor()
+      : await inspectEndpointSupervisor({
+          hq2Home: paths.home,
+          socketPath,
+          platform: "linux",
+          homeDir: userHome,
+          execFile: execViaRunCmd,
+          exists: checkExists,
+          readFile: readContent,
+        });
+
+    if (supervisor.kind === "manager_query_failed") {
+      throw new Error(
+        `Cannot restart systemd-managed hq2d (${supervisor.serviceFilePath}): could not check systemd service ownership (${supervisor.error}); left incumbent untouched — retry \`hq2 restart\` once systemd is responsive.`,
+      );
+    }
+
+    if (supervisor.kind === "managed") {
+      let serviceActive = supervisor.active;
+      let serviceEnabled = supervisor.enabled;
+      let servicePid: number | null = supervisor.pid;
+      let usedLegacyStatusFallback = false;
+
+      // Compatibility for minimal unit-test mocks that return empty stdout for `systemctl show`
+      if (supervisor.state === "unknown" && !supervisor.loaded && !supervisor.enabled) {
+        usedLegacyStatusFallback = true;
+        const activeCheck = runCmd("systemctl", ["--user", "is-active", "hq2d.service"]);
+        const activeOutput = `${activeCheck.stdout ?? ""}\n${activeCheck.stderr ?? ""}`;
+        if (
+          activeCheck.status !== 0 &&
+          /failed to connect to bus|system has not been booted|no medium found|transport endpoint/i.test(
+            activeOutput,
+          )
+        ) {
+          throw new Error(
+            `Cannot restart systemd-managed hq2d (${unitPath}): could not check systemd service ownership (${activeOutput.trim()}); left incumbent untouched — retry \`hq2 restart\` once systemd is responsive.`,
+          );
+        }
+        serviceActive = activeCheck.status === 0;
+        if (!serviceActive) {
+          const enabledCheck = runCmd("systemctl", ["--user", "is-enabled", "hq2d.service"]);
+          serviceEnabled = enabledCheck.status === 0;
+        }
       }
 
-      const activeCheck =
-        supervisorOverride?.kind === "managed"
-          ? {
-              status: supervisorOverride.active ? 0 : 3,
-              stdout: `${supervisorOverride.state}\n`,
-              stderr: "",
-            }
-          : runCmd("systemctl", ["--user", "is-active", "hq2d.service"]);
-
-      const activeOutput = `${activeCheck.stdout ?? ""}\n${activeCheck.stderr ?? ""}`;
-      if (
-        activeCheck.status !== 0 &&
-        /failed to connect to bus|system has not been booted|no medium found|transport endpoint/i.test(
-          activeOutput,
-        )
-      ) {
-        throw new Error(
-          `Cannot restart systemd-managed hq2d (${unitPath}): systemctl --user failed (${activeOutput.trim()}).`,
-        );
-      }
-
-      const enabledCheck =
-        activeCheck.status === 0
-          ? activeCheck
-          : supervisorOverride?.kind === "managed"
-            ? {
-                status: supervisorOverride.enabled ? 0 : 1,
-                stdout: supervisorOverride.enabled ? "enabled\n" : "disabled\n",
-                stderr: "",
-              }
-            : runCmd("systemctl", ["--user", "is-enabled", "hq2d.service"]);
-
-      if (activeCheck.status === 0 || enabledCheck.status === 0) {
+      if (serviceActive || serviceEnabled) {
         const startOrRestartSystemd = (verb: "start" | "restart") => {
           if (pendingUpgrade?.serviceConfigChanged) {
             const reload = runCmd("systemctl", ["--user", "daemon-reload"]);
@@ -4766,18 +4784,16 @@ export async function handleDaemonRestart(
           }
         };
 
-        // Check if an unmanaged incumbent hq2d is answering while systemd is inactive (or reports a different PID)
-        const serviceInactive = activeCheck.status !== 0;
-        const servicePidOverride =
-          supervisorOverride?.kind === "managed" ? supervisorOverride.pid : undefined;
-        let unmanagedIncumbentPid: number | null = null;
-        let incumbentSandboxBlocked = previousPidInfo.sandboxBlocked;
+        // A104@1 #2: Compare supervisor MainPID against live socket handshake PID BEFORE choosing
+        // unit restart vs. verified handover (detects BOTH inactive unit AND active unit with different MainPID!).
         const hasExistingDaemon =
           existsSync(socketPath) ||
           previousPidInfo.alive ||
           previousPidInfo.sandboxBlocked ||
           Boolean(deps?.inspectSupervisor);
-        if ((serviceInactive || servicePidOverride !== undefined) && hasExistingDaemon) {
+        let unmanagedIncumbentPid: number | null = null;
+        let incumbentSandboxBlocked = previousPidInfo.sandboxBlocked;
+        if (hasExistingDaemon) {
           const liveProbe = await probeSocket(socketPath, 500);
           incumbentSandboxBlocked = Boolean(liveProbe?.sandboxBlocked || previousPidInfo.sandboxBlocked);
           const candidatePid = liveProbe?.healthy
@@ -4785,10 +4801,11 @@ export async function handleDaemonRestart(
             : previousPidInfo.alive || previousPidInfo.sandboxBlocked
               ? previousPid
               : null;
-          if (
-            candidatePid !== null &&
-            (serviceInactive || servicePidOverride === null || servicePidOverride !== candidatePid)
-          ) {
+          const pidDisagreesWithManager =
+            !serviceActive ||
+            (servicePid !== null && candidatePid !== servicePid) ||
+            (serviceActive && !usedLegacyStatusFallback && supervisor.loaded && servicePid === null);
+          if (candidatePid !== null && pidDisagreesWithManager) {
             unmanagedIncumbentPid = candidatePid;
           }
         }
@@ -4796,9 +4813,10 @@ export async function handleDaemonRestart(
         if (unmanagedIncumbentPid !== null) {
           await runVerifiedHandover({
             manager: "systemd",
+            serviceFilePath: unitPath,
             incumbentPid: unmanagedIncumbentPid,
             sandboxBlocked: incumbentSandboxBlocked,
-            startManagedService: () => startOrRestartSystemd(serviceInactive ? "start" : "restart"),
+            startManagedService: () => startOrRestartSystemd(serviceActive ? "restart" : "start"),
           });
           return;
         }
@@ -4813,6 +4831,30 @@ export async function handleDaemonRestart(
           readPid,
           isPidHq2Daemon: checkIsHq2Daemon,
         });
+        if (newPid !== null && !usedLegacyStatusFallback) {
+          try {
+            const postSup = deps?.inspectSupervisor
+              ? await deps.inspectSupervisor()
+              : await inspectEndpointSupervisor({
+                  hq2Home: paths.home,
+                  socketPath,
+                  platform: "linux",
+                  homeDir: userHome,
+                  execFile: execViaRunCmd,
+                  exists: checkExists,
+                  readFile: readContent,
+                });
+            if (postSup.kind === "managed" && postSup.active && postSup.pid === newPid) {
+              backfillManagedBootMarkerIfNeeded({
+                hq2Home: paths.home,
+                manager: "systemd",
+                serviceFilePath: unitPath,
+              });
+            }
+          } catch {
+            // best-effort marker backfill
+          }
+        }
         clearPendingUpgradeNotice(paths.home);
         console.log(
           `Restarted hq2d via systemd (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
@@ -4961,7 +5003,7 @@ export function enrichDiagnosticsWithBuildInfo(
 export function enrichDiagnosticsWithServiceManager(
   diag: Record<string, unknown>,
   supervisor: EndpointSupervisorInspection,
-  options?: { socketPid?: number | null },
+  options?: { socketPid?: number | null; hq2Home?: string },
 ): Record<string, unknown> {
   const socketPid =
     typeof options?.socketPid === "number" && Number.isFinite(options.socketPid)
@@ -4983,22 +5025,42 @@ export function enrichDiagnosticsWithServiceManager(
     diag.serviceManagerState = stateLabel;
     diag.serviceManagerPid = supervisor.pid;
     diag.serviceManagerMismatch = mismatch;
+    if (
+      !mismatch &&
+      supervisor.active &&
+      supervisor.pid !== null &&
+      socketPid !== null &&
+      supervisor.pid === socketPid &&
+      options?.hq2Home
+    ) {
+      backfillManagedBootMarkerIfNeeded({
+        hq2Home: options.hq2Home,
+        manager: supervisor.manager,
+        serviceFilePath: supervisor.serviceFilePath,
+      });
+    }
     return diag;
   }
 
   if (supervisor.kind === "manager_query_failed") {
+    const isStaleOnDemandUnit =
+      supervisor.bootMarker?.mode === "on_demand" ||
+      (supervisor.errorCode === "ENOENT" && supervisor.bootMarker?.mode !== "managed");
     diag.serviceManager = supervisor.manager;
     diag.serviceManagerService = supervisor.serviceId;
     diag.serviceManagerFilePath = supervisor.serviceFilePath;
-    diag.serviceManagerState = "query_failed";
+    diag.serviceManagerState = isStaleOnDemandUnit ? "stale_unit" : "query_failed";
     diag.serviceManagerPid = null;
     diag.serviceManagerError = supervisor.error;
-    diag.serviceManagerMismatch = true;
+    diag.serviceManagerMismatch = !isStaleOnDemandUnit;
+    if (isStaleOnDemandUnit) {
+      diag.serviceManagerStaleUnitWarning = `Stale ${supervisor.manager} unit file found at ${supervisor.serviceFilePath}, but ${supervisor.manager} is unavailable (${supervisor.error}); remove the stale unit file or run \`hq2 uninstall\`.`;
+    }
     return diag;
   }
 
   diag.serviceManager = null;
-  diag.serviceManagerState = "unmanaged";
+  diag.serviceManagerState = supervisor.reason === "on_demand" ? "on_demand" : "unmanaged";
   diag.serviceManagerPid = null;
   diag.serviceManagerMismatch = false;
   return diag;
@@ -5057,7 +5119,13 @@ export function printDiagnosticsSummary(diag: Record<string, unknown>): void {
     console.log(
       `  service:     ${serviceManager} (${serviceManagerState || "unknown"}${serviceManagerPid !== null ? `, pid ${serviceManagerPid}` : ""})`,
     );
-    if (serviceManagerState === "query_failed") {
+    const staleUnitWarning =
+      typeof diag.serviceManagerStaleUnitWarning === "string"
+        ? diag.serviceManagerStaleUnitWarning.trim()
+        : "";
+    if (staleUnitWarning) {
+      console.log(`  WARNING:     ${staleUnitWarning}`);
+    } else if (serviceManagerState === "query_failed") {
       console.log(
         `  WARNING:     Could not query ${serviceManager} (${serviceManagerError || "query failed"}); live socket pid=${socketPid ?? "?"}.`,
       );
@@ -6346,6 +6414,7 @@ export async function performUninstall(options?: UninstallOptions): Promise<Unin
   const bootRes = await uninstallBootPersistence({
     platform: options?.platform,
     homeDir,
+    hq2Home,
     execFile: options?.execFile,
   });
 
