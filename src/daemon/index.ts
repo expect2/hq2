@@ -3241,7 +3241,7 @@ export class Hq2Daemon {
   private readActivePendingUpgrade(): PendingUpgradeNotice | null {
     const notice = readPendingUpgradeNotice(this.hq2Home);
     if (!notice) return null;
-    if (notice.buildId === this.buildId) return null;
+    if (notice.buildId === this.buildId && !notice.serviceConfigChanged) return null;
     return notice;
   }
 

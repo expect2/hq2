@@ -1175,6 +1175,10 @@ export interface PendingUpgradeNotice {
   installedAt: string;
   reason: "working_agents" | "unverified_daemon";
   workingAgentsCount?: number;
+  /** True when the deferred restart includes a changed service unit/plist configuration. */
+  serviceConfigChanged?: boolean;
+  /** PID of the running daemon that had not yet picked up the deferred change, if known. */
+  deferredForPid?: number;
 }
 
 export interface DaemonSnapshot {

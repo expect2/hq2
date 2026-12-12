@@ -496,11 +496,18 @@ export function readPendingUpgradeNotice(hq2Home: string): PendingUpgradeNotice 
       typeof raw.workingAgentsCount === "number" && Number.isFinite(raw.workingAgentsCount)
         ? raw.workingAgentsCount
         : undefined;
+    const serviceConfigChanged = raw.serviceConfigChanged === true ? true : undefined;
+    const deferredForPid =
+      typeof raw.deferredForPid === "number" && Number.isFinite(raw.deferredForPid)
+        ? raw.deferredForPid
+        : undefined;
     return {
       buildId,
       installedAt,
       reason,
       ...(workingAgentsCount !== undefined ? { workingAgentsCount } : {}),
+      ...(serviceConfigChanged ? { serviceConfigChanged } : {}),
+      ...(deferredForPid !== undefined ? { deferredForPid } : {}),
     };
   } catch {
     return null;
@@ -538,8 +545,19 @@ export const UNVERIFIED_DAEMON_SKIP_RESTART_MESSAGE =
 type ManagedRestartDecision =
   | { action: "restart" }
   | { action: "skip_same_build"; message: string }
-  | { action: "skip_working_agents"; workingAgentsCount: number; message: string }
-  | { action: "skip_unverified"; message: string };
+  | {
+      action: "skip_working_agents";
+      workingAgentsCount: number;
+      message: string;
+      serviceConfigChanged: boolean;
+      deferredForPid: number | null;
+    }
+  | {
+      action: "skip_unverified";
+      message: string;
+      serviceConfigChanged: boolean;
+      deferredForPid: number | null;
+    };
 
 async function decideManagedUpgradeRestart(options: {
   unitChanged: boolean;
@@ -549,6 +567,7 @@ async function decideManagedUpgradeRestart(options: {
   if (options.params.forceRestart) {
     return { action: "restart" };
   }
+  const existingPending = readPendingUpgradeNotice(options.hq2Home);
   const runningInfo = options.params.inspectRunningDaemon
     ? await options.params.inspectRunningDaemon()
     : await inspectRunningDaemonForUpgrade({ hq2Home: options.hq2Home });
@@ -559,14 +578,22 @@ async function decideManagedUpgradeRestart(options: {
     return {
       action: "skip_unverified",
       message: UNVERIFIED_DAEMON_SKIP_RESTART_MESSAGE,
+      serviceConfigChanged: options.unitChanged || Boolean(existingPending?.serviceConfigChanged),
+      deferredForPid: runningInfo?.pid ?? existingPending?.deferredForPid ?? null,
     };
   }
+  const pendingServiceConfigStillApplies =
+    Boolean(existingPending?.serviceConfigChanged) &&
+    (!existingPending?.deferredForPid ||
+      !runningInfo.pid ||
+      existingPending.deferredForPid === runningInfo.pid);
+  const serviceConfigChanged = options.unitChanged || pendingServiceConfigStillApplies;
   const expectedBuildId =
     options.params.buildId ?? (HQ2_BUILD_ID !== "dev" ? HQ2_BUILD_ID : undefined);
   const sameBuild =
     Boolean(expectedBuildId && runningInfo.buildId && runningInfo.buildId === expectedBuildId) &&
     options.params.changed !== true;
-  if (!options.unitChanged && sameBuild) {
+  if (!serviceConfigChanged && sameBuild) {
     return {
       action: "skip_same_build",
       message: "hq2d is already running this build; no restart needed",
@@ -577,6 +604,8 @@ async function decideManagedUpgradeRestart(options: {
       action: "skip_working_agents",
       workingAgentsCount: runningInfo.workingSessionsCount,
       message: formatWorkingAgentsSkipRestartMessage(runningInfo.workingSessionsCount),
+      serviceConfigChanged,
+      deferredForPid: runningInfo.pid ?? null,
     };
   }
   return { action: "restart" };
@@ -664,6 +693,8 @@ export async function installBootPersistence(
           installedAt: new Date().toISOString(),
           reason: "working_agents",
           ...(decision.workingAgentsCount ? { workingAgentsCount: decision.workingAgentsCount } : {}),
+          ...(decision.serviceConfigChanged ? { serviceConfigChanged: true } : {}),
+          ...(decision.deferredForPid ? { deferredForPid: decision.deferredForPid } : {}),
         });
         return {
           method: "launchd",
@@ -680,6 +711,8 @@ export async function installBootPersistence(
           buildId: expectedBuildId || "newer build",
           installedAt: new Date().toISOString(),
           reason: "unverified_daemon",
+          ...(decision.serviceConfigChanged ? { serviceConfigChanged: true } : {}),
+          ...(decision.deferredForPid ? { deferredForPid: decision.deferredForPid } : {}),
         });
         return {
           method: "launchd",
@@ -833,6 +866,8 @@ export async function installBootPersistence(
             installedAt: new Date().toISOString(),
             reason: "working_agents",
             ...(decision.workingAgentsCount ? { workingAgentsCount: decision.workingAgentsCount } : {}),
+            ...(decision.serviceConfigChanged ? { serviceConfigChanged: true } : {}),
+            ...(decision.deferredForPid ? { deferredForPid: decision.deferredForPid } : {}),
           });
           activated = true;
           restarted = false;
@@ -844,6 +879,8 @@ export async function installBootPersistence(
             buildId: expectedBuildId || "newer build",
             installedAt: new Date().toISOString(),
             reason: "unverified_daemon",
+            ...(decision.serviceConfigChanged ? { serviceConfigChanged: true } : {}),
+            ...(decision.deferredForPid ? { deferredForPid: decision.deferredForPid } : {}),
           });
           activated = true;
           restarted = false;

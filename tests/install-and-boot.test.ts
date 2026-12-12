@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertSafePurgeTarget,
@@ -2450,6 +2450,97 @@ describe("Fable #88/#93: Runtime bundle pinning & deferred-restart Activity item
       expect(runResult.result).toBe(42);
     } finally {
       process.chdir(prevCwd);
+    }
+  });
+
+  it("Astra A101@2: remembers deferred same-build service unit/plist changes across busy reinstalls, shows Activity notice, and restarts once when idle on both linux and darwin", async () => {
+    for (const platform of ["linux", "darwin"] as const) {
+      const homeDir = makeTempDir(`hq2-astra101v2-unit-${platform}-`);
+      const hq2Home = join(homeDir, ".hq2");
+      const buildId = "same-build-unit-cfg-1";
+      const hq2Bin = join(homeDir, ".local", "bin", "hq2");
+      const oldRuntimeDir = join(homeDir, "old-bun", "bin");
+      const newRuntimeDir = join(homeDir, "new-bun", "bin");
+      const unitPath =
+        platform === "darwin"
+          ? join(homeDir, "Library", "LaunchAgents", "dev.expect2.hq2d.plist")
+          : join(homeDir, ".config", "systemd", "user", "hq2d.service");
+      mkdirSync(dirname(unitPath), { recursive: true });
+      const prevUnit =
+        platform === "darwin"
+          ? renderLaunchdPlist({ hq2Bin, hq2Home, homeDir, runtimeBinDir: oldRuntimeDir })
+          : renderSystemdUnit({ hq2Bin, homeDir, runtimeBinDir: oldRuntimeDir });
+      writeFileSync(unitPath, prevUnit, "utf8");
+
+      let busy = true;
+      let restarts = 0;
+      const daemon = new Hq2Daemon({
+        hq2Home,
+        buildId,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        enableBoardPolling: false,
+      });
+
+      const runInstall = () =>
+        installBootPersistence({
+          hq2Home,
+          homeDir,
+          platform,
+          hq2Bin,
+          runtimeBinDir: newRuntimeDir,
+          buildId,
+          username: "tester",
+          uid: 501,
+          inspectRunningDaemon: async () => ({
+            alive: true,
+            pid: 4567,
+            buildId,
+            workingSessionsCount: busy ? 1 : 0,
+          }),
+          execFile: async (cmd, args) => {
+            if (args.includes("restart") || args.includes("bootout")) restarts += 1;
+            return {
+              stdout: args.includes("is-active") ? "active\n" : cmd === "loginctl" ? "yes\n" : "",
+              stderr: "",
+            };
+          },
+        });
+
+      // 1. First install updates unit while busy -> defers restart and surfaces Activity notice
+      const first = await runInstall();
+      expect(first.restarted).toBe(false);
+      expect(first.skippedRestartReason).toBe("working_agents");
+      const notice = readPendingUpgradeNotice(hq2Home);
+      expect(notice?.serviceConfigChanged).toBe(true);
+      const activity = buildActivityItems({
+        snapshot: daemon.getSnapshot(),
+        threads: [],
+        transcriptsBySession: new Map(),
+      });
+      const pendingItems = activity.awaiting.filter((item) => item.kind === "pending_upgrade");
+      expect(pendingItems).toHaveLength(1);
+      expect(pendingItems[0]?.title).toContain("service configuration changed");
+
+      // 2. Second install while STILL busy -> unit file already matches, but pending notice survives
+      const second = await runInstall();
+      expect(second.restarted).toBe(false);
+      expect(second.skippedRestartReason).toBe("working_agents");
+      expect(readPendingUpgradeNotice(hq2Home)?.serviceConfigChanged).toBe(true);
+      expect(restarts).toBe(0);
+
+      // 3. Third install once idle -> restarts ONCE and clears notice
+      busy = false;
+      const idle = await runInstall();
+      expect(idle.restarted).toBe(true);
+      expect(restarts).toBe(1);
+      expect(readPendingUpgradeNotice(hq2Home)).toBeNull();
+
+      // 4. Fourth install with unchanged unit and build -> skips restart cleanly
+      const unchanged = await runInstall();
+      expect(unchanged.restarted).toBe(false);
+      expect(unchanged.skippedRestartReason).toBe("same_build");
+      expect(restarts).toBe(1);
     }
   });
 });

@@ -892,7 +892,10 @@ export function buildActivityItems(options: {
   // 3d. Deferred upgrade notice when install.sh / install-boot skipped restarting a live daemon
   if (snapshot.pendingUpgrade) {
     const pending = snapshot.pendingUpgrade;
-    const title = `hq2 was upgraded to ${pending.buildId}; restart when agents are idle`;
+    const title =
+      pending.serviceConfigChanged && pending.buildId === snapshot.daemonBuildId
+        ? "hq2 service configuration changed; restart when agents are idle"
+        : `hq2 was upgraded to ${pending.buildId}; restart when agents are idle`;
     const detail = "Run `hq2 restart` when agents are idle (or rerun `install.sh --force-restart`).";
     awaiting.push({
       id: "pending-upgrade",
