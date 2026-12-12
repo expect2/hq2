@@ -2884,4 +2884,131 @@ describe("Fable #88/#93: Runtime bundle pinning & deferred-restart Activity item
     expect(loadedPlist).toContain(newRuntimeDir);
     expect(readPendingUpgradeNotice(hq2Home)).toBeNull();
   });
+
+  it("R11: honors explicit HQ2_REPO_URL override over an existing install without clobbering origin or origin tracking refs", () => {
+    const tmp = makeTempDir("hq2-r11-override-");
+    const originRepo = join(tmp, "origin-repo");
+    const overrideRepo = join(tmp, "override-repo");
+    const homeDir = join(tmp, "home");
+    const stubBin = join(tmp, "stub-bin");
+    mkdirSync(originRepo, { recursive: true });
+    mkdirSync(overrideRepo, { recursive: true });
+    mkdirSync(homeDir, { recursive: true });
+    mkdirSync(stubBin, { recursive: true });
+
+    const git = (args: string[], cwd: string) =>
+      execFileSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "hq2-test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "hq2-test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      }).trim();
+
+    const initRepo = (dir: string, versionTag: string) => {
+      git(["init", "-b", "main"], dir);
+      mkdirSync(join(dir, "bin"), { recursive: true });
+      writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "hq2-stub" }), "utf8");
+      writeFileSync(join(dir, "bin", "hq2.mjs"), "#!/bin/sh\nexit 0\n", "utf8");
+      chmodSync(join(dir, "bin", "hq2.mjs"), 0o755);
+      writeFileSync(join(dir, "VERSION"), `${versionTag}\n`, "utf8");
+      git(["add", "."], dir);
+      git(["commit", "-m", `commit ${versionTag}`], dir);
+      return git(["rev-parse", "HEAD"], dir);
+    };
+
+    const originMainSha = initRepo(originRepo, "origin-main-v1");
+    const overrideMainSha = initRepo(overrideRepo, "override-main-v2");
+    expect(overrideMainSha).not.toBe(originMainSha);
+
+    // Add a second branch on overrideRepo to test explicit HQ2_REF on override as well
+    git(["checkout", "-b", "override-feat"], overrideRepo);
+    writeFileSync(join(overrideRepo, "VERSION"), "override-feat-v3\n", "utf8");
+    git(["add", "VERSION"], overrideRepo);
+    git(["commit", "-m", "override feat"], overrideRepo);
+    const overrideFeatSha = git(["rev-parse", "HEAD"], overrideRepo);
+    git(["checkout", "main"], overrideRepo);
+
+    const standaloneScript = join(tmp, "install-standalone.sh");
+    writeFileSync(standaloneScript, readFileSync(INSTALL_SH, "utf8"), "utf8");
+    chmodSync(standaloneScript, 0o755);
+
+    writeExecutable(
+      join(stubBin, "bun"),
+      `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.4.4"; exit 0; fi
+exit 0
+`,
+    );
+    writeExecutable(join(stubBin, "tmux"), "#!/bin/sh\nexit 0\n");
+
+    const installDir = join(homeDir, ".hq2", "app");
+    const runInstall = (envOverrides: Record<string, string | undefined>) => {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: homeDir,
+        HQ2_HOME: join(homeDir, ".hq2"),
+        HQ2_BIN_DIR: join(homeDir, ".local", "bin"),
+        PATH: `${stubBin}:${process.env.PATH ?? ""}`,
+        HQ2_SKIP_BOOT: "1",
+        HQ2_NO_MODIFY_PATH: "1",
+      };
+      delete env.HQ2_REPO_URL;
+      delete env.HQ2_REF;
+      for (const [k, v] of Object.entries(envOverrides)) {
+        if (v === undefined) delete env[k];
+        else env[k] = v;
+      }
+      return spawnSync("/bin/bash", [standaloneScript], { encoding: "utf8", env });
+    };
+
+    // 1. Initial clone from originRepo (branch main at originMainSha)
+    const rInit = runInstall({ HQ2_REPO_URL: originRepo });
+    expect(rInit.status).toBe(0);
+    expect(git(["rev-parse", "HEAD"], installDir)).toBe(originMainSha);
+    expect(git(["remote", "get-url", "origin"], installDir)).toBe(originRepo);
+    expect(git(["rev-parse", "refs/remotes/origin/main"], installDir)).toBe(originMainSha);
+
+    // 2. Override HQ2_REPO_URL with HQ2_REF unset -> both repos have `main`, override commit MUST win!
+    const rOverrideDefault = runInstall({ HQ2_REPO_URL: overrideRepo });
+    expect(rOverrideDefault.status).toBe(0);
+    expect(git(["rev-parse", "HEAD"], installDir)).toBe(overrideMainSha);
+    expect(readFileSync(join(installDir, "VERSION"), "utf8").trim()).toBe("override-main-v2");
+    // origin URL & tracking refs remain completely intact and temporary remote is cleaned up
+    expect(git(["remote", "get-url", "origin"], installDir)).toBe(originRepo);
+    expect(git(["rev-parse", "refs/remotes/origin/main"], installDir)).toBe(originMainSha);
+    expect(git(["remote"], installDir).split(/\s+/).filter(Boolean)).toEqual(["origin"]);
+
+    // 3. Override HQ2_REPO_URL with explicit HQ2_REF="override-feat" -> checks out overrideFeatSha
+    const rOverrideFeat = runInstall({ HQ2_REPO_URL: overrideRepo, HQ2_REF: "override-feat" });
+    expect(rOverrideFeat.status).toBe(0);
+    expect(git(["rev-parse", "HEAD"], installDir)).toBe(overrideFeatSha);
+    expect(readFileSync(join(installDir, "VERSION"), "utf8").trim()).toBe("override-feat-v3");
+    expect(git(["remote", "get-url", "origin"], installDir)).toBe(originRepo);
+    expect(git(["rev-parse", "refs/remotes/origin/main"], installDir)).toBe(originMainSha);
+    expect(git(["remote"], installDir).split(/\s+/).filter(Boolean)).toEqual(["origin"]);
+
+    // 4. Override HQ2_REPO_URL with explicit HQ2_REF="main" -> override `main` commit wins over origin `main`
+    const rOverrideMain = runInstall({ HQ2_REPO_URL: overrideRepo, HQ2_REF: "main" });
+    expect(rOverrideMain.status).toBe(0);
+    expect(git(["rev-parse", "HEAD"], installDir)).toBe(overrideMainSha);
+    expect(git(["remote", "get-url", "origin"], installDir)).toBe(originRepo);
+    expect(git(["rev-parse", "refs/remotes/origin/main"], installDir)).toBe(originMainSha);
+    expect(git(["remote"], installDir).split(/\s+/).filter(Boolean)).toEqual(["origin"]);
+
+    // 5. Missing ref on overrideRepo -> fails non-zero, preserves existing HEAD, names overrideRepo (NOT originRepo), cleans up temp remote
+    const rMissing = runInstall({ HQ2_REPO_URL: overrideRepo, HQ2_REF: "nonexistent-override-ref" });
+    expect(rMissing.status).not.toBe(0);
+    expect(rMissing.stderr).toContain("nonexistent-override-ref");
+    expect(rMissing.stderr).toContain(overrideRepo);
+    expect(rMissing.stderr).not.toContain(originRepo);
+    expect(git(["rev-parse", "HEAD"], installDir)).toBe(overrideMainSha);
+    expect(git(["remote", "get-url", "origin"], installDir)).toBe(originRepo);
+    expect(git(["rev-parse", "refs/remotes/origin/main"], installDir)).toBe(originMainSha);
+    expect(git(["remote"], installDir).split(/\s+/).filter(Boolean)).toEqual(["origin"]);
+  });
 });

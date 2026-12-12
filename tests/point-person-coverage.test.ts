@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -23,7 +23,7 @@ import {
   resolveHumanMessageRecipients,
   teamConversationId,
 } from "../src/shared/workspace.js";
-import { resolveComposerAudience } from "../src/tui/redesign/model.js";
+import { buildActivityItems, resolveComposerAudience } from "../src/tui/redesign/model.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -3389,5 +3389,304 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
     await hub.reconcileRemoteHost("builder", proxy as never);
     expect(hubState.roleMessageAssignments?.[key]?.status).toBe("dispatched");
     expect(hubState.roleMessageAssignments?.[key]?.pendingRemoteHandoff).toBeUndefined();
+  });
+
+  it("R14: saves and holds normal team messages when all agents are explicitly stopped, keeps them stopped, survives restart, and delivers once on concurrent start", async () => {
+    const hq2Home = makeTempHome("hq2-r14-all-stopped-");
+    const { team, fable, neon } = makeTrio();
+    const convId = teamConversationId(team.id);
+    const stoppedA: AgentSession = {
+      ...fable,
+      id: "s-stop-a",
+      name: "alpha",
+      boardProfile: "alpha",
+      runtimeMode: "protocol",
+      desiredState: "stopped",
+      status: "stopped",
+    };
+    const stoppedB: AgentSession = {
+      ...neon,
+      id: "s-stop-b",
+      name: "beta",
+      boardProfile: "beta",
+      runtimeMode: "protocol",
+      desiredState: "stopped",
+      status: "stopped",
+    };
+    seedState(hq2Home, { teams: [team], sessions: [stoppedA, stoppedB] });
+
+    const { daemon: first } = createTestDaemon(hq2Home);
+    const receipt = await first.sendLocalConversationPost({
+      conversationId: convId,
+      text: "Check release notes when someone starts",
+    });
+
+    // Durably saved & held, clear notice, ZERO auto-starts!
+    expect(receipt.held).toBe(true);
+    expect(receipt.deliveredSessionIds).toEqual([]);
+    expect(receipt.undeliveredReason).toContain("No agent is running — message saved");
+    expect(receipt.undeliveredReason).toContain("hq2 start");
+    expect(receipt.undeliveredReason).toContain("hq2 team start");
+    const snap1 = first.getSnapshot();
+    expect(snap1.sessions.every((s) => s.desiredState === "stopped" && s.status === "stopped")).toBe(true);
+    expect(snap1.heldRoleMessages?.some((h) => h.sourceMessageId === receipt.message.id)).toBe(true);
+    expect(first.workspaceStore.getLocalMessages(convId).some((m) => m.id === receipt.message.id)).toBe(true);
+    const act1 = buildActivityItems({
+      snapshot: snap1,
+      workspace: first.workspaceStore.getState(),
+      threads: [],
+      transcriptsBySession: new Map(),
+    });
+    expect(act1.awaiting.some((a) => a.kind === "undelivered_message" && a.threadId === receipt.message.id)).toBe(
+      true,
+    );
+    await first.shutdown();
+
+    // Restart daemon from disk -> saved message & Activity item survive intact
+    const { daemon: second } = createTestDaemon(hq2Home);
+    (second as unknown as { hasCustomProtocolSpawner: boolean }).hasCustomProtocolSpawner = true;
+    const snap2 = second.getSnapshot();
+    expect(snap2.sessions.every((s) => s.desiredState === "stopped" && s.status === "stopped")).toBe(true);
+    expect(snap2.heldRoleMessages?.some((h) => h.sourceMessageId === receipt.message.id)).toBe(true);
+    expect(second.workspaceStore.getLocalMessages(convId).some((m) => m.id === receipt.message.id)).toBe(true);
+
+    // Start BOTH stopped members concurrently -> saved message is delivered EXACTLY ONCE!
+    const delivered: Array<{ sessionId: string; prompt: string }> = [];
+    const pm = second.protocolManager as unknown as {
+      sendMessage: (
+        session: AgentSession,
+        prompt: string,
+        opts?: { onBeforePromptWrite?: () => void },
+      ) => Promise<{ queued: boolean; steered: boolean; accepted: boolean; dispatchOutcome: string }>;
+    };
+    pm.sendMessage = async (session, prompt, opts) => {
+      opts?.onBeforePromptWrite?.();
+      await new Promise((r) => setTimeout(r, 15));
+      delivered.push({ sessionId: session.id, prompt });
+      return { queued: false, steered: false, accepted: true, dispatchOutcome: "accepted" };
+    };
+
+    await Promise.all([second.startSession(stoppedA.id), second.startSession(stoppedB.id)]);
+
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]!.prompt).toContain("Check release notes when someone starts");
+    expect(second.getSnapshot().heldRoleMessages ?? []).toHaveLength(0);
+  });
+
+  it("R3 (Case B): mid-turn crash after prompt acceptance preserves acceptance receipt, never replays side effects, hands off once to a single recovery owner on concurrent start, and resolves Activity", async () => {
+    const hq2Home = makeTempHome("hq2-r3-midturn-crash-");
+    const markerFile = join(hq2Home, "durable-side-effect.marker");
+    const { team, fable, neon } = makeTrio();
+    const convId = teamConversationId(team.id);
+    const owner: AgentSession = {
+      ...fable,
+      id: "s-r3-owner",
+      name: "fable",
+      boardProfile: "fable",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "completed",
+    };
+    const cover: AgentSession = {
+      ...neon,
+      id: "s-r3-cover",
+      name: "neon",
+      boardProfile: "neon",
+      runtimeMode: "protocol",
+      desiredState: "stopped",
+      status: "stopped",
+    };
+    seedState(hq2Home, { teams: [team], sessions: [owner, cover] });
+
+    const { daemon } = createTestDaemon(hq2Home);
+    (daemon as unknown as { hasCustomProtocolSpawner: boolean }).hasCustomProtocolSpawner = true;
+    const daemonInternal = daemon as unknown as {
+      state: Hq2DaemonState;
+      protocolManager: {
+        sendMessage: (
+          session: AgentSession,
+          prompt: string,
+          opts?: { onBeforePromptWrite?: () => void; source?: { label?: string } },
+        ) => Promise<{ queued: boolean; steered: boolean; accepted: boolean; dispatchOutcome: string }>;
+        hooks: {
+          onStatusChange?: (sessionId: string, status: AgentSession["status"], detail?: string) => void;
+        };
+      };
+    };
+
+    const originalTaskText = "RUN_ONE_TIME_MIGRATION_SIDE_EFFECT";
+    const recoveryDeliveries: Array<{ sessionId: string; prompt: string }> = [];
+    let failFirstRecoveryPreWrite = true;
+
+    daemonInternal.protocolManager.sendMessage = async (session, prompt, opts) => {
+      if (opts?.source?.label === "recovery_handoff") {
+        if (failFirstRecoveryPreWrite) {
+          failFirstRecoveryPreWrite = false;
+          // Pre-write recovery failure must release claim so retry succeeds cleanly
+          return { queued: false, steered: false, accepted: false, dispatchOutcome: "pre_prompt_failed" };
+        }
+        opts?.onBeforePromptWrite?.();
+        await new Promise((r) => setTimeout(r, 20));
+        recoveryDeliveries.push({ sessionId: session.id, prompt });
+        return { queued: false, steered: false, accepted: true, dispatchOutcome: "accepted" };
+      }
+
+      // Original prompt execution: accept prompt, write durable marker file, then crash mid-turn before replying!
+      opts?.onBeforePromptWrite?.();
+      appendFileSync(markerFile, `executed-by:${session.id}\n`, "utf8");
+      return { queued: false, steered: false, accepted: true, dispatchOutcome: "accepted" };
+    };
+
+    const post = await daemon.sendLocalConversationPost({
+      conversationId: convId,
+      text: originalTaskText,
+    });
+    const assignmentKey = `${convId}::${post.message.id}`;
+
+    // Verify original prompt was accepted and durable side effect ran ONCE
+    expect(post.deliveredSessionIds).toEqual([owner.id]);
+    expect(readFileSync(markerFile, "utf8").trim().split("\n")).toHaveLength(1);
+    expect(daemonInternal.state.roleMessageAssignments?.[assignmentKey]).toMatchObject({
+      sessionId: owner.id,
+      status: "dispatched",
+    });
+
+    // Crash owner mid-turn BEFORE posting any reply in the thread
+    daemonInternal.protocolManager.hooks.onStatusChange?.(owner.id, "crashed", "Process exited with code 137");
+
+    // 1. Original acceptance receipt MUST be preserved, original prompt NEVER re-queued!
+    expect(daemonInternal.state.roleMessageAssignments?.[assignmentKey]).toMatchObject({
+      sessionId: owner.id,
+      status: "dispatched",
+    });
+    expect(daemonInternal.state.unassignedRoleQueue?.[convId] ?? []).toHaveLength(0);
+
+    // 2. Durable InterruptedTurnRecord persisted in state.json AND surfaced as interrupted_turn Activity item!
+    const snapCrashed = daemon.getSnapshot();
+    expect(snapCrashed.interruptedTurns).toHaveLength(1);
+    expect(snapCrashed.interruptedTurns![0]).toMatchObject({
+      conversationId: convId,
+      threadId: post.message.id,
+      sourceMessageId: post.message.id,
+      originalSessionId: owner.id,
+      originalSessionName: "fable",
+    });
+    const actBefore = buildActivityItems({
+      snapshot: snapCrashed,
+      workspace: daemon.workspaceStore.getState(),
+      threads: [],
+      transcriptsBySession: new Map(),
+    });
+    const interruptedItem = actBefore.awaiting.find((a) => a.kind === "interrupted_turn");
+    expect(interruptedItem).toBeDefined();
+    expect(interruptedItem!.threadId).toBe(post.message.id);
+    expect(interruptedItem!.sourceMessageId).toBe(post.message.id);
+    expect(interruptedItem!.title).toContain("fable crashed mid-turn");
+
+    // 3. First recovery attempt fails pre-write -> claim is released so subsequent start succeeds cleanly!
+    await daemon.startSession(owner.id);
+    expect(recoveryDeliveries).toHaveLength(0);
+    expect(daemon.getSnapshot().interruptedTurns).toHaveLength(1);
+    expect(daemon.getSnapshot().interruptedTurns![0]!.claimedBySessionId).toBeUndefined();
+
+    // 4. Start BOTH owner and cover concurrently -> EXACTLY 1 recovery owner, ZERO side-effect replay!
+    await Promise.all([daemon.startSession(owner.id), daemon.startSession(cover.id)]);
+
+    expect(readFileSync(markerFile, "utf8").trim().split("\n")).toHaveLength(1);
+    expect(recoveryDeliveries).toHaveLength(1);
+    expect(recoveryDeliveries[0]!.prompt).toContain("[hq2 mid-turn crash recovery handoff]");
+    expect(recoveryDeliveries[0]!.prompt).toContain(post.message.id);
+    expect(recoveryDeliveries[0]!.prompt).toContain("fable");
+    expect(recoveryDeliveries[0]!.prompt).toMatch(/inspect/i);
+    expect(recoveryDeliveries[0]!.prompt).toMatch(/without repeating already-done side effects/i);
+
+    // 5. Original acceptance receipt still preserved, InterruptedTurnRecord & Activity item resolved!
+    expect(daemonInternal.state.roleMessageAssignments?.[assignmentKey]).toMatchObject({
+      sessionId: owner.id,
+      status: "dispatched",
+    });
+    const snapAfter = daemon.getSnapshot();
+    expect(snapAfter.interruptedTurns ?? []).toHaveLength(0);
+    const actAfter = buildActivityItems({
+      snapshot: snapAfter,
+      workspace: daemon.workspaceStore.getState(),
+      threads: [],
+      transcriptsBySession: new Map(),
+    });
+    expect(actAfter.awaiting.filter((a) => a.kind === "interrupted_turn")).toHaveLength(0);
+  });
+
+  it("R3 (Case A control): crash BEFORE prompt write (pre_prompt_failed) keeps original prompt retryable in unassignedRoleQueue and delivers once on resume", async () => {
+    const hq2Home = makeTempHome("hq2-r3-preprompt-");
+    const { team, fable, neon } = makeTrio();
+    const convId = teamConversationId(team.id);
+    const owner: AgentSession = {
+      ...fable,
+      id: "s-r3a-owner",
+      name: "fable",
+      boardProfile: "fable",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "completed",
+    };
+    const cover: AgentSession = {
+      ...neon,
+      id: "s-r3a-cover",
+      name: "neon",
+      boardProfile: "neon",
+      runtimeMode: "protocol",
+      desiredState: "stopped",
+      status: "stopped",
+    };
+    seedState(hq2Home, { teams: [team], sessions: [owner, cover] });
+
+    const { daemon } = createTestDaemon(hq2Home);
+    (daemon as unknown as { hasCustomProtocolSpawner: boolean }).hasCustomProtocolSpawner = true;
+    const daemonInternal = daemon as unknown as {
+      state: Hq2DaemonState;
+      protocolManager: {
+        sendMessage: (
+          session: AgentSession,
+          prompt: string,
+          opts?: { onBeforePromptWrite?: () => void; source?: { label?: string } },
+        ) => Promise<{ queued: boolean; steered: boolean; accepted: boolean; dispatchOutcome: string }>;
+        hooks: {
+          onStatusChange?: (sessionId: string, status: AgentSession["status"], detail?: string) => void;
+        };
+      };
+    };
+
+    let shouldFailPreWrite = true;
+    const deliveredPrompts: Array<{ sessionId: string; prompt: string }> = [];
+    daemonInternal.protocolManager.sendMessage = async (session, prompt, opts) => {
+      if (shouldFailPreWrite) {
+        shouldFailPreWrite = false;
+        // Crash BEFORE prompt write (`onBeforePromptWrite` is NOT called!)
+        daemonInternal.protocolManager.hooks.onStatusChange?.(session.id, "crashed", "spawn failed pre-write");
+        return { queued: false, steered: false, accepted: false, dispatchOutcome: "pre_prompt_failed" };
+      }
+      opts?.onBeforePromptWrite?.();
+      deliveredPrompts.push({ sessionId: session.id, prompt });
+      return { queued: false, steered: false, accepted: true, dispatchOutcome: "accepted" };
+    };
+
+    const post = await daemon.sendLocalConversationPost({
+      conversationId: convId,
+      text: "Deliver this original prompt on retry",
+    });
+
+    // Pre-write failure: NO InterruptedTurnRecord; original message stays held in unassignedRoleQueue!
+    expect(post.held).toBe(true);
+    expect(daemon.getSnapshot().interruptedTurns ?? []).toHaveLength(0);
+    expect(daemonInternal.state.unassignedRoleQueue?.[convId]?.some((h) => h.sourceMessageId === post.message.id)).toBe(
+      true,
+    );
+
+    // Resume owner -> original prompt is automatically delivered ONCE!
+    await daemon.startSession(owner.id);
+    expect(deliveredPrompts).toHaveLength(1);
+    expect(deliveredPrompts[0]!.prompt).toContain("Deliver this original prompt on retry");
+    expect(deliveredPrompts[0]!.prompt).not.toContain("[hq2 mid-turn crash recovery handoff]");
+    expect(daemonInternal.state.unassignedRoleQueue?.[convId] ?? []).toHaveLength(0);
   });
 });

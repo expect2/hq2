@@ -109,6 +109,7 @@ import {
   findArtifactForMessage,
   busyDeliveryText,
   formatDaemonBuildMismatchBanner,
+  isDaemonBuildMismatch,
   formatDeliveryStatusToast,
   formatHumanStatus,
   navTargetToConversationId,
@@ -8047,9 +8048,8 @@ export function WorkspaceApp({
 
   // Never let background composers capture keystrokes while Ctrl+K palette or any modal dialog is open!
   const overlayOpen = Boolean(paletteOpen || legacyModal || dialog);
-  // Detect build mismatch between this TUI client and the running background daemon (review 640)
-  const daemonBuildMismatch =
-    clientBuildId !== "dev" && snapshot.daemonBuildId !== clientBuildId;
+  // Detect build mismatch between this TUI client and the running background daemon (review 640 / R12)
+  const daemonBuildMismatch = isDaemonBuildMismatch(clientBuildId, snapshot.daemonBuildId);
   const bodyHeight = Math.max(10, rows - 1 - (daemonBuildMismatch ? 1 : 0));
 
   const helperSessionTeam =
@@ -8458,9 +8458,11 @@ export function WorkspaceApp({
                   ? `${activePointPersonDetails.effective.name} answers · covering for ${activePointPersonDetails.designated.name}`
                   : activePointPersonDetails?.waitingForPointPerson
                     ? "Waiting for a point person · message saved"
-                    : activePointPerson
-                      ? `${activePointPerson.name} answers first`
-                      : "",
+                    : activePointPersonDetails?.allStopped
+                      ? "All agents stopped"
+                      : activePointPerson
+                        ? `${activePointPerson.name} answers first`
+                        : "",
               ]
                 .filter(Boolean)
                 .join(" · ")}
@@ -8600,8 +8602,17 @@ export function WorkspaceApp({
                 const heldInConv = (snapshot.heldRoleMessages ?? []).filter(
                   (h) => h.conversationId === activeConvId,
                 );
-                if (heldInConv.length === 0 || !activePointPersonDetails?.waitingForPointPerson) {
+                if (
+                  heldInConv.length === 0 ||
+                  (!activePointPersonDetails?.waitingForPointPerson &&
+                    !activePointPersonDetails?.allStopped)
+                ) {
                   return undefined;
+                }
+                if (activePointPersonDetails?.allStopped) {
+                  return heldInConv.length === 1
+                    ? "No agent is running — message saved; start an agent to deliver."
+                    : `No agent is running — ${heldInConv.length} messages saved; start an agent to deliver.`;
                 }
                 return heldInConv.length === 1
                   ? "Undelivered: no available agent received your message (all teammates are unavailable or crashed). Message saved."

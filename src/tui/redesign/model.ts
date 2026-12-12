@@ -372,6 +372,7 @@ export type ActivityItemKind =
   | "notify_auth"
   | "work_cleanup"
   | "session_error"
+  | "interrupted_turn"
   | "undelivered_message"
   | "pending_upgrade"
   | "chatter_hold"
@@ -407,6 +408,7 @@ export interface ActivityItem {
   /** Target to jump to when selected. */
   target: WorkspaceNavTarget;
   threadId?: string;
+  sourceMessageId?: string;
   sessionId?: string;
   interaction?: PendingInteraction;
   notificationAuth?: PendingNotificationAuthRequest;
@@ -431,17 +433,25 @@ export function stripInlineMarkdown(text: string): string {
     .trim();
 }
 
-function parseBuildIdTimestamp(buildId: string | undefined): number | null {
-  if (!buildId) return null;
-  const match = /-(\d+)$/.exec(buildId.trim());
-  if (!match) return null;
-  const n = Number(match[1]);
-  return Number.isFinite(n) ? n : null;
+/**
+ * Returns true when a built (non-"dev") TUI client's build ID disagrees with the running daemon's
+ * build ID. Compares equality only (never parses or orders timestamps); a missing/empty
+ * `daemonBuildId` counts as unknown and therefore mismatched.
+ */
+export function isDaemonBuildMismatch(
+  clientBuildId: string,
+  daemonBuildId?: string | null,
+): boolean {
+  const client = clientBuildId.trim();
+  if (!client || client === "dev") return false;
+  const daemon = typeof daemonBuildId === "string" ? daemonBuildId.trim() : "";
+  if (!daemon) return true;
+  return daemon !== client;
 }
 
 /**
  * Formats the top mismatch banner when the TUI client build differs from the running daemon build.
- * Never instructs `kill <pid>` (which could terminate a freshly upgraded managed daemon).
+ * Compares equality only (never orders build timestamps and never instructs `kill <pid>`).
  */
 export function formatDaemonBuildMismatchBanner(params: {
   daemonPid: number;
@@ -449,31 +459,10 @@ export function formatDaemonBuildMismatchBanner(params: {
   clientBuildId: string;
   previewMode?: boolean;
 }): string {
-  const { daemonPid, daemonBuildId, clientBuildId, previewMode } = params;
-  const daemonTs = parseBuildIdTimestamp(daemonBuildId);
-  const clientTs = parseBuildIdTimestamp(clientBuildId);
-  const isOlder =
-    !daemonBuildId ||
-    (daemonTs !== null && clientTs !== null && daemonTs < clientTs);
-  const isNewer =
-    Boolean(daemonBuildId) &&
-    daemonTs !== null &&
-    clientTs !== null &&
-    daemonTs > clientTs;
-
-  if (isNewer) {
-    return previewMode
-      ? `▲ Preview daemon updated (pid ${daemonPid}) — /quit and relaunch hq2`
-      : `▲ Daemon updated (pid ${daemonPid}) — /quit and relaunch hq2`;
-  }
-  if (isOlder) {
-    return previewMode
-      ? `▲ Older preview daemon (pid ${daemonPid}) — /quit, run hq2 restart, relaunch`
-      : `▲ Older daemon (pid ${daemonPid}) — /quit, run hq2 restart, relaunch`;
-  }
+  const { daemonPid, previewMode } = params;
   return previewMode
-    ? `▲ Preview daemon build changed (pid ${daemonPid}) — /quit and relaunch hq2`
-    : `▲ Daemon build changed (pid ${daemonPid}) — /quit and relaunch hq2`;
+    ? `▲ This window and the preview service are different builds (pid ${daemonPid}). If you just upgraded, run hq2 restart when agents are idle, then relaunch.`
+    : `▲ This window and the background service are different builds (pid ${daemonPid}). If you just upgraded, run hq2 restart when agents are idle, then relaunch.`;
 }
 
 export function formatHumanStatus(status: string | undefined): string {
@@ -858,6 +847,43 @@ export function buildActivityItems(options: {
     });
   }
 
+  // 3b-ii. Interrupted mid-turn crash recovery items (R3)
+  for (const rec of snapshot.interruptedTurns ?? []) {
+    if (rec.resolvedAt) continue;
+    const convId = rec.conversationId;
+    const team = convId.startsWith("team:")
+      ? teamsById.get(convId.slice("team:".length))
+      : undefined;
+    const group = convId.startsWith("group:")
+      ? ws.groups.find((g) => g.id === convId.slice("group:".length))
+      : undefined;
+    const target: WorkspaceNavTarget = team
+      ? { kind: "team", teamId: team.id }
+      : group
+        ? { kind: "group", groupId: group.id }
+        : convId.startsWith("standalone:")
+          ? { kind: "standalone", sessionId: convId.slice("standalone:".length) }
+          : { kind: "standalone", sessionId: rec.originalSessionId };
+    const placeLabel = team ? `#${team.name}` : group ? `#${group.name}` : rec.channel;
+    const title = `${rec.originalSessionName} crashed mid-turn — resume an agent to inspect work and continue`;
+    awaiting.push({
+      id: `interrupted-turn:${rec.id}`,
+      group: "awaiting",
+      kind: "interrupted_turn",
+      title,
+      detail: rec.summary,
+      requestText: rec.summary ? `${title} (${rec.summary})` : title,
+      authorLabel: rec.originalSessionName,
+      placeLabel,
+      createdAt: rec.crashedAt,
+      unread: true,
+      target,
+      threadId: rec.threadId,
+      sourceMessageId: rec.sourceMessageId,
+      sessionId: rec.originalSessionId,
+    });
+  }
+
   // 3c. Undelivered role-addressed messages when no agent is available in a conversation (N3b)
   for (const held of snapshot.heldRoleMessages ?? []) {
     const convId = held.conversationId;
@@ -896,14 +922,14 @@ export function buildActivityItems(options: {
       pending.serviceConfigChanged && pending.buildId === snapshot.daemonBuildId
         ? "hq2 service configuration changed; restart when agents are idle"
         : `hq2 was upgraded to ${pending.buildId}; restart when agents are idle`;
-    const detail = "Run `hq2 restart` when agents are idle (or rerun `install.sh --force-restart`).";
+    const detail = "Run hq2 restart when agents are idle (or install.sh --force-restart).";
     awaiting.push({
       id: "pending-upgrade",
       group: "awaiting",
       kind: "pending_upgrade",
       title,
       detail,
-      requestText: `${title}. ${detail}`,
+      requestText: title,
       authorLabel: "hq2",
       placeLabel: "hq2",
       createdAt: pending.installedAt,
@@ -1489,6 +1515,15 @@ export function resolveComposerAudience(options: {
     return { label: resolved.ambiguity, compactLabel: resolved.ambiguity, ambiguity: resolved.ambiguity, guestInvites: [], tone: "warn" };
   }
   if (resolved.mode === "waiting_point_person") {
+    if (resolved.allStopped) {
+      return {
+        label: `${basePrefix} · No agent running · message will be saved`,
+        mediumLabel: "No agent running · message will be saved",
+        compactLabel: "No agent running · saved on send",
+        guestInvites: [],
+        tone: "warn",
+      };
+    }
     return {
       label: `${basePrefix} · Waiting for a point person · message saved`,
       mediumLabel: "Waiting for a point person · message saved",

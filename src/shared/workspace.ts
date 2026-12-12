@@ -373,6 +373,8 @@ export interface ResolvedPointPerson {
   fallbackReason?: PointPersonUnavailableReason;
   /** True when at least one participant is running, yet every running participant is currently unavailable. */
   waitingForPointPerson: boolean;
+  /** True when the conversation has participants, and every participant is explicitly stopped. */
+  allStopped?: boolean;
 }
 
 /**
@@ -464,6 +466,7 @@ export function resolveConversationPointPersonDetails(options: {
       designated,
       isFallback: false,
       waitingForPointPerson: false,
+      allStopped: true,
     };
   }
 
@@ -768,6 +771,8 @@ export interface HumanMessageRecipientResult {
   recipients: AgentSession[];
   /** True when all running members of a team/group are temporarily unavailable and the message is held. */
   waitingForPointPerson?: boolean;
+  /** True when all members of a team/group are explicitly stopped and the message is saved/held until one starts. */
+  allStopped?: boolean;
   /** Detailed point-person resolution when routing a team/group role-addressed message. */
   pointPerson?: ResolvedPointPerson;
   /** Explicitly addressed sessions that are currently stopped/unavailable (never redirected!). */
@@ -978,6 +983,19 @@ export function resolveHumanMessageRecipients(
         recipients: [],
         waitingForPointPerson: true,
         stoppedTargets: [],
+        queuedTargets: [],
+        guestInvites: [],
+        reinvitedGuestProfiles: [],
+        pointPerson: details,
+      };
+    }
+    if (details.allStopped) {
+      return {
+        mode: "waiting_point_person",
+        recipients: [],
+        waitingForPointPerson: true,
+        allStopped: true,
+        stoppedTargets: details.designated ? [details.designated] : [],
         queuedTargets: [],
         guestInvites: [],
         reinvitedGuestProfiles: [],

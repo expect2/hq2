@@ -17,9 +17,22 @@ set -euo pipefail
 HQ2_HOME="${HQ2_HOME:-$HOME/.hq2}"
 INSTALL_DIR="$HQ2_HOME/app"
 BIN_DIR="${HQ2_BIN_DIR:-$HOME/.local/bin}"
+HQ2_REPO_URL_EXPLICIT=0
+if [ -n "${HQ2_REPO_URL:-}" ]; then
+  HQ2_REPO_URL_EXPLICIT=1
+fi
 REPO_URL="${HQ2_REPO_URL:-https://github.com/expect2/hq2.git}"
 HQ2_REF="${HQ2_REF:-}"
 FORCE_RESTART="${HQ2_FORCE_RESTART:-0}"
+OVERRIDE_REMOTE_NAME=""
+
+cleanup_override_remote() {
+  if [ -n "$OVERRIDE_REMOTE_NAME" ] && [ -d "$INSTALL_DIR/.git" ]; then
+    git -C "$INSTALL_DIR" remote remove "$OVERRIDE_REMOTE_NAME" >/dev/null 2>&1 || true
+    OVERRIDE_REMOTE_NAME=""
+  fi
+}
+trap cleanup_override_remote EXIT
 
 for arg in "$@"; do
   case "$arg" in
@@ -160,34 +173,100 @@ if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/package.json" ] && [ -f "$SCRIPT_DI
 else
   say "Cloning/updating hq2 into $INSTALL_DIR"
   if [ -d "$INSTALL_DIR/.git" ]; then
+    ORIGIN_URL="$(git -C "$INSTALL_DIR" remote get-url origin 2>/dev/null || true)"
+    USE_OVERRIDE_REMOTE=0
+    TARGET_REMOTE="origin"
+    QUERY_REPO_URL="${ORIGIN_URL:-$REPO_URL}"
+    if [ "$HQ2_REPO_URL_EXPLICIT" -eq 1 ] && [ "$REPO_URL" != "$ORIGIN_URL" ]; then
+      USE_OVERRIDE_REMOTE=1
+      TARGET_REMOTE="hq2-override"
+      QUERY_REPO_URL="$REPO_URL"
+      git -C "$INSTALL_DIR" remote remove "$TARGET_REMOTE" >/dev/null 2>&1 || true
+      OVERRIDE_REMOTE_NAME="$TARGET_REMOTE"
+      git -C "$INSTALL_DIR" remote add "$TARGET_REMOTE" "$REPO_URL"
+    fi
+
     if [ -n "$HQ2_REF" ]; then
       say "Updating $INSTALL_DIR to ref: $HQ2_REF"
-      if git -C "$INSTALL_DIR" fetch --tags origin "+refs/heads/$HQ2_REF:refs/remotes/origin/$HQ2_REF" 2>/dev/null; then
-        git -C "$INSTALL_DIR" checkout -B "$HQ2_REF" "refs/remotes/origin/$HQ2_REF"
-      elif git -C "$INSTALL_DIR" fetch origin "+refs/tags/$HQ2_REF:refs/tags/$HQ2_REF" 2>/dev/null \
-        && git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/tags/$HQ2_REF"; then
-        git -C "$INSTALL_DIR" checkout --detach "refs/tags/$HQ2_REF"
-      elif printf "%s" "$HQ2_REF" | grep -Eq '^[0-9a-fA-F]{7,40}$'; then
-        git -C "$INSTALL_DIR" fetch --depth 1 origin "$HQ2_REF" 2>/dev/null || true
-        if ! git -C "$INSTALL_DIR" rev-parse --verify --quiet "${HQ2_REF}^{commit}" >/dev/null; then
-          if [ -f "$INSTALL_DIR/.git/shallow" ]; then
-            git -C "$INSTALL_DIR" fetch --prune --unshallow --tags origin "+refs/heads/*:refs/remotes/origin/*" 2>/dev/null \
-              || git -C "$INSTALL_DIR" fetch --prune --unshallow --tags origin 2>/dev/null \
-              || true
+      if [ "$USE_OVERRIDE_REMOTE" -eq 1 ]; then
+        if git -C "$INSTALL_DIR" fetch --no-tags "$TARGET_REMOTE" "+refs/heads/$HQ2_REF:refs/remotes/$TARGET_REMOTE/$HQ2_REF" 2>/dev/null; then
+          git -C "$INSTALL_DIR" checkout --detach "refs/remotes/$TARGET_REMOTE/$HQ2_REF"
+        elif git -C "$INSTALL_DIR" fetch --no-tags "$TARGET_REMOTE" "+refs/tags/$HQ2_REF:refs/remotes/$TARGET_REMOTE/tags/$HQ2_REF" 2>/dev/null \
+          && git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/remotes/$TARGET_REMOTE/tags/$HQ2_REF"; then
+          git -C "$INSTALL_DIR" checkout --detach "refs/remotes/$TARGET_REMOTE/tags/$HQ2_REF"
+        elif printf "%s" "$HQ2_REF" | grep -Eq '^[0-9a-fA-F]{7,40}$'; then
+          if git -C "$INSTALL_DIR" fetch --no-tags --depth 1 "$TARGET_REMOTE" "$HQ2_REF" 2>/dev/null \
+            && git -C "$INSTALL_DIR" rev-parse --verify --quiet "FETCH_HEAD^{commit}" >/dev/null; then
+            git -C "$INSTALL_DIR" checkout --detach "FETCH_HEAD^{commit}"
           else
-            git -C "$INSTALL_DIR" fetch --prune --tags origin "+refs/heads/*:refs/remotes/origin/*" 2>/dev/null \
-              || git -C "$INSTALL_DIR" fetch --prune --tags origin 2>/dev/null \
-              || true
+            git -C "$INSTALL_DIR" fetch --no-tags "$TARGET_REMOTE" "+refs/heads/*:refs/remotes/$TARGET_REMOTE/*" "+refs/tags/*:refs/remotes/$TARGET_REMOTE/tags/*" 2>/dev/null || true
+            OVERRIDE_COMMIT_FOUND=0
+            if git -C "$INSTALL_DIR" rev-parse --verify --quiet "${HQ2_REF}^{commit}" >/dev/null; then
+              TARGET_COMMIT="$(git -C "$INSTALL_DIR" rev-parse --verify "${HQ2_REF}^{commit}")"
+              while IFS= read -r override_ref; do
+                [ -n "$override_ref" ] || continue
+                if git -C "$INSTALL_DIR" merge-base --is-ancestor "$TARGET_COMMIT" "$override_ref" 2>/dev/null; then
+                  OVERRIDE_COMMIT_FOUND=1
+                  break
+                fi
+              done < <(git -C "$INSTALL_DIR" for-each-ref --format='%(refname)' "refs/remotes/$TARGET_REMOTE")
+            fi
+            if [ "$OVERRIDE_COMMIT_FOUND" -eq 1 ]; then
+              git -C "$INSTALL_DIR" checkout --detach "${HQ2_REF}^{commit}"
+            else
+              die "Commit '$HQ2_REF' not found in $QUERY_REPO_URL. Existing checkout in $INSTALL_DIR was left unchanged."
+            fi
           fi
-        fi
-        if git -C "$INSTALL_DIR" rev-parse --verify --quiet "${HQ2_REF}^{commit}" >/dev/null; then
-          git -C "$INSTALL_DIR" checkout --detach "${HQ2_REF}^{commit}"
         else
-          die "Commit '$HQ2_REF' not found in $REPO_URL. Existing checkout in $INSTALL_DIR was left unchanged."
+          die "Ref '$HQ2_REF' not found on remote $QUERY_REPO_URL (no matching branch or tag). Existing checkout in $INSTALL_DIR was left unchanged."
         fi
       else
-        git -C "$INSTALL_DIR" remote prune origin >/dev/null 2>&1 || true
-        die "Ref '$HQ2_REF' not found on remote $REPO_URL (no matching branch or tag). Existing checkout in $INSTALL_DIR was left unchanged."
+        if git -C "$INSTALL_DIR" fetch --tags origin "+refs/heads/$HQ2_REF:refs/remotes/origin/$HQ2_REF" 2>/dev/null; then
+          git -C "$INSTALL_DIR" checkout -B "$HQ2_REF" "refs/remotes/origin/$HQ2_REF"
+        elif git -C "$INSTALL_DIR" fetch origin "+refs/tags/$HQ2_REF:refs/tags/$HQ2_REF" 2>/dev/null \
+          && git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/tags/$HQ2_REF"; then
+          git -C "$INSTALL_DIR" checkout --detach "refs/tags/$HQ2_REF"
+        elif printf "%s" "$HQ2_REF" | grep -Eq '^[0-9a-fA-F]{7,40}$'; then
+          git -C "$INSTALL_DIR" fetch --depth 1 origin "$HQ2_REF" 2>/dev/null || true
+          if ! git -C "$INSTALL_DIR" rev-parse --verify --quiet "${HQ2_REF}^{commit}" >/dev/null; then
+            if [ -f "$INSTALL_DIR/.git/shallow" ]; then
+              git -C "$INSTALL_DIR" fetch --prune --unshallow --tags origin "+refs/heads/*:refs/remotes/origin/*" 2>/dev/null \
+                || git -C "$INSTALL_DIR" fetch --prune --unshallow --tags origin 2>/dev/null \
+                || true
+            else
+              git -C "$INSTALL_DIR" fetch --prune --tags origin "+refs/heads/*:refs/remotes/origin/*" 2>/dev/null \
+                || git -C "$INSTALL_DIR" fetch --prune --tags origin 2>/dev/null \
+                || true
+            fi
+          fi
+          if git -C "$INSTALL_DIR" rev-parse --verify --quiet "${HQ2_REF}^{commit}" >/dev/null; then
+            git -C "$INSTALL_DIR" checkout --detach "${HQ2_REF}^{commit}"
+          else
+            die "Commit '$HQ2_REF' not found in $QUERY_REPO_URL. Existing checkout in $INSTALL_DIR was left unchanged."
+          fi
+        else
+          git -C "$INSTALL_DIR" remote prune origin >/dev/null 2>&1 || true
+          die "Ref '$HQ2_REF' not found on remote $QUERY_REPO_URL (no matching branch or tag). Existing checkout in $INSTALL_DIR was left unchanged."
+        fi
+      fi
+    elif [ "$USE_OVERRIDE_REMOTE" -eq 1 ]; then
+      say "Updating $INSTALL_DIR from override remote: $QUERY_REPO_URL"
+      git -C "$INSTALL_DIR" fetch --no-tags "$TARGET_REMOTE" "+refs/heads/*:refs/remotes/$TARGET_REMOTE/*"
+      DEFAULT_BRANCH="$(git -C "$INSTALL_DIR" ls-remote --symref "$TARGET_REMOTE" HEAD 2>/dev/null | awk '/^ref: refs\/heads\// { sub("^ref: refs/heads/", "", $2); print $2; exit }' || true)"
+      if [ -z "$DEFAULT_BRANCH" ]; then
+        if git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/remotes/$TARGET_REMOTE/main"; then
+          DEFAULT_BRANCH="main"
+        elif git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/remotes/$TARGET_REMOTE/master"; then
+          DEFAULT_BRANCH="master"
+        fi
+      fi
+      if [ -n "$DEFAULT_BRANCH" ] && git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/remotes/$TARGET_REMOTE/$DEFAULT_BRANCH"; then
+        git -C "$INSTALL_DIR" checkout --detach "refs/remotes/$TARGET_REMOTE/$DEFAULT_BRANCH"
+      elif git -C "$INSTALL_DIR" fetch --no-tags --depth 1 "$TARGET_REMOTE" HEAD 2>/dev/null \
+        && git -C "$INSTALL_DIR" rev-parse --verify --quiet "FETCH_HEAD^{commit}" >/dev/null; then
+        git -C "$INSTALL_DIR" checkout --detach "FETCH_HEAD^{commit}"
+      else
+        die "Unable to determine default branch for $QUERY_REPO_URL. Existing checkout in $INSTALL_DIR was left unchanged."
       fi
     else
       CURRENT_BRANCH="$(git -C "$INSTALL_DIR" symbolic-ref --short -q HEAD || true)"
@@ -213,6 +292,8 @@ else
         git -C "$INSTALL_DIR" checkout -B "$DEFAULT_BRANCH" "refs/remotes/origin/$DEFAULT_BRANCH"
       fi
     fi
+
+    cleanup_override_remote
   else
     rm -rf "$INSTALL_DIR"
     if [ -n "$HQ2_REF" ]; then

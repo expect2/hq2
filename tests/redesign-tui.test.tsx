@@ -14,8 +14,12 @@ import type {
   DaemonSnapshot,
   PendingInteraction,
   SessionTranscriptSnapshot,
+  Team,
 } from "../src/shared/protocol.js";
-import { createEmptyWorkspaceState } from "../src/shared/workspace.js";
+import {
+  createEmptyWorkspaceState,
+  type LocalConversationMessage,
+} from "../src/shared/workspace.js";
 import { buildThreadSummaries } from "../src/daemon/board-router.js";
 import {
   buildActivityItems,
@@ -1994,9 +1998,9 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     try {
       await tui.settle();
       const initial = tui.lastFrame();
-      // 1. Mismatch banner fits completely at 80 cols, targets exact daemonPid, and NEVER instructs `kill <pid>` (review 644, R5)
-      expect(initial).toContain("Older preview daemon (pid 4242)");
-      expect(initial).toContain("hq2 restart, relaunch");
+      // 1. Mismatch banner targets exact daemonPid, uses R12 neutral equality-only wording, and NEVER instructs `kill <pid>` (review 644, R5, R12)
+      expect(initial).toContain("This window and the preview service are different builds (pid 4242)");
+      expect(initial).not.toContain("Older preview daemon");
       expect(initial).not.toContain("kill 4242");
       expect(initial).not.toContain("~/.hq2-preview");
       // 2. Empty welcome screen shows the retrofuture hq2 branding (wordmark + 80-col compact trail badge) & neutral controls (reviews 654, 655, 666)
@@ -2082,7 +2086,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       tuiSlash.unmount();
     }
 
-    // 5b. R5: daemon build mismatch banner distinguishes newer/updated vs changed vs older daemon and NEVER tells the user to `kill <pid>`
+    // 5b. R12 (+R5): daemon build mismatch banner compares equality ONLY (never orders timestamps, never instructs `kill <pid>`)
     const newerSnap = makeSnapshot({
       daemonPid: 5150,
       daemonBuildId: "bbb2222-2000",
@@ -2096,41 +2100,53 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
         cwd="/repo"
         clientBuildId="aaa1111-1000"
       />,
-      { columns: 90, rows: 24 },
+      { columns: 160, rows: 24 },
     );
     try {
       await tuiNewer.settle();
       const frame = tuiNewer.lastFrame();
-      expect(frame).toContain("Daemon updated (pid 5150) — /quit and relaunch hq2");
+      expect(frame).toContain(
+        "▲ This window and the background service are different builds (pid 5150). If you just upgraded, run hq2 restart when agents are idle, then relaunch.",
+      );
       expect(frame).not.toContain("Older daemon");
+      expect(frame).not.toContain("Daemon updated");
       expect(frame).not.toContain("kill 5150");
     } finally {
       tuiNewer.unmount();
     }
 
-    const dirtySnap = makeSnapshot({
+    const missingBuildSnap = makeSnapshot({
       daemonPid: 6160,
-      daemonBuildId: "bbb2222-dirty-deadbeef",
+      daemonBuildId: undefined,
       teams: [],
       sessions: [],
     });
-    const tuiDirty = await renderTui(
+    const { backend: missingBackend } = makeBackend(missingBuildSnap);
+    const tuiMissing = await renderTui(
       <WorkspaceApp
-        initialSnapshot={dirtySnap}
-        backend={makeBackend(dirtySnap).backend}
+        initialSnapshot={missingBuildSnap}
+        backend={missingBackend}
         cwd="/repo"
         clientBuildId="aaa1111-1000"
       />,
-      { columns: 90, rows: 24 },
+      { columns: 160, rows: 24 },
     );
     try {
-      await tuiDirty.settle();
-      const frame = tuiDirty.lastFrame();
-      expect(frame).toContain("Daemon build changed (pid 6160) — /quit and relaunch hq2");
-      expect(frame).not.toContain("Older daemon");
+      await tuiMissing.settle();
+      const frame = tuiMissing.lastFrame();
+      expect(frame).toContain(
+        "▲ This window and the background service are different builds (pid 6160). If you just upgraded, run hq2 restart when agents are idle, then relaunch.",
+      );
       expect(frame).not.toContain("kill 6160");
+      // Once snapshot reports matching buildId, banner hides immediately
+      missingBackend.emit({
+        type: "snapshot",
+        snapshot: { ...missingBuildSnap, daemonBuildId: "aaa1111-1000" },
+      });
+      await tuiMissing.settle();
+      expect(tuiMissing.lastFrame()).not.toContain("different builds");
     } finally {
-      tuiDirty.unmount();
+      tuiMissing.unmount();
     }
 
     // 6. Ctrl+K registers Remove group & Interrupt; standalone /watch opens Watching WITHOUT attachSession (review 646)
@@ -5947,6 +5963,177 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(postBoardMessage).toHaveBeenCalledWith(teamB.boardChannel, "LATERDRAFT");
     } finally {
       await decTui.unmount();
+    }
+  });
+
+  it("R14: pressing Enter with all team agents explicitly stopped confirms save only after persistence, keeps agents stopped, survives reopen, and preserves draft on failure", async () => {
+    const team: Team = {
+      id: "t_stopped_r14",
+      name: "ops",
+      boardChannel: "hq/ops",
+      cwd: "/repo",
+      createdAt: "2026-12-12T10:00:00Z",
+    };
+    const stoppedA = makeAgent("s_stop_a", "alpha", {
+      teamId: team.id,
+      desiredState: "stopped",
+      status: "stopped",
+    });
+    const stoppedB = makeAgent("s_stop_b", "beta", {
+      teamId: team.id,
+      desiredState: "stopped",
+      status: "stopped",
+    });
+    const convId = `team:${team.id}`;
+    const snap = makeSnapshot({
+      boardConfigured: false,
+      teams: [team],
+      sessions: [stoppedA, stoppedB],
+      workspace: {
+        ...createEmptyWorkspaceState(),
+        lastConversationId: convId,
+      },
+    });
+
+    const startSessionSpy = vi.fn(async () => {});
+    let resolveSave!: (val: unknown) => void;
+    let rejectSave!: (err: Error) => void;
+    let attempt = 0;
+    const persistedMessages: LocalConversationMessage[] = [];
+    const sendLocalConversationPost = vi.fn(
+      (params: { conversationId: string; text: string }) =>
+        new Promise<unknown>((resolve, reject) => {
+          attempt += 1;
+          if (attempt === 1) {
+            resolveSave = resolve;
+          } else {
+            rejectSave = reject;
+          }
+          void params;
+        }),
+    );
+
+    const { backend } = makeBackend(snap, {
+      sendLocalConversationPost: sendLocalConversationPost as never,
+      getLocalMessages: async () => [...persistedMessages],
+      startSession: startSessionSpy,
+    });
+
+    const tui = await renderTui(
+      <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+      { columns: 140, rows: 32 },
+    );
+    try {
+      await tui.settle();
+      // Before pressing Enter, composer does NOT falsely claim "message saved"
+      expect(tui.lastFrame()).toContain("No agent running · message will be saved");
+      expect(tui.lastFrame()).not.toContain("No agent is running — message saved");
+
+      // Type message and press Enter
+      await keys(tui, "Save while all stopped", "\r");
+      await tui.settle();
+      expect(sendLocalConversationPost).toHaveBeenCalledTimes(1);
+      // While persistence RPC is still in-flight, NEVER show the "message saved" toast yet!
+      expect(tui.lastFrame()).not.toContain("No agent is running — message saved");
+      expect(startSessionSpy).not.toHaveBeenCalled();
+
+      // Confirm daemon persisted both workspace message and heldRoleMessages
+      const savedMsg: LocalConversationMessage = {
+        id: "local_r14_1",
+        channel: team.boardChannel,
+        text: "Save while all stopped",
+        createdAt: "2026-12-12T10:01:00Z",
+        by: { name: "you" },
+        localOnly: true,
+        roleDelivery: { conversationId: convId, channel: team.boardChannel },
+      };
+      persistedMessages.push(savedMsg);
+      const undeliveredReason =
+        "No agent is running — message saved; start one with `hq2 start alpha` (or `hq2 team start ops`).";
+      const updatedSnap: DaemonSnapshot = {
+        ...snap,
+        heldRoleMessages: [
+          {
+            id: "held_r14_1",
+            conversationId: convId,
+            channel: team.boardChannel,
+            threadId: savedMsg.id,
+            sourceMessageId: savedMsg.id,
+            author: "you",
+            summary: savedMsg.text,
+            text: savedMsg.text,
+            createdAt: savedMsg.createdAt,
+            receivedAt: savedMsg.createdAt,
+            isHuman: true,
+          },
+        ],
+        workspace: {
+          ...snap.workspace!,
+          localConversations: {
+            [convId]: {
+              conversationId: convId,
+              messages: [...persistedMessages],
+              updatedAt: savedMsg.createdAt,
+            },
+          },
+        },
+      };
+      backend.emit({ type: "snapshot", snapshot: updatedSnap });
+      resolveSave({
+        message: {
+          ...savedMsg,
+          hq2Delivery: {
+            deliveredSessionIds: [],
+            steeredSessionIds: [],
+            queuedSessionIds: [],
+            held: true,
+            undeliveredReason,
+          },
+        },
+        deliveredSessionIds: [],
+        steeredSessionIds: [],
+        queuedSessionIds: [],
+        stoppedTargetNames: ["alpha"],
+        held: true,
+        undeliveredReason,
+      });
+      await tui.settle();
+
+      // Saved toast appears ONLY after persistence confirmed; agents stayed stopped!
+      expect(tui.lastFrame()).toContain("No agent is running — message saved");
+      expect(startSessionSpy).not.toHaveBeenCalled();
+
+      // Failed persistence MUST preserve composer text and show error (never "saved")!
+      await keys(tui, "Must keep on failure", "\r");
+      await tui.settle();
+      expect(sendLocalConversationPost).toHaveBeenCalledTimes(2);
+      rejectSave(new Error("Disk full saving workspace.json"));
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("Disk full saving workspace.json");
+      expect(tui.lastFrame()).toContain("Must keep on failure");
+
+      // Reopening the TUI shows both the saved message in the team AND the undelivered_message Activity item!
+      const reopenedSnap: DaemonSnapshot = {
+        ...updatedSnap,
+        workspace: { ...updatedSnap.workspace!, lastConversationId: "activity" },
+      };
+      const tuiReopened = await renderTui(
+        <WorkspaceApp
+          backend={makeBackend(reopenedSnap, { getLocalMessages: async () => [...persistedMessages] }).backend}
+          initialSnapshot={reopenedSnap}
+          cwd="/repo"
+        />,
+        { columns: 140, rows: 32 },
+      );
+      try {
+        await tuiReopened.settle();
+        expect(tuiReopened.lastFrame()).toContain("Save while all stopped");
+        expect(tuiReopened.lastFrame()).toContain("undelivered");
+      } finally {
+        await tuiReopened.unmount();
+      }
+    } finally {
+      await tui.unmount();
     }
   });
 });

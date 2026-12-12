@@ -17,12 +17,15 @@ import { PassThrough } from "node:stream";
 import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  enrichDiagnosticsWithBuildInfo,
   formatDaemonConnectFailureDiagnosis,
   handleDaemonRestart,
   handleTeam,
+  printDiagnosticsSummary,
   runCli,
   waitForSupervisedDaemonReady,
 } from "../src/cli/index.js";
+import { writePendingUpgradeNotice } from "../src/daemon/boot.js";
 import { BoardRouter } from "../src/daemon/board-router.js";
 import { Hq2Client } from "../src/daemon/client.js";
 import {
@@ -60,7 +63,12 @@ import {
 import { AddTeammateModal } from "../src/tui/modals/AddTeammateModal.js";
 import { NewTeamModal } from "../src/tui/modals/NewTeamModal.js";
 import { SettingsModal } from "../src/tui/modals/SettingsModal.js";
-import { buildActivityItems, formatDeliveryStatusToast } from "../src/tui/redesign/model.js";
+import {
+  buildActivityItems,
+  formatDaemonBuildMismatchBanner,
+  formatDeliveryStatusToast,
+  isDaemonBuildMismatch,
+} from "../src/tui/redesign/model.js";
 import {
   WorkspaceApp,
   type WorkspaceRedesignBackend,
@@ -2126,5 +2134,247 @@ describe("Onboarding Batch D (R3, R4, R6)", () => {
     expect(frame).toMatch(/coltrane\s+crashed/);
     expect(frame).not.toMatch(/monk\s+asks you/);
     expect(frame).not.toMatch(/coltrane\s+asks you/);
+  });
+
+  it("R12 & R15: build ID equality checks all orders/dirty/missing without timestamp ordering, and hq2 doctor prints both builds + mismatch hint", async () => {
+    // 1. Equality only: build-time vs commit-time timestamps, older vs newer, dirty IDs, missing daemonBuildId
+    expect(isDaemonBuildMismatch("aaa1111-1700009999", "bbb2222-1700000100")).toBe(true);
+    expect(isDaemonBuildMismatch("bbb2222-1700000100", "aaa1111-1700009999")).toBe(true);
+    expect(isDaemonBuildMismatch("aaa1111-1000", "bbb2222-dirty-deadbeef")).toBe(true);
+    expect(isDaemonBuildMismatch("aaa1111-1000", undefined)).toBe(true);
+    expect(isDaemonBuildMismatch("aaa1111-1000", "")).toBe(true);
+    expect(isDaemonBuildMismatch("aaa1111-1000", "aaa1111-1000")).toBe(false);
+    expect(isDaemonBuildMismatch("dev", "bbb2222-2000")).toBe(false);
+    expect(isDaemonBuildMismatch("dev", undefined)).toBe(false);
+
+    // 2. Neutral banner copy in all orders, preview vs normal, NEVER mentions kill or Older/updated
+    const cases = [
+      { daemonPid: 5150, daemonBuildId: "bbb2222-2000", clientBuildId: "aaa1111-1000", previewMode: false },
+      { daemonPid: 5150, daemonBuildId: "aaa1111-1000", clientBuildId: "bbb2222-2000", previewMode: false },
+      { daemonPid: 5150, daemonBuildId: "bbb2222-dirty-deadbeef", clientBuildId: "aaa1111-1000", previewMode: false },
+      { daemonPid: 5150, daemonBuildId: undefined, clientBuildId: "aaa1111-1000", previewMode: false },
+    ];
+    for (const c of cases) {
+      const banner = formatDaemonBuildMismatchBanner(c);
+      expect(banner).toBe(
+        "▲ This window and the background service are different builds (pid 5150). If you just upgraded, run hq2 restart when agents are idle, then relaunch.",
+      );
+      expect(banner).not.toMatch(/\bkill\b/i);
+      expect(banner).not.toContain("Older daemon");
+      expect(banner).not.toContain("Daemon updated");
+    }
+    expect(
+      formatDaemonBuildMismatchBanner({
+        daemonPid: 6160,
+        daemonBuildId: undefined,
+        clientBuildId: "aaa1111-1000",
+        previewMode: true,
+      }),
+    ).toBe(
+      "▲ This window and the preview service are different builds (pid 6160). If you just upgraded, run hq2 restart when agents are idle, then relaunch.",
+    );
+
+    // 3. R15: enrichDiagnosticsWithBuildInfo + printDiagnosticsSummary (mismatch, missing daemon build, matching)
+    const mismatched = enrichDiagnosticsWithBuildInfo(
+      { daemonPid: 9001, hostAlias: "local", daemonBuildId: "old-111" },
+      "new-222",
+    );
+    expect(mismatched.daemonBuildId).toBe("old-111");
+    expect(mismatched.cliBuildId).toBe("new-222");
+    expect(mismatched.buildMismatch).toBe(true);
+
+    const linesMismatch: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      linesMismatch.push(args.map(String).join(" "));
+    });
+    try {
+      printDiagnosticsSummary(mismatched);
+      expect(linesMismatch.join("\n")).toContain("Daemon build: old-111");
+      expect(linesMismatch.join("\n")).toContain("CLI build: new-222");
+      expect(linesMismatch.join("\n")).toContain(
+        "Build mismatch — if you just upgraded, run `hq2 restart` when agents are idle.",
+      );
+
+      linesMismatch.length = 0;
+      const missingDaemon = enrichDiagnosticsWithBuildInfo(
+        { daemonPid: 9002, hostAlias: "local" },
+        "new-222",
+      );
+      expect(missingDaemon.daemonBuildId).toBeNull();
+      expect(missingDaemon.cliBuildId).toBe("new-222");
+      expect(missingDaemon.buildMismatch).toBe(true);
+      printDiagnosticsSummary(missingDaemon);
+      expect(linesMismatch.join("\n")).toContain("Daemon build: unknown");
+      expect(linesMismatch.join("\n")).toContain("CLI build: new-222");
+      expect(linesMismatch.join("\n")).toContain("Build mismatch");
+
+      linesMismatch.length = 0;
+      const matching = enrichDiagnosticsWithBuildInfo(
+        { daemonPid: 9003, hostAlias: "local", daemonBuildId: "same-333" },
+        "same-333",
+      );
+      expect(matching.buildMismatch).toBe(false);
+      printDiagnosticsSummary(matching);
+      expect(linesMismatch.join("\n")).toContain("Daemon build: same-333");
+      expect(linesMismatch.join("\n")).toContain("CLI build: same-333");
+      expect(linesMismatch.join("\n")).not.toContain("Build mismatch");
+    } finally {
+      logSpy.mockRestore();
+    }
+
+    // 4. Live `hq2 doctor --json` against a real daemon exposes both daemonBuildId and cliBuildId
+    const hq2Home = makeTempDir("hq2-r15-doctor-");
+    const prevHome = process.env.HQ2_HOME;
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      buildId: "daemon-build-r15",
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+    });
+    cleanups.push(() => daemon.shutdown());
+    await daemon.start({ listenSocket: true });
+
+    const jsonLines: string[] = [];
+    const spy2 = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      jsonLines.push(args.map(String).join(" "));
+    });
+    try {
+      process.env.HQ2_HOME = hq2Home;
+      await runCli(["doctor", "--json"]);
+      const parsed = JSON.parse(jsonLines.join("\n")) as Record<string, unknown>;
+      expect(parsed.daemonBuildId).toBe("daemon-build-r15");
+      expect(typeof parsed.cliBuildId).toBe("string");
+      expect(typeof parsed.buildMismatch).toBe("boolean");
+    } finally {
+      spy2.mockRestore();
+      if (prevHome === undefined) delete process.env.HQ2_HOME;
+      else process.env.HQ2_HOME = prevHome;
+    }
+  });
+
+  it("R13: deduplicates pending_upgrade Activity copy and refreshes an open TUI snapshot live across daemon restart", async () => {
+    const hq2Home = makeTempDir("hq2-r13-restart-");
+    writePendingUpgradeNotice(hq2Home, {
+      buildId: "new-build-r13",
+      installedAt: "2026-12-12T10:00:00.000Z",
+      reason: "working_agents",
+      workingAgentsCount: 1,
+    });
+
+    const daemonA = new Hq2Daemon({
+      hq2Home,
+      buildId: "old-build-r13",
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+    });
+    cleanups.push(() => daemonA.shutdown());
+    await daemonA.start({ listenSocket: true });
+
+    const client = new Hq2Client({
+      hq2Home,
+      autoStart: false,
+      autoReconnect: true,
+      reconnectIntervalMs: 40,
+    });
+    cleanups.push(() => client.close());
+    await client.connect();
+    const initialSnap = await client.snapshot();
+
+    // Verify deduplicated pending_upgrade Activity item copy (requestText does NOT duplicate detail)
+    const beforeActivity = buildActivityItems({
+      snapshot: initialSnap,
+      threads: [],
+      transcriptsBySession: new Map(),
+    });
+    const upgradeItem = beforeActivity.awaiting.find((a) => a.kind === "pending_upgrade");
+    expect(upgradeItem).toBeDefined();
+    expect(upgradeItem!.title).toBe(
+      "hq2 was upgraded to new-build-r13; restart when agents are idle",
+    );
+    expect(upgradeItem!.requestText).toBe(upgradeItem!.title);
+    expect(upgradeItem!.detail).toBe(
+      "Run hq2 restart when agents are idle (or install.sh --force-restart).",
+    );
+    expect(upgradeItem!.requestText).not.toContain(upgradeItem!.detail);
+
+    // Mount an open TUI subscribed directly to Hq2Client (just like launchTui)
+    const receivedSnapshots: DaemonSnapshot[] = [];
+    const { backend: baseBackend } = makeTuiBackend(initialSnap);
+    const liveBackend: WorkspaceRedesignBackend = {
+      ...baseBackend,
+      getSnapshot: () => client.snapshot(),
+      subscribe: (listener) =>
+        client.onEvent((evt) => {
+          if (evt.type === "snapshot") receivedSnapshots.push(evt.snapshot);
+          listener(evt);
+        }),
+    };
+    const tui = await renderTui(
+      createElement(WorkspaceApp, {
+        initialSnapshot: {
+          ...initialSnap,
+          workspace: { ...createEmptyWorkspaceState(), lastConversationId: "activity" },
+        },
+        backend: liveBackend,
+        cwd: "/tmp/repo",
+        clientBuildId: "new-build-r13",
+      }),
+      { columns: 140, rows: 32 },
+    );
+    cleanups.push(() => tui.unmount());
+    await tui.settle();
+
+    // Before restart: mismatch banner AND pending_upgrade Activity item are visible
+    expect(tui.lastFrame()).toContain("different builds");
+    expect(tui.lastFrame()).toContain("hq2 was upgraded to new-build-r13");
+
+    // Simulate `hq2 restart`: stop daemonA and start daemonB with the upgraded buildId (clears pending-upgrade.json)
+    await daemonA.shutdown();
+
+    const daemonB = new Hq2Daemon({
+      hq2Home,
+      buildId: "new-build-r13",
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+    });
+    cleanups.push(() => daemonB.shutdown());
+    // Override snapshot daemonPid on daemonB so we verify live PID refresh even inside the same test process
+    const origGetSnapshot = daemonB.getSnapshot.bind(daemonB);
+    daemonB.getSnapshot = () => ({ ...origGetSnapshot(), daemonPid: process.pid + 777 });
+    await daemonB.start({ listenSocket: true });
+
+    // Wait for Hq2Client's automatic reconnect to push the fresh snapshot into the open TUI
+    const deadline = Date.now() + 3_000;
+    while (
+      Date.now() < deadline &&
+      !receivedSnapshots.some(
+        (s) => s.daemonPid === process.pid + 777 && s.daemonBuildId === "new-build-r13",
+      )
+    ) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    await tui.settle();
+
+    const latestSnap = receivedSnapshots[receivedSnapshots.length - 1];
+    expect(latestSnap).toBeDefined();
+    expect(latestSnap!.daemonPid).toBe(process.pid + 777);
+    expect(latestSnap!.daemonBuildId).toBe("new-build-r13");
+    expect(latestSnap!.pendingUpgrade).toBeUndefined();
+
+    // Open TUI automatically cleared BOTH the mismatch banner AND the resolved pending_upgrade Activity item!
+    expect(tui.lastFrame()).not.toContain("different builds");
+    expect(tui.lastFrame()).not.toContain("hq2 was upgraded to new-build-r13");
   });
 });
