@@ -47,7 +47,7 @@ import {
 } from "../src/daemon/skill-install.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
 import { resolveCodemodeWorkerPath } from "../src/pages/codemode.js";
-import { PageAuthorityServer, PageAuthorityStore } from "../src/pages/index.js";
+import { PageAuthorityServer, PageAuthorityStore, runPageCodeMode } from "../src/pages/index.js";
 import { buildUserPathEnv, ensureStandardUserPath } from "../src/shared/paths.js";
 import { buildActivityItems } from "../src/tui/redesign/model.js";
 
@@ -2345,5 +2345,111 @@ describe("Fable #88/#93: Runtime bundle pinning & deferred-restart Activity item
     expect(readFileSync(join(pinnedDirA, "plugin-runner.mjs"), "utf8")).toBe("// runner A\n");
     expect(existsSync(join(hq2Home, "run", buildB))).toBe(false);
     expect(readPendingUpgradeNotice(hq2Home)?.buildId).toBe(buildB);
+  });
+
+  it("Astra #112: pins transitive quickjs-emscripten closure + .wasm assets so real built page-codemode-worker.mjs runs offline from an unrelated project cwd, and omits codemodeWorkerPath when deps are missing", async () => {
+    const tmp = makeTempDir("hq2-astra112-qjs-pin-");
+
+    // 1. Safety guard: fake distDir importing quickjs-emscripten with NO node_modules anywhere above it -> omits codemodeWorkerPath
+    const brokenDist = join(tmp, "broken-dist");
+    mkdirSync(brokenDist, { recursive: true });
+    writeFileSync(
+      join(brokenDist, "page-codemode-worker.mjs"),
+      'import { getQuickJS } from "quickjs-emscripten";\nconsole.log(getQuickJS);\n',
+      "utf8",
+    );
+    const brokenPinned = pinRuntimeBundles({
+      hq2Home: join(tmp, "hq2-broken"),
+      buildId: "broken-qjs-1",
+      distDir: brokenDist,
+    });
+    expect(brokenPinned.codemodeWorkerPath).toBeUndefined();
+
+    // 2. Real built dist/page-codemode-worker.mjs pinned into an isolated hq2Home
+    const builtDistDir = join(REPO_ROOT, "dist");
+    const builtWorkerPath = join(builtDistDir, "page-codemode-worker.mjs");
+    if (!existsSync(builtWorkerPath)) {
+      return;
+    }
+
+    const hq2Home = join(tmp, "hq2-real");
+    const pinned = pinRuntimeBundles({
+      hq2Home,
+      buildId: "test-pinned-qjs",
+      distDir: builtDistDir,
+    });
+    expect(pinned.codemodeWorkerPath).toBe(
+      join(hq2Home, "run", "test-pinned-qjs", "page-codemode-worker.mjs"),
+    );
+    expect(
+      existsSync(join(pinned.dir, "node_modules", "quickjs-emscripten", "package.json")),
+    ).toBe(true);
+    const wasmPkgDir = join(
+      pinned.dir,
+      "node_modules",
+      "@jitl",
+      "quickjs-wasmfile-release-sync",
+    );
+    expect(existsSync(join(wasmPkgDir, "package.json"))).toBe(true);
+    const hasWasmFile = (dir: string): boolean => {
+      for (const entry of execFileSync("find", [dir, "-name", "*.wasm"], { encoding: "utf8" })
+        .split("\n")
+        .filter(Boolean)) {
+        if (entry.endsWith(".wasm")) return true;
+      }
+      return false;
+    };
+    expect(hasWasmFile(wasmPkgDir)).toBe(true);
+
+    // 3. Execute real runPageCodeMode("return 6 * 7;") from an unrelated project cwd with bunfig auto-install disabled
+    const unrelatedCwd = join(tmp, "unrelated-project");
+    mkdirSync(join(unrelatedCwd, "node_modules", "some-unrelated-pkg"), { recursive: true });
+    writeFileSync(
+      join(unrelatedCwd, "node_modules", "some-unrelated-pkg", "package.json"),
+      JSON.stringify({ name: "some-unrelated-pkg", version: "1.0.0" }),
+      "utf8",
+    );
+    writeFileSync(join(unrelatedCwd, "bunfig.toml"), '[install]\nauto = "disable"\n', "utf8");
+
+    const pageStore = new PageAuthorityStore({ dataDir: join(hq2Home, "pages") });
+    const actor = { actorId: "human:tester", kind: "human" as const, handle: "Tester" };
+    pageStore.setStandingTeamAdmission({
+      teamId: "team-pin",
+      workspaceId: "ws-pin",
+      designatedHumanOwner: { actorId: actor.actorId, handle: actor.handle },
+      humanMembers: [{ actorId: actor.actorId, handle: actor.handle, role: "editor" }],
+      agents: [],
+      grantedBy: actor.actorId,
+      grantedAt: new Date().toISOString(),
+    });
+    const created = await pageStore.humanMutateBlocks(actor, {
+      threadBinding: {
+        workspaceId: "ws-pin",
+        source: "board",
+        threadId: "thr-pin-qjs",
+        teamId: "team-pin",
+      },
+      title: "Pinned QuickJS Test",
+      addBlocks: [{ block: { type: "paragraph", text: "hi" } }],
+    });
+
+    const prevCwd = process.cwd();
+    process.chdir(unrelatedCwd);
+    try {
+      const runResult = await runPageCodeMode(
+        pageStore,
+        actor,
+        {
+          pageId: created.pageId,
+          opId: "op-pinned-qjs-1",
+          code: "return 6 * 7;",
+        },
+        { workerPath: pinned.codemodeWorkerPath },
+      );
+      expect(runResult.ok).toBe(true);
+      expect(runResult.result).toBe(42);
+    } finally {
+      process.chdir(prevCwd);
+    }
   });
 });
