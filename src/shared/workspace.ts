@@ -70,6 +70,8 @@ export interface LocalConversationMessage extends BoardMessage {
   localOnly: true;
   /** Optional explicit author session id. */
   sessionId?: string;
+  /** Optional caller-supplied idempotency key so retries never append duplicate local messages (R14). */
+  idempotencyKey?: string;
   /**
    * Write-ahead role-delivery intent persisted atomically inside `workspace.json` alongside the
    * local message so a crash between `workspace.json` and `state.json` still recovers delivery

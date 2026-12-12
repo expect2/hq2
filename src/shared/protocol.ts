@@ -98,6 +98,14 @@ export interface InterruptedTurnRecord {
   originalSessionName: string;
   summary: string;
   crashedAt: string;
+  /** True when the original prompt dispatch ended with `uncertain` while the session crashed (lost-ack). */
+  uncertainDispatch?: boolean;
+  /** True when the recovery handoff dispatch itself returned `uncertain` (awaiting owner reply before resolving). */
+  recoveryUncertain?: boolean;
+  /** Number of tool calls recorded in transcript between turn start and crash (Fable #144). */
+  toolCallCount?: number;
+  /** Latest transcript activity timestamp recorded before the crash (Fable #144). */
+  lastOutputAt?: string;
   claimedBySessionId?: string;
   claimedAt?: string;
   resolvedAt?: string;

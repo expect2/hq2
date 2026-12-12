@@ -5225,7 +5225,10 @@ export class Hq2Daemon {
     };
   }
 
-  private recordInterruptedTurnIfNeeded(session: AgentSession): InterruptedTurnRecord | null {
+  private recordInterruptedTurnIfNeeded(
+    session: AgentSession,
+    opts?: { uncertainDispatch?: boolean },
+  ): InterruptedTurnRecord | null {
     const activeTurn = session.activeAcceptedTurn;
     if (!activeTurn) return null;
     session.activeAcceptedTurn = undefined;
@@ -5236,7 +5239,47 @@ export class Hq2Daemon {
         r.conversationId === activeTurn.conversationId &&
         r.sourceMessageId === activeTurn.sourceMessageId,
     );
-    if (existing) return existing;
+    if (existing) {
+      if (opts?.uncertainDispatch) existing.uncertainDispatch = true;
+      return existing;
+    }
+
+    // Capture progress recorded in transcript between turn start and crash (Fable #144).
+    let toolCallCount: number | undefined;
+    let lastOutputAt: string | undefined;
+    try {
+      const startedMs = Date.parse(activeTurn.startedAt);
+      const transcript =
+        typeof this.protocolManager?.getTranscript === "function"
+          ? this.protocolManager.getTranscript(session, 200)
+          : undefined;
+      if (transcript && Array.isArray(transcript.items)) {
+        let tools = 0;
+        let latestMs = -Infinity;
+        let latestTs: string | undefined;
+        for (const item of transcript.items) {
+          const tsMs = item.timestamp ? Date.parse(item.timestamp) : NaN;
+          if (Number.isFinite(startedMs) && Number.isFinite(tsMs) && tsMs < startedMs) {
+            continue;
+          }
+          if (item.kind === "tool") {
+            tools += 1;
+          }
+          if (item.kind !== "user" && item.timestamp) {
+            const cmp = Number.isFinite(tsMs) ? tsMs : 0;
+            if (cmp >= latestMs) {
+              latestMs = cmp;
+              latestTs = item.timestamp;
+            }
+          }
+        }
+        toolCallCount = tools;
+        lastOutputAt = latestTs;
+      }
+    } catch {
+      // Best-effort transcript inspection; never block crash persistence.
+    }
+
     const record: InterruptedTurnRecord = {
       id: randomUUID(),
       conversationId: activeTurn.conversationId,
@@ -5247,6 +5290,9 @@ export class Hq2Daemon {
       originalSessionName: session.name,
       summary: activeTurn.summary,
       crashedAt: new Date().toISOString(),
+      ...(opts?.uncertainDispatch ? { uncertainDispatch: true } : {}),
+      ...(toolCallCount !== undefined ? { toolCallCount } : {}),
+      ...(lastOutputAt ? { lastOutputAt } : {}),
     };
     const list = (this.state.interruptedTurns ??= []);
     list.push(record);
@@ -5276,8 +5322,14 @@ export class Hq2Daemon {
     const now = new Date().toISOString();
     for (const rec of this.state.interruptedTurns ?? []) {
       if (!rec.resolvedAt && rec.threadId === cleanTid) {
-        rec.resolvedAt = now;
-        dirty = true;
+        // Only the turn's active owner (claimed recovery owner, or original owner if unclaimed)
+        // resolves the interrupted turn; unrelated peer comments must NEVER clear it (A102@1).
+        const expectedOwnerId = rec.claimedBySessionId ?? rec.originalSessionId;
+        if (authorSessionId && authorSessionId === expectedOwnerId) {
+          rec.resolvedAt = now;
+          rec.recoveryUncertain = undefined;
+          dirty = true;
+        }
       }
     }
     if (dirty) {
@@ -5293,13 +5345,28 @@ export class Hq2Daemon {
   ): string {
     const ch = record.channel.startsWith("#") ? record.channel : `#${record.channel}`;
     const isSameOwner = recoverySession.id === record.originalSessionId;
-    const whoLine = isSameOwner
-      ? `You (${record.originalSessionName}) previously accepted message ${record.sourceMessageId} in thread ${record.threadId} (${ch}) and crashed mid-turn before posting a reply.`
-      : `Teammate ${record.originalSessionName} previously accepted message ${record.sourceMessageId} in thread ${record.threadId} (${ch}) and crashed mid-turn before posting a reply.`;
+    const whoLine = record.uncertainDispatch
+      ? isSameOwner
+        ? `You (${record.originalSessionName}) may have received message ${record.sourceMessageId} in thread ${record.threadId} (${ch}) before losing confirmation and crashing mid-turn.`
+        : `Teammate ${record.originalSessionName} may have received message ${record.sourceMessageId} in thread ${record.threadId} (${ch}) before losing confirmation and crashing mid-turn.`
+      : isSameOwner
+        ? `You (${record.originalSessionName}) previously accepted message ${record.sourceMessageId} in thread ${record.threadId} (${ch}) and crashed mid-turn before posting a reply.`
+        : `Teammate ${record.originalSessionName} previously accepted message ${record.sourceMessageId} in thread ${record.threadId} (${ch}) and crashed mid-turn before posting a reply.`;
+    const progressLine =
+      record.toolCallCount !== undefined && record.toolCallCount > 0
+        ? record.lastOutputAt
+          ? `Recorded progress before crash: ${record.toolCallCount} tool call${record.toolCallCount === 1 ? "" : "s"} (last output ${record.lastOutputAt}).`
+          : `Recorded progress before crash: ${record.toolCallCount} tool call${record.toolCallCount === 1 ? "" : "s"}.`
+        : record.lastOutputAt
+          ? `Recorded progress before crash: 0 tool calls (last output ${record.lastOutputAt}).`
+          : record.toolCallCount !== undefined
+            ? "Recorded progress before crash: 0 tool calls recorded before exit."
+            : "";
     return [
       "[hq2 mid-turn crash recovery handoff]",
       whoLine,
-      record.summary ? `Original request summary: ${record.summary}` : "",
+      !record.uncertainDispatch && record.summary ? `Original request summary: ${record.summary}` : "",
+      progressLine,
       "",
       "IMPORTANT: Do NOT blindly re-run the original request or repeat durable side effects that may already have completed.",
       `1. Inspect thread ${record.threadId} (e.g. \`hq2 board read ${record.threadId}\`) and check any existing files, git state, or side effects FIRST.`,
@@ -5308,6 +5375,43 @@ export class Hq2Daemon {
     ]
       .filter((line) => line !== undefined)
       .join("\n");
+  }
+
+  private handleUncertainTurnAfterSend(
+    session: AgentSession,
+    turnMeta: ActiveAcceptedTurn | undefined,
+  ): void {
+    if (!turnMeta) return;
+    const liveStatus = session.status as string;
+    if (liveStatus === "crashed") {
+      // Prompt may have executed durable side effects before losing confirmation (`lost-ack`):
+      // preserve/record the `InterruptedTurnRecord` so the linked `interrupted_turn` Activity
+      // item survives while the `"uncertain"` receipt prevents replaying the raw prompt.
+      const existing = (this.state.interruptedTurns ?? []).find(
+        (r) =>
+          !r.resolvedAt &&
+          r.conversationId === turnMeta.conversationId &&
+          r.sourceMessageId === turnMeta.sourceMessageId,
+      );
+      if (existing) {
+        existing.uncertainDispatch = true;
+        session.activeAcceptedTurn = undefined;
+        this.saveState();
+        this.broadcastSnapshot();
+      } else {
+        if (!session.activeAcceptedTurn) {
+          session.activeAcceptedTurn = turnMeta;
+        }
+        const created = this.recordInterruptedTurnIfNeeded(session, { uncertainDispatch: true });
+        if (created) {
+          this.saveState();
+          this.broadcastSnapshot();
+        }
+      }
+      return;
+    }
+    session.activeAcceptedTurn = undefined;
+    this.discardTentativeInterruptedTurn(turnMeta);
   }
 
   private discardTentativeInterruptedTurn(turn: ActiveAcceptedTurn | undefined): void {
@@ -5438,9 +5542,14 @@ export class Hq2Daemon {
       }
 
       // If a claim was checkpointed previously (e.g. daemon crashed mid-claim) and is NOT in-flight:
-      // keep the claim locked while the claimer is still running/healthy; release only if the claimer
-      // is gone or unavailable so another agent can recover cleanly.
+      // - When `recoveryUncertain` is true, NEVER blindly resend a duplicate recovery handoff on
+      //   subsequent ticks; keep the Activity item visible until the owner replies (A102@1).
+      // - Otherwise keep the claim locked while the claimer is running/healthy; release only if
+      //   the claimer is gone or unavailable so another agent can recover cleanly.
       if (record.claimedBySessionId) {
+        if (record.recoveryUncertain) {
+          continue;
+        }
         const claimer = this.state.sessions.find((s) => s.id === record.claimedBySessionId);
         const claimerUnavailable =
           !claimer ||
@@ -5488,7 +5597,7 @@ export class Hq2Daemon {
       const prevChannel = target.activeBoardChannel;
       const prevAcceptedTurn = target.activeAcceptedTurn;
 
-      let accepted = false;
+      let outcome: "accepted" | "pre_prompt_failed" | "uncertain" = "pre_prompt_failed";
       try {
         const inProtocol = target.runtimeMode === "protocol";
         if (inProtocol || (this.supportsProtocol(target.harness) && target.harnessSessionId)) {
@@ -5506,7 +5615,9 @@ export class Hq2Daemon {
           const sendRes = await this.protocolManager.sendMessage(target, recoveryPrompt, {
             source: { kind: "board", channel: ch, label: "recovery_handoff" },
           });
-          if (
+          if (sendRes?.dispatchOutcome === "uncertain") {
+            outcome = "uncertain";
+          } else if (
             (sendRes?.dispatchOutcome === "pre_prompt_failed" || sendRes?.accepted === false) &&
             !sendRes.queued &&
             !sendRes.steered
@@ -5516,16 +5627,15 @@ export class Hq2Daemon {
             target.activeBoardThreadIds = prevThreadIds;
             target.activeBoardChannel = prevChannel;
             target.activeAcceptedTurn = prevAcceptedTurn;
-            accepted = false;
+            outcome = "pre_prompt_failed";
           } else {
             if (
-              sendRes?.dispatchOutcome !== "uncertain" &&
               (target.status as string) !== "crashed" &&
               (target.status as string) !== "error"
             ) {
               target.activeAcceptedTurn = recoveryTurnMeta;
             }
-            accepted = true;
+            outcome = "accepted";
           }
         } else if (await this.tmux.hasSession(target.tmuxSession)) {
           let wrote = false;
@@ -5540,13 +5650,13 @@ export class Hq2Daemon {
             target.activeBoardThreadIds = [record.threadId];
             target.activeBoardChannel = cleanChannel;
             target.lastActivityAt = new Date().toISOString();
-            accepted = true;
+            outcome = "accepted";
           } catch {
             if (!wrote) {
               target.activeAcceptedTurn = prevAcceptedTurn;
-              accepted = false;
+              outcome = "pre_prompt_failed";
             } else {
-              accepted = true;
+              outcome = "uncertain";
             }
           }
         }
@@ -5556,14 +5666,24 @@ export class Hq2Daemon {
         target.activeBoardThreadIds = prevThreadIds;
         target.activeBoardChannel = prevChannel;
         target.activeAcceptedTurn = prevAcceptedTurn;
-        accepted = false;
+        outcome = "pre_prompt_failed";
       } finally {
         this.inFlightInterruptedTurnIds.delete(record.id);
       }
 
-      if (accepted) {
+      if (outcome === "accepted") {
         record.resolvedAt = new Date().toISOString();
+        record.recoveryUncertain = undefined;
         this.pruneInterruptedTurns();
+        this.saveState();
+        this.broadcast({ type: "session.updated", session: target });
+        this.broadcastSnapshot();
+        changed = true;
+      } else if (outcome === "uncertain") {
+        // Recovery handoff ack was lost (`recovery-lost-ack`): keep Activity item visible AND
+        // keep `claimedBySessionId` set so subsequent ticks never resend duplicate handoffs;
+        // only resolves once the owner replies in the thread (A102@1).
+        record.recoveryUncertain = true;
         this.saveState();
         this.broadcast({ type: "session.updated", session: target });
         this.broadcastSnapshot();
@@ -5669,6 +5789,7 @@ export class Hq2Daemon {
     text: string;
     threadId?: string;
     labels?: Record<string, string>;
+    idempotencyKey?: string;
   }): Promise<{
     message: import("../shared/workspace.js").LocalConversationMessage;
     deliveredSessionIds: string[];
@@ -5825,15 +5946,23 @@ export class Hq2Daemon {
     const isRoleDeliveryPost =
       (resolved.mode === "point_person" || resolved.mode === "waiting_point_person") &&
       (conversationKind === "team" || conversationKind === "group");
-    const msg = this.workspaceStore.appendLocalMessage(convId, {
-      channel,
-      threadId: params.threadId,
-      parentId: params.threadId,
-      text,
-      labels: params.labels,
-      by: { name: "you" },
-      ...(isRoleDeliveryPost ? { roleDelivery: { conversationId: convId, channel } } : {}),
-    });
+    const cleanIdempotencyKey = params.idempotencyKey?.trim() || undefined;
+    const existingByKey = cleanIdempotencyKey
+      ? this.workspaceStore.findLocalMessageByIdempotencyKey(convId, cleanIdempotencyKey)
+      : undefined;
+    const createdNewMsg = !existingByKey;
+    const msg =
+      existingByKey ??
+      this.workspaceStore.appendLocalMessage(convId, {
+        channel,
+        threadId: params.threadId,
+        parentId: params.threadId,
+        text,
+        labels: params.labels,
+        by: { name: "you" },
+        ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey } : {}),
+        ...(isRoleDeliveryPost ? { roleDelivery: { conversationId: convId, channel } } : {}),
+      });
     await this.handleAuthorizedHumanChannelActivity(channel);
 
     const rootThreadId = params.threadId ?? msg.id;
@@ -5842,8 +5971,26 @@ export class Hq2Daemon {
         ? (this.workspaceStore.findLocalThread(params.threadId)?.thread.root ?? msg)
         : msg;
 
+    const enqueueHeldOrRollback = (item: HeldRoleMessage) => {
+      try {
+        this.enqueueHeldRoleMessage(item);
+      } catch (err) {
+        // Roll back the uncommitted in-memory held queue entry AND any newly appended orphan
+        // local message so a retry never leaves duplicate messages or stale memory state (A102@1).
+        this.removeHeldRoleMessageById(convId, msg.id);
+        if (createdNewMsg) {
+          try {
+            this.workspaceStore.removeLocalMessage(convId, msg.id);
+          } catch {
+            // best-effort rollback
+          }
+        }
+        throw err;
+      }
+    };
+
     if (resolved.mode === "waiting_point_person") {
-      this.enqueueHeldRoleMessage({
+      enqueueHeldOrRollback({
         id: randomUUID(),
         conversationId: convId,
         channel,
@@ -5893,7 +6040,7 @@ export class Hq2Daemon {
     //    and only retire it after recipient acceptance or permanent rejection (A50@5).
     const localRoleHeldKey = isRoleAddressed ? this.roleAssignmentKey(convId, msg.id) : null;
     if (isRoleAddressed) {
-      this.enqueueHeldRoleMessage({
+      enqueueHeldOrRollback({
         id: randomUUID(),
         conversationId: convId,
         channel,
@@ -13973,8 +14120,7 @@ export class Hq2Daemon {
           for (const k of directRoleKeys) this.inFlightRoleSubmittingKeys.delete(k);
         }
         if (sendRes?.dispatchOutcome === "uncertain") {
-          session.activeAcceptedTurn = undefined;
-          this.discardTentativeInterruptedTurn(acceptedTurnMeta);
+          this.handleUncertainTurnAfterSend(session, acceptedTurnMeta);
           this.markRoleWakeupDispatched(session.id, effectiveEvent, "uncertain");
           recordBoardWakeupObserved();
           this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
@@ -14032,8 +14178,7 @@ export class Hq2Daemon {
           for (const k of directRoleKeys) this.inFlightRoleSubmittingKeys.delete(k);
         }
         if (sendRes?.dispatchOutcome === "uncertain") {
-          session.activeAcceptedTurn = undefined;
-          this.discardTentativeInterruptedTurn(acceptedTurnMeta);
+          this.handleUncertainTurnAfterSend(session, acceptedTurnMeta);
           this.markRoleWakeupDispatched(session.id, effectiveEvent, "uncertain");
           recordBoardWakeupObserved();
           this.markClaimedBoardDeliveries(claim.claimedKeys, "delivered");
@@ -19445,8 +19590,7 @@ export class Hq2Daemon {
           if (flushAcceptedTurnKey) this.inFlightPromptDispatchKeys.delete(flushAcceptedTurnKey);
         }
         if (sendRes?.dispatchOutcome === "uncertain") {
-          session.activeAcceptedTurn = undefined;
-          this.discardTentativeInterruptedTurn(flushAcceptedTurnMeta);
+          this.handleUncertainTurnAfterSend(session, flushAcceptedTurnMeta);
           commitFlushedBatch("uncertain");
           return false;
         }
@@ -19494,8 +19638,7 @@ export class Hq2Daemon {
           if (flushAcceptedTurnKey) this.inFlightPromptDispatchKeys.delete(flushAcceptedTurnKey);
         }
         if (sendRes?.dispatchOutcome === "uncertain") {
-          session.activeAcceptedTurn = undefined;
-          this.discardTentativeInterruptedTurn(flushAcceptedTurnMeta);
+          this.handleUncertainTurnAfterSend(session, flushAcceptedTurnMeta);
           commitFlushedBatch("uncertain");
           return false;
         }
@@ -20966,6 +21109,7 @@ export class Hq2Daemon {
           conversationId: String(p.conversationId ?? ""),
           text: String(p.text ?? ""),
           threadId: typeof p.threadId === "string" ? p.threadId : undefined,
+          idempotencyKey: typeof p.idempotencyKey === "string" ? p.idempotencyKey : undefined,
         });
       case "group.create": {
         const created = this.workspaceStore.createGroup({

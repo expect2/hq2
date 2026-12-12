@@ -3790,4 +3790,237 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
     expect(recoveryDeliveries[0]!.prompt).toContain(post.message.id);
     expect(daemon.getSnapshot().interruptedTurns ?? []).toHaveLength(0);
   });
+
+  it("R3 (A102@1): survives lost-ack crash, ignores unrelated peer comments, survives recovery-lost-ack without duplicate handoffs, and records transcript progress", async () => {
+    const hq2Home = makeTempHome("hq2-r3-a102-");
+    const { team, fable, neon, astra } = makeTrio();
+    const convId = teamConversationId(team.id);
+    const owner: AgentSession = {
+      ...fable,
+      id: "s-a102-owner",
+      name: "fable",
+      boardProfile: "fable",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "completed",
+    };
+    const peer: AgentSession = {
+      ...astra,
+      id: "s-a102-peer",
+      name: "astra",
+      boardProfile: "astra",
+      runtimeMode: "protocol",
+      desiredState: "stopped",
+      status: "stopped",
+    };
+    const cover: AgentSession = {
+      ...neon,
+      id: "s-a102-cover",
+      name: "neon",
+      boardProfile: "neon",
+      runtimeMode: "protocol",
+      desiredState: "stopped",
+      status: "stopped",
+    };
+    seedState(hq2Home, { teams: [team], sessions: [owner, peer, cover] });
+
+    const { daemon } = createTestDaemon(hq2Home);
+    (daemon as unknown as { hasCustomProtocolSpawner: boolean }).hasCustomProtocolSpawner = true;
+    const daemonInternal = daemon as unknown as {
+      state: Hq2DaemonState;
+      protocolManager: {
+        getTranscript: (session: AgentSession) => {
+          sessionId: string;
+          items: Array<{ id: string; kind: string; text: string; timestamp: string }>;
+          queuedMessages: string[];
+          model?: string;
+          plan?: null;
+          contextUsage?: null;
+        };
+        sendMessage: (
+          session: AgentSession,
+          prompt: string,
+          opts?: { onBeforePromptWrite?: () => void; source?: { label?: string } },
+        ) => Promise<{ queued: boolean; steered: boolean; accepted: boolean; dispatchOutcome: string }>;
+        hooks: {
+          onStatusChange?: (sessionId: string, status: AgentSession["status"], detail?: string) => void;
+        };
+      };
+    };
+
+    const transcriptItems: Array<{ id: string; kind: string; text: string; timestamp: string }> = [];
+    daemonInternal.protocolManager.getTranscript = (session) => ({
+      sessionId: session.id,
+      items: [...transcriptItems],
+      queuedMessages: [],
+      model: session.model,
+      plan: null,
+      contextUsage: null,
+    });
+
+    const recoveryPrompts: Array<{ sessionId: string; prompt: string }> = [];
+    daemonInternal.protocolManager.sendMessage = async (session, prompt, opts) => {
+      if (opts?.source?.label === "recovery_handoff") {
+        recoveryPrompts.push({ sessionId: session.id, prompt });
+        // Simulate recovery-lost-ack (`uncertain` outcome on recovery handoff itself!)
+        return { queued: false, steered: false, accepted: false, dispatchOutcome: "uncertain" };
+      }
+      // Simulate lost-ack: prompt writes to stdin, tool runs, child crashes with `uncertain`!
+      opts?.onBeforePromptWrite?.();
+      transcriptItems.push({
+        id: "t-1",
+        kind: "tool",
+        text: "write_file",
+        timestamp: new Date(Date.now() + 50).toISOString(),
+      });
+      daemonInternal.protocolManager.hooks.onStatusChange?.(
+        session.id,
+        "crashed",
+        "transport dropped confirmation after side effect",
+      );
+      return { queued: false, steered: false, accepted: false, dispatchOutcome: "uncertain" };
+    };
+
+    const post = await daemon.sendLocalConversationPost({
+      conversationId: convId,
+      text: "Run one-shot migration on lost-ack",
+    });
+
+    // 1. lost-ack: InterruptedTurnRecord & Activity item MUST survive with uncertainDispatch + tool progress!
+    const snap1 = daemon.getSnapshot();
+    expect(snap1.interruptedTurns).toHaveLength(1);
+    expect(snap1.interruptedTurns![0]).toMatchObject({
+      conversationId: convId,
+      threadId: post.message.id,
+      sourceMessageId: post.message.id,
+      originalSessionId: owner.id,
+      uncertainDispatch: true,
+      toolCallCount: 1,
+    });
+    expect(
+      daemonInternal.state.roleMessageAssignments?.[`${convId}::${post.message.id}`]?.status,
+    ).toBe("uncertain");
+    const act1 = buildActivityItems({
+      snapshot: snap1,
+      workspace: daemon.workspaceStore.getState(),
+      threads: [],
+      transcriptsBySession: new Map(),
+    });
+    expect(act1.awaiting.some((a) => a.kind === "interrupted_turn" && a.threadId === post.message.id)).toBe(
+      true,
+    );
+
+    // 2. peer-comment: unrelated teammate (`astra`) commenting in thread MUST NOT resolve the interrupted turn!
+    await daemon.replyBoardThread(post.message.id, "FYI I noticed a log spike", { asProfile: "astra" });
+    expect(daemon.getSnapshot().interruptedTurns).toHaveLength(1);
+
+    // 3. recovery-lost-ack: owner resumes -> recovery handoff returns `uncertain` -> Activity item MUST stay visible
+    //    AND subsequent reconcile ticks MUST NOT resend duplicate recovery handoffs!
+    await daemon.startSession(owner.id);
+    expect(recoveryPrompts).toHaveLength(1);
+    expect(recoveryPrompts[0]!.sessionId).toBe(owner.id);
+    expect(recoveryPrompts[0]!.prompt).toContain("Recorded progress before crash: 1 tool call");
+    expect(daemon.getSnapshot().interruptedTurns).toHaveLength(1);
+    expect(daemon.getSnapshot().interruptedTurns![0]!.recoveryUncertain).toBe(true);
+    expect(daemon.getSnapshot().interruptedTurns![0]!.claimedBySessionId).toBe(owner.id);
+
+    // Subsequent reconcile ticks & cover starting MUST NOT duplicate the recovery handoff!
+    await daemon.startSession(cover.id);
+    await daemon.reconcileRoleAssignmentsAndHeldQueue();
+    expect(recoveryPrompts).toHaveLength(1);
+    expect(daemon.getSnapshot().interruptedTurns).toHaveLength(1);
+
+    // Unrelated peer comment STILL must not resolve recoveryUncertain!
+    await daemon.replyBoardThread(post.message.id, "Still watching", { asProfile: "astra" });
+    expect(daemon.getSnapshot().interruptedTurns).toHaveLength(1);
+
+    // 4. ONLY the recovery owner (`fable`) replying in the thread resolves the interrupted turn & Activity item!
+    await daemon.replyBoardThread(post.message.id, "Inspected work and finished cleanly.", {
+      asProfile: "fable",
+    });
+    expect(daemon.getSnapshot().interruptedTurns ?? []).toHaveLength(0);
+    const actFinal = buildActivityItems({
+      snapshot: daemon.getSnapshot(),
+      workspace: daemon.workspaceStore.getState(),
+      threads: [],
+      transcriptsBySession: new Map(),
+    });
+    expect(actFinal.awaiting.filter((a) => a.kind === "interrupted_turn")).toHaveLength(0);
+  });
+
+  it("R14 (A102@1): rolls back orphaned local message and held queue entry on saveState failure so retry produces 1 message, while preserving 2 intentional identical sends", async () => {
+    const hq2Home = makeTempHome("hq2-r14-rollback-");
+    const { team, fable, neon } = makeTrio();
+    const convId = teamConversationId(team.id);
+    const stoppedA: AgentSession = {
+      ...fable,
+      id: "s-r14rb-a",
+      name: "alpha",
+      boardProfile: "alpha",
+      runtimeMode: "protocol",
+      desiredState: "stopped",
+      status: "stopped",
+    };
+    const stoppedB: AgentSession = {
+      ...neon,
+      id: "s-r14rb-b",
+      name: "beta",
+      boardProfile: "beta",
+      runtimeMode: "protocol",
+      desiredState: "stopped",
+      status: "stopped",
+    };
+    seedState(hq2Home, { teams: [team], sessions: [stoppedA, stoppedB] });
+
+    const { daemon } = createTestDaemon(hq2Home);
+    const origSaveState = (daemon as unknown as { saveState: () => void }).saveState.bind(daemon);
+    let failNextSave = true;
+    (daemon as unknown as { saveState: () => void }).saveState = () => {
+      if (failNextSave) {
+        failNextSave = false;
+        throw new Error("Simulated EIO writing state.json");
+      }
+      origSaveState();
+    };
+
+    // 1. Failed queue checkpoint throws AND rolls back BOTH workspace.json message AND in-memory held queue!
+    await expect(
+      daemon.sendLocalConversationPost({
+        conversationId: convId,
+        text: "Retryable stopped-team prompt",
+        idempotencyKey: "req-retry-1",
+      }),
+    ).rejects.toThrow("Simulated EIO writing state.json");
+    expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(0);
+    expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(0);
+
+    // 2. Retry succeeds cleanly with EXACTLY 1 message and 1 held entry!
+    const retry1 = await daemon.sendLocalConversationPost({
+      conversationId: convId,
+      text: "Retryable stopped-team prompt",
+      idempotencyKey: "req-retry-1",
+    });
+    expect(retry1.held).toBe(true);
+    expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(1);
+    expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(1);
+
+    // 3. Explicit duplicate retry with SAME idempotencyKey returns existing message without duplicating
+    const retryDup = await daemon.sendLocalConversationPost({
+      conversationId: convId,
+      text: "Retryable stopped-team prompt",
+      idempotencyKey: "req-retry-1",
+    });
+    expect(retryDup.message.id).toBe(retry1.message.id);
+    expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(1);
+    expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(1);
+
+    // 4. Two separate intentional sends of identical text (no shared idempotencyKey) remain distinct!
+    const intentional2 = await daemon.sendLocalConversationPost({
+      conversationId: convId,
+      text: "Retryable stopped-team prompt",
+    });
+    expect(intentional2.message.id).not.toBe(retry1.message.id);
+    expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(2);
+    expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(2);
+  });
 });

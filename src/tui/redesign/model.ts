@@ -865,7 +865,9 @@ export function buildActivityItems(options: {
           ? { kind: "standalone", sessionId: convId.slice("standalone:".length) }
           : { kind: "standalone", sessionId: rec.originalSessionId };
     const placeLabel = team ? `#${team.name}` : group ? `#${group.name}` : rec.channel;
-    const title = `${rec.originalSessionName} crashed mid-turn — resume an agent to inspect work and continue`;
+    const title = rec.recoveryUncertain
+      ? `${rec.originalSessionName} crashed mid-turn — recovery handoff unconfirmed; inspect work and reply`
+      : `${rec.originalSessionName} crashed mid-turn — resume an agent to inspect work and continue`;
     awaiting.push({
       id: `interrupted-turn:${rec.id}`,
       group: "awaiting",

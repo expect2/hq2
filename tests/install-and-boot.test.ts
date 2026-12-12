@@ -3010,5 +3010,37 @@ exit 0
     expect(git(["remote", "get-url", "origin"], installDir)).toBe(originRepo);
     expect(git(["rev-parse", "refs/remotes/origin/main"], installDir)).toBe(originMainSha);
     expect(git(["remote"], installDir).split(/\s+/).filter(Boolean)).toEqual(["origin"]);
+
+    // 6. A102@1: Pre-existing user remote literally named `hq2-override` + its tracking ref MUST survive untouched
+    //    across BOTH valid override installs AND missing-ref error exits!
+    const userRepo = join(tmp, "user-override-repo");
+    mkdirSync(userRepo, { recursive: true });
+    const userMainSha = initRepo(userRepo, "user-custom-v9");
+    git(["remote", "add", "hq2-override", userRepo], installDir);
+    git(["fetch", "--no-tags", "hq2-override", "+refs/heads/main:refs/remotes/hq2-override/main"], installDir);
+    expect(git(["remote", "get-url", "hq2-override"], installDir)).toBe(userRepo);
+    expect(git(["rev-parse", "refs/remotes/hq2-override/main"], installDir)).toBe(userMainSha);
+
+    const rWithUserRemoteOk = runInstall({ HQ2_REPO_URL: overrideRepo, HQ2_REF: "override-feat" });
+    expect(rWithUserRemoteOk.status).toBe(0);
+    expect(git(["rev-parse", "HEAD"], installDir)).toBe(overrideFeatSha);
+    expect(git(["remote", "get-url", "hq2-override"], installDir)).toBe(userRepo);
+    expect(git(["rev-parse", "refs/remotes/hq2-override/main"], installDir)).toBe(userMainSha);
+    expect(git(["remote", "get-url", "origin"], installDir)).toBe(originRepo);
+    expect(git(["rev-parse", "refs/remotes/origin/main"], installDir)).toBe(originMainSha);
+    expect(git(["remote"], installDir).split(/\s+/).filter(Boolean).sort()).toEqual([
+      "hq2-override",
+      "origin",
+    ]);
+
+    const rWithUserRemoteErr = runInstall({ HQ2_REPO_URL: overrideRepo, HQ2_REF: "still-missing-ref" });
+    expect(rWithUserRemoteErr.status).not.toBe(0);
+    expect(git(["rev-parse", "HEAD"], installDir)).toBe(overrideFeatSha);
+    expect(git(["remote", "get-url", "hq2-override"], installDir)).toBe(userRepo);
+    expect(git(["rev-parse", "refs/remotes/hq2-override/main"], installDir)).toBe(userMainSha);
+    expect(git(["remote"], installDir).split(/\s+/).filter(Boolean).sort()).toEqual([
+      "hq2-override",
+      "origin",
+    ]);
   });
 });

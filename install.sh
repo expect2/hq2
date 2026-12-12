@@ -179,11 +179,13 @@ else
     QUERY_REPO_URL="${ORIGIN_URL:-$REPO_URL}"
     if [ "$HQ2_REPO_URL_EXPLICIT" -eq 1 ] && [ "$REPO_URL" != "$ORIGIN_URL" ]; then
       USE_OVERRIDE_REMOTE=1
-      TARGET_REMOTE="hq2-override"
+      TARGET_REMOTE="hq2-tmp-$$-$(date +%s)"
+      while git -C "$INSTALL_DIR" remote get-url "$TARGET_REMOTE" >/dev/null 2>&1; do
+        TARGET_REMOTE="${TARGET_REMOTE}-x"
+      done
       QUERY_REPO_URL="$REPO_URL"
-      git -C "$INSTALL_DIR" remote remove "$TARGET_REMOTE" >/dev/null 2>&1 || true
-      OVERRIDE_REMOTE_NAME="$TARGET_REMOTE"
       git -C "$INSTALL_DIR" remote add "$TARGET_REMOTE" "$REPO_URL"
+      OVERRIDE_REMOTE_NAME="$TARGET_REMOTE"
     fi
 
     if [ -n "$HQ2_REF" ]; then
