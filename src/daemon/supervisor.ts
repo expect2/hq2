@@ -668,9 +668,7 @@ export async function inspectEndpointSupervisor(
     const unitEnabledOnDisk = hasSystemdUserEnablementLink(serviceFilePath, options.exists);
     const systemdBooted = options.isSystemdBooted
       ? options.isSystemdBooted()
-      : process.platform === "linux"
-        ? existsSync("/run/systemd/system")
-        : undefined;
+      : checkExists("/run/systemd/system");
     return {
       kind: "manager_query_failed",
       manager,

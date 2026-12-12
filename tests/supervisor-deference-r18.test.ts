@@ -559,6 +559,7 @@ describe("R18 (Fable #177 + Astra #179 / Page seq 42): Supervisor deference & ve
       homeDir: realHome,
       env: {},
       execFile: failingExec,
+      isSystemdBooted: () => true,
     });
     expect(failedInspect).toMatchObject({
       kind: "manager_query_failed",
@@ -572,6 +573,7 @@ describe("R18 (Fable #177 + Astra #179 / Page seq 42): Supervisor deference & ve
       homeDir: realHome,
       env: {},
       execFile: failingExec,
+      isSystemdBooted: () => true,
       spawnDaemon: failSpawnSpy,
       managedWaitTimeoutMs: 150,
     };
@@ -1103,6 +1105,10 @@ describe("R18 (Fable #177 + Astra #179 / Page seq 42): Supervisor deference & ve
           serviceFilePath: unitPath,
           confirmedAt: new Date().toISOString(),
         });
+      } else {
+        const wantsDir = join(dirname(unitPath), "default.target.wants");
+        mkdirSync(wantsDir, { recursive: true });
+        symlinkSync("../hq2d.service", join(wantsDir, LINUX_SYSTEMD_UNIT_NAME));
       }
 
       const busMissingExec = async () => {
@@ -1118,6 +1124,7 @@ describe("R18 (Fable #177 + Astra #179 / Page seq 42): Supervisor deference & ve
         homeDir,
         env: {},
         execFile: busMissingExec,
+        isSystemdBooted: () => true,
         spawnDaemon: spawnSpy,
         managedWaitTimeoutMs: 120,
       };
