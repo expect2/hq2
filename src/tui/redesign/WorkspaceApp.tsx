@@ -1035,8 +1035,9 @@ export function WorkspaceApp({
   const pendingLocalSubmissionKeysRef = useRef<
     Record<string, { idempotencyKey: string; text: string }>
   >({});
-  const handleUserDraftEdit = useCallback((draftKey: string) => {
-    if (draftKey in pendingLocalSubmissionKeysRef.current) {
+  const handleUserDraftEdit = useCallback((draftKey: string, nextText: string) => {
+    const existing = pendingLocalSubmissionKeysRef.current[draftKey];
+    if (existing && nextText.trim() !== existing.text) {
       delete pendingLocalSubmissionKeysRef.current[draftKey];
     }
   }, []);

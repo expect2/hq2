@@ -6147,6 +6147,13 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       cwd: "/repo",
       createdAt: "2026-12-12T10:00:00Z",
     };
+    const elsewhereTeam: Team = {
+      id: "t_r14_elsewhere",
+      name: "elsewhere",
+      boardChannel: "hq/elsewhere",
+      cwd: "/repo",
+      createdAt: "2026-12-12T10:00:01Z",
+    };
     const convId = `team:${team.id}`;
     const stoppedA = makeAgent("s_idem_a", "alpha", {
       teamId: team.id,
@@ -6163,7 +6170,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       JSON.stringify(
         {
           version: 1,
-          teams: [team],
+          teams: [team, elsewhereTeam],
           sessions: [stoppedA, stoppedB],
           hosts: [],
         },
@@ -6332,6 +6339,40 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
           expect(recordedCalls[9]!.idempotencyKey).not.toBe(failedKey);
           expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 8);
           expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 8);
+
+          // 5. Navigating away via Ctrl+K and returning preserves the retry idempotencyKey for the untouched draft (A102@3)!
+          nextFault = "lost-after-save";
+          await keys(tui, "Switch retry msg", "\r");
+          await tui.settle();
+          expect(recordedCalls).toHaveLength(11);
+          const navFailedKey = recordedCalls[10]!.idempotencyKey;
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 9);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 9);
+
+          await keys(tui, CTRL_K, ..."elsewhere", "\r");
+          await tui.settle();
+          expect(tui.lastFrame()).toContain("New thread in #elsewhere");
+          await keys(tui, CTRL_K, ...team.name, "\r");
+          await tui.settle();
+          if (surface === "thread" && !tui.lastFrame().includes("Reply in this thread")) {
+            await keys(tui, ESC, "\r");
+            await tui.settle();
+          }
+          expect(tui.lastFrame()).toContain("Switch retry msg");
+          await keys(tui, "\r");
+          await tui.settle();
+          expect(recordedCalls).toHaveLength(12);
+          expect(recordedCalls[11]!.idempotencyKey).toBe(navFailedKey);
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 9);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 9);
+
+          // Subsequent intentional identical send after navigation retry -> fresh idempotencyKey!
+          await keys(tui, "Switch retry msg", "\r");
+          await tui.settle();
+          expect(recordedCalls).toHaveLength(13);
+          expect(recordedCalls[12]!.idempotencyKey).not.toBe(navFailedKey);
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 10);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 10);
         } finally {
           await tui.unmount();
         }
