@@ -1431,7 +1431,7 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
     return { hq2Home, daemon, boardRouter, threadChannels, pollQueue, childrenBySession };
   }
 
-  it("counts 4-agent multi-mention handoffs per message (not per recipient): 4 x 3 recipients = 12 wakeups with default limit 8 -> zero drops", () => {
+  it("4-agent team: 3 review posts mentioning all 3 peers + 4th post mentioning 2 -> all woken once (0 trips, 0 held, 4/8 slots)", () => {
     const team: Team = {
       id: "t-improve",
       name: "hq2-improve",
@@ -1453,7 +1453,7 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
         id: "msg_50",
         channel: "hq/hq2-improve",
         threadId: "th_batch_b",
-        text: "Batch B kickoff @fable @astra @nova",
+        text: "Review post 1 @fable @astra @nova",
         createdAt: new Date(now).toISOString(),
         by: { profile: "hq2-improve-neon" },
       },
@@ -1461,36 +1461,54 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
         id: "msg_51",
         channel: "hq/hq2-improve",
         threadId: "th_batch_b",
-        text: "Spec drafted @neon @astra @nova",
-        createdAt: new Date(now + 10_000).toISOString(),
+        text: "Review post 2 @neon @astra @nova",
+        createdAt: new Date(now + 40_000).toISOString(),
         by: { profile: "hq2-improve-fable" },
       },
       {
         id: "msg_52",
         channel: "hq/hq2-improve",
         threadId: "th_batch_b",
-        text: "Implementation pushed @neon @fable @nova",
-        createdAt: new Date(now + 20_000).toISOString(),
+        text: "Review post 3 @neon @fable @nova",
+        createdAt: new Date(now + 80_000).toISOString(),
         by: { profile: "hq2-improve-astra" },
       },
       {
         id: "msg_54",
         channel: "hq/hq2-improve",
         threadId: "th_batch_b",
-        text: "Review sign-off @neon @fable @astra",
-        createdAt: new Date(now + 30_000).toISOString(),
+        text: "Review sign-off @neon @fable",
+        createdAt: new Date(now + 115_000).toISOString(),
         by: { profile: "hq2-improve-nova" },
       },
     ];
 
-    const res = router.evaluateWakeupsDetailed(handoffs, sessions, [team], now + 30_000);
-    expect(res.wakeups).toHaveLength(12);
+    const res = router.evaluateWakeupsDetailed(handoffs, sessions, [team], now + 115_000);
+    // 3 + 3 + 3 + 2 = 11 wakeups across 4 messages -> every mentioned agent woken once per post, 0 trips!
+    expect(res.wakeups).toHaveLength(11);
     expect(res.suppressed).toEqual([]);
-    expect(router.isChannelChatterTripped("hq/hq2-improve", now + 30_000)).toBe(false);
+    expect(router.isChannelChatterTripped("hq/hq2-improve", now + 115_000)).toBe(false);
+    expect(router.getChannelChatterNextSlotDelayMs("hq/hq2-improve", now + 115_000)).toBe(0);
+
+    // Exactly 4 of 8 slots were used (4 more messages still fit before tripping on the 9th!)
+    const extraFour: BoardMessage[] = Array.from({ length: 4 }, (_, i) => ({
+      id: `msg_extra_${i}`,
+      channel: "hq/hq2-improve",
+      threadId: "th_batch_b",
+      text: `@fable follow-up ${i}`,
+      createdAt: new Date(now + 120_000 + i * 1_000).toISOString(),
+      by: { profile: "hq2-improve-neon" },
+    }));
+    const extraRes = router.evaluateWakeupsDetailed(extraFour, sessions, [team], now + 125_000);
+    expect(extraRes.wakeups).toHaveLength(4);
+    expect(extraRes.suppressed).toEqual([]);
+    expect(router.isChannelChatterTripped("hq/hq2-improve", now + 125_000)).toBe(true);
+    expect(router.getChannelChatterNextSlotDelayMs("hq/hq2-improve", now + 125_000)).toBeGreaterThan(0);
   });
 
-  it("trips chatter_limit on 9th back-to-back agent message in 5m, emits suppressedSessionIds + reason, and logs structured WARN in hq2d.log", async () => {
-    const { hq2Home, daemon, boardRouter, threadChannels, pollQueue } = createChatterDaemonHarness();
+  it("2-agent ping-pong loop: trips at 8, holds 9th, raises ONE Activity notice on 2nd consecutive trip (no dup on 3rd), and flushes once window clears or human posts", async () => {
+    const { hq2Home, daemon, boardRouter, threadChannels, pollQueue, childrenBySession } =
+      createChatterDaemonHarness();
     await daemon.start({ listenSocket: false });
 
     const { team } = await daemon.createTeam({ name: "improve", cwd: hq2Home, slots: [] });
@@ -1508,13 +1526,6 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
       teamId: team.id,
       boardProfile: "improve-fable",
     });
-    const astra = await daemon.createSession({
-      name: "astra",
-      harness: "claude",
-      cwd: hq2Home,
-      teamId: team.id,
-      boardProfile: "improve-astra",
-    });
 
     const threadId = "msg_loop_root";
     threadChannels.set(threadId, team.boardChannel);
@@ -1522,56 +1533,125 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
     boardRouter.seedSeenMessageIds(["cur_seed"]);
 
     const now = Date.now();
-    // 9 rapid back-to-back agent messages in the same 5m window (default chatterMaxWakeups = 8)
+    // Messages 1..8 fill the 8-message window; message 9 is 1st consecutive trip -> held (NOT dropped!), no Activity notice yet.
     for (let i = 1; i <= 9; i++) {
-      const fromAstra = i % 2 === 1;
+      const fromNeon = i % 2 === 1;
       pollQueue.push({
         id: `msg_loop_${i}`,
         channel: team.boardChannel,
         threadId,
-        text: fromAstra
-          ? `@neon @fable secret-body-should-never-log ping ${i}`
-          : `@astra secret-body-should-never-log pong ${i}`,
+        text: fromNeon
+          ? `@fable secret-body-should-never-log ping ${i}`
+          : `@neon secret-body-should-never-log pong ${i}`,
         createdAt: new Date(now + i * 1_000).toISOString(),
-        by: { profile: fromAstra ? astra.boardProfile : neon.boardProfile },
+        by: { profile: fromNeon ? neon.boardProfile : fable.boardProfile },
       });
     }
 
-    const pollRes = await daemon.pollBoardOnce(now + 10_000);
-    // Messages 1..8 produce wakeups (4 messages * 2 + 4 messages * 1 = 12 wakeups); message 9 is suppressed!
-    expect(pollRes.wakeups).toHaveLength(12);
-    expect(pollRes.suppressed).toHaveLength(1);
-    expect(pollRes.suppressed![0]).toMatchObject({
+    const poll1 = await daemon.pollBoardOnce(now + 10_000);
+    expect(poll1.wakeups).toHaveLength(8);
+    expect(poll1.suppressed).toHaveLength(1);
+    expect(poll1.suppressed![0]).toMatchObject({
       messageId: "msg_loop_9",
       threadId,
       channel: team.boardChannel,
-      author: astra.boardProfile,
-      sessionIds: expect.arrayContaining([neon.id, fable.id]),
+      author: neon.boardProfile,
+      sessionIds: [fable.id],
       reason: "chatter_limit",
     });
-    expect(pollRes.suppressed![0]!.sessionIds).toHaveLength(2);
+    // 1st consecutive trip -> NO Activity notice yet
+    expect(daemon.getSnapshot().chatterChannelNotices).toBeUndefined();
 
-    const logContent = readFileSync(getDaemonLogPath(hq2Home), "utf8");
-    // Structured INFO line for normal wakeups and WARN line for the 9th suppressed message
-    expect(logContent).toContain("[INFO] [board.wake]");
-    expect(logContent).toContain("msgId=msg_loop_1");
-    expect(logContent).toContain("[WARN] [board.wake]");
-    expect(logContent).toContain("msgId=msg_loop_9");
-    expect(logContent).toContain(`threadId=${threadId}`);
-    expect(logContent).toContain(`channel=${team.boardChannel}`);
-    expect(logContent).toContain(`author=${astra.boardProfile}`);
-    expect(logContent).toContain("wakeCount=0");
-    expect(logContent).toContain("suppressed=2");
-    expect(logContent).toContain("reason=chatter_limit");
-    // Never leak message bodies into hq2d.log!
-    expect(logContent).not.toContain("secret-body-should-never-log");
+    // Verify structured WARN log without body leakage
+    const logAfterTrip1 = readFileSync(getDaemonLogPath(hq2Home), "utf8");
+    expect(logAfterTrip1).toContain("[INFO] [board.wake]");
+    expect(logAfterTrip1).toContain("msgId=msg_loop_1");
+    expect(logAfterTrip1).toContain("[WARN] [board.wake]");
+    expect(logAfterTrip1).toContain("msgId=msg_loop_9");
+    expect(logAfterTrip1).toContain("wakeCount=0");
+    expect(logAfterTrip1).toContain("suppressed=1");
+    expect(logAfterTrip1).toContain("reason=chatter_limit");
+    expect(logAfterTrip1).not.toContain("secret-body-should-never-log");
+
+    // 10th message (2nd consecutive trip) -> surfaces ONE Activity notice with 2 wakes held
+    pollQueue.push({
+      id: "msg_loop_10",
+      channel: team.boardChannel,
+      threadId,
+      text: "@neon held-ping-10",
+      createdAt: new Date(now + 11_000).toISOString(),
+      by: { profile: fable.boardProfile },
+    });
+    await daemon.pollBoardOnce(now + 11_000);
+    const noticesAfter2 = daemon.getSnapshot().chatterChannelNotices ?? [];
+    expect(noticesAfter2).toHaveLength(1);
+    expect(noticesAfter2[0]).toMatchObject({
+      channel: team.boardChannel,
+      consecutiveTrips: 2,
+      heldWakeCount: 2,
+      latestThreadId: threadId,
+    });
+
+    // 11th message (3rd consecutive trip) -> updates N=3 in place, STILL ONE notice (zero duplicates!)
+    pollQueue.push({
+      id: "msg_loop_11",
+      channel: team.boardChannel,
+      threadId,
+      text: "@fable held-ping-11",
+      createdAt: new Date(now + 12_000).toISOString(),
+      by: { profile: neon.boardProfile },
+    });
+    await daemon.pollBoardOnce(now + 12_000);
+    const noticesAfter3 = daemon.getSnapshot().chatterChannelNotices ?? [];
+    expect(noticesAfter3).toHaveLength(1);
+    expect(noticesAfter3[0]).toMatchObject({
+      channel: team.boardChannel,
+      consecutiveTrips: 3,
+      heldWakeCount: 3,
+    });
+
+    const fableBeforeFlush = childrenBySession.get(fable.id)!.receivedMessages.length;
+    const neonBeforeFlush = childrenBySession.get(neon.id)!.receivedMessages.length;
+
+    // While window is still full, flush is a no-op
+    const earlyFlush = await daemon.flushDeferredChatterWakeups({ nowMs: now + 20_000 });
+    expect(earlyFlush).toEqual({ flushedMessages: 0, flushedWakeups: 0 });
+
+    // Once the 5m chatter window clears, held wakeups drain cleanly (1 slot per message) & notice clears!
+    const afterWindowMs = now + 10_000 + 5 * 60_000 + 10;
+    const flushed = await daemon.flushDeferredChatterWakeups({ nowMs: afterWindowMs });
+    expect(flushed).toEqual({ flushedMessages: 3, flushedWakeups: 3 });
+    expect(daemon.getSnapshot().chatterChannelNotices).toBeUndefined();
+
+    // Held messages 9 & 11 delivered to fable (+2), held message 10 delivered to neon (+1) — ZERO drops, ZERO duplicates!
+    expect(childrenBySession.get(fable.id)!.receivedMessages).toHaveLength(fableBeforeFlush + 2);
+    expect(childrenBySession.get(neon.id)!.receivedMessages).toHaveLength(neonBeforeFlush + 1);
+    expect(
+      childrenBySession.get(fable.id)!.receivedMessages.some((m) => m.includes("msg_loop_9")),
+    ).toBe(true);
+    expect(
+      childrenBySession.get(neon.id)!.receivedMessages.some((m) => m.includes("msg_loop_10")),
+    ).toBe(true);
+    expect(
+      childrenBySession.get(fable.id)!.receivedMessages.some((m) => m.includes("msg_loop_11")),
+    ).toBe(true);
+
+    // Re-running flush produces zero duplicates
+    const secondFlush = await daemon.flushDeferredChatterWakeups({ nowMs: afterWindowMs + 1_000 });
+    expect(secondFlush).toEqual({ flushedMessages: 0, flushedWakeups: 0 });
+    expect(childrenBySession.get(fable.id)!.receivedMessages).toHaveLength(fableBeforeFlush + 2);
+
+    const finalLog = readFileSync(getDaemonLogPath(hq2Home), "utf8");
+    expect(finalLog).toContain("source=deferred_flush");
+    expect(finalLog).toContain("msgId=msg_loop_9");
   });
 
-  it("resets channel chatter counter on authorized human reply, artifact publish/revise, Living Page commit, and helper pass completion", async () => {
-    const { hq2Home, daemon, boardRouter, threadChannels, pollQueue } = createChatterDaemonHarness({
-      chatterMaxWakeups: 2,
-      chatterWindowMs: 5 * 60_000,
-    });
+  it("resets chatter & flushes held wakes ONLY on authorized human messages — NEVER on agent artifact publish, Living Page commit, helper completion, or unauthorized human messages", async () => {
+    const { hq2Home, daemon, boardRouter, threadChannels, pollQueue, childrenBySession } =
+      createChatterDaemonHarness({
+        chatterMaxWakeups: 2,
+        chatterWindowMs: 5 * 60_000,
+      });
     await daemon.start({ listenSocket: false });
 
     const { team } = await daemon.createTeam({ name: "improve", cwd: hq2Home, slots: [] });
@@ -1594,43 +1674,23 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
     boardRouter.setCursor("cur_seed");
     boardRouter.seedSeenMessageIds(["cur_seed"]);
 
-    const tripChatter = async (tag: string) => {
+    const tripAndHoldTwo = async (tag: string) => {
       const r1 = await daemon.replyBoardThread(threadId, `@fable ${tag} 1`, { asProfile: neon.boardProfile });
       expect(r1?.hq2Delivery?.suppressedSessionIds).toBeUndefined();
       const r2 = await daemon.replyBoardThread(threadId, `@neon ${tag} 2`, { asProfile: fable.boardProfile });
       expect(r2?.hq2Delivery?.suppressedSessionIds).toBeUndefined();
       expect(boardRouter.isChannelChatterTripped(team.boardChannel)).toBe(true);
+      // 2 consecutive trips -> held + Activity notice raised
+      const h1 = await daemon.replyBoardThread(threadId, `@fable ${tag} held-1`, { asProfile: neon.boardProfile });
+      expect(h1?.hq2Delivery?.suppressedReason).toBe("chatter_limit");
+      const h2 = await daemon.replyBoardThread(threadId, `@neon ${tag} held-2`, { asProfile: fable.boardProfile });
+      expect(h2?.hq2Delivery?.suppressedReason).toBe("chatter_limit");
+      expect(daemon.getSnapshot().chatterChannelNotices).toHaveLength(1);
     };
 
-    // (a) Direct human reply resets channel chatter so next agent handoff wakes immediately
-    await tripChatter("before-human");
-    await daemon.replyBoardThread(threadId, "Looks good, keep going");
-    expect(boardRouter.isChannelChatterTripped(team.boardChannel)).toBe(false);
-    const afterHuman = await daemon.replyBoardThread(threadId, "@fable continuing after human", {
-      asProfile: neon.boardProfile,
-    });
-    expect(afterHuman?.hq2Delivery?.suppressedSessionIds).toBeUndefined();
-    expect(
-      (afterHuman?.hq2Delivery?.deliveredSessionIds.length ?? 0) +
-        (afterHuman?.hq2Delivery?.queuedSessionIds.length ?? 0),
-    ).toBeGreaterThan(0);
+    await tripAndHoldTwo("guard");
 
-    // (a2) Polled authorized human reply also resets channel chatter
-    boardRouter.resetChannelChatter(team.boardChannel);
-    await tripChatter("before-poll-human");
-    pollQueue.push({
-      id: "msg_poll_human_1",
-      channel: team.boardChannel,
-      threadId,
-      text: "Human poll reply",
-      createdAt: new Date().toISOString(),
-      by: { handle: "operator" },
-    });
-    await daemon.pollBoardOnce(Date.now());
-    expect(boardRouter.isChannelChatterTripped(team.boardChannel)).toBe(false);
-
-    // (b) Publishing/revising an artifact in the channel resets channel chatter
-    await tripChatter("before-artifact");
+    // 1. Artifact publish MUST NOT reset a tripped channel chatter bucket
     const pub = await daemon.publishArtifact({
       callerSessionId: neon.id,
       author: neon.boardProfile!,
@@ -1638,14 +1698,14 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
       channel: team.boardChannel,
       threadId,
       title: "Fix summary",
-      summary: "Per-message chatter accounting",
-      texts: [{ name: "notes.md", content: "# Notes\nClean fix" }],
+      summary: "Agent artifact publish",
+      texts: [{ name: "notes.md", content: "# Notes\nStill tripped" }],
     });
     expect(pub.artifact.ref).toBeTruthy();
-    expect(boardRouter.isChannelChatterTripped(team.boardChannel)).toBe(false);
+    expect(boardRouter.isChannelChatterTripped(team.boardChannel)).toBe(true);
+    expect(daemon.getSnapshot().chatterChannelNotices).toHaveLength(1);
 
-    // (c) Living Page commit in a thread in the channel resets channel chatter
-    await tripChatter("before-page-commit");
+    // 2. Living Page commit MUST NOT reset a tripped channel chatter bucket
     const pageReceipt = await daemon.pageStore.pageApply(
       {
         actorId: neon.boardProfile!,
@@ -1660,44 +1720,14 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
           threadId,
           teamId: team.id,
         },
-        opId: "op_reset_chatter_1",
+        opId: "op_no_reset_chatter_1",
         ops: [{ op: "propose_block", key: "k1", block: { type: "paragraph", text: "Updated plan" } }],
       },
     );
     expect(pageReceipt.ok).toBe(true);
-    expect(boardRouter.isChannelChatterTripped(team.boardChannel)).toBe(false);
-
-    // (e) Unauthorized external human reply does NOT reset channel chatter
-    await tripChatter("before-unauth-human");
-    const unauthRes = boardRouter.evaluateWakeupsDetailed(
-      [
-        {
-          id: "msg_unauth_ext_1",
-          channel: team.boardChannel,
-          threadId,
-          text: "@fable external stranger message",
-          createdAt: new Date().toISOString(),
-          by: { handle: "stranger-external", actor: "slack:U_STRANGER" },
-        },
-      ],
-      daemon.getSnapshot().sessions,
-      daemon.getSnapshot().teams,
-      Date.now(),
-      {
-        groups: [],
-        removedGroupChannels: [],
-        pointPersonByConversation: {},
-        removedThreadGuests: {},
-        authorizedHumanIds: new Set(["operator"]),
-        requireAuthorizedHuman: true,
-      },
-    );
-    expect(unauthRes.wakeups).toHaveLength(0);
     expect(boardRouter.isChannelChatterTripped(team.boardChannel)).toBe(true);
-    boardRouter.resetChannelChatter(team.boardChannel);
 
-    // (d) Ephemeral helper completing a pass for a thread in the channel resets channel chatter
-    await tripChatter("before-helper-pass");
+    // 3. Ephemeral helper pass completion MUST NOT reset a tripped channel chatter bucket
     const fakeHelper: AgentSession = {
       id: "work-helper-1",
       name: "w123456",
@@ -1744,10 +1774,214 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
         handleWorkTurnCompleted(s: AgentSession, info?: { succeeded?: boolean }): Promise<void>;
       }
     ).handleWorkTurnCompleted(fakeHelper, { succeeded: true });
+    expect(boardRouter.isChannelChatterTripped(team.boardChannel)).toBe(true);
+
+    // 4. Unauthorized external human message MUST NOT reset channel chatter
+    const unauthRes = boardRouter.evaluateWakeupsDetailed(
+      [
+        {
+          id: "msg_unauth_ext_1",
+          channel: team.boardChannel,
+          threadId,
+          text: "@fable external stranger message",
+          createdAt: new Date().toISOString(),
+          by: { handle: "stranger-external", actor: "slack:U_STRANGER" },
+        },
+      ],
+      daemon.getSnapshot().sessions,
+      daemon.getSnapshot().teams,
+      Date.now(),
+      {
+        groups: [],
+        removedGroupChannels: [],
+        pointPersonByConversation: {},
+        removedThreadGuests: {},
+        authorizedHumanIds: new Set(["operator"]),
+        requireAuthorizedHuman: true,
+      },
+    );
+    expect(unauthRes.wakeups).toHaveLength(0);
+    expect(boardRouter.isChannelChatterTripped(team.boardChannel)).toBe(true);
+
+    // 5. Direct authorized human reply resets chatter, flushes ALL held wakeups immediately, and clears the Activity notice!
+    const fableBeforeHuman = childrenBySession.get(fable.id)!.receivedMessages.length;
+    const neonBeforeHuman = childrenBySession.get(neon.id)!.receivedMessages.length;
+    await daemon.replyBoardThread(threadId, "Looks good, keep going");
     expect(boardRouter.isChannelChatterTripped(team.boardChannel)).toBe(false);
+    expect(daemon.getSnapshot().chatterChannelNotices).toBeUndefined();
+    expect(
+      childrenBySession.get(fable.id)!.receivedMessages.some((m) => m.includes("guard held-1")),
+    ).toBe(true);
+    expect(
+      childrenBySession.get(neon.id)!.receivedMessages.some((m) => m.includes("guard held-2")),
+    ).toBe(true);
+    expect(childrenBySession.get(fable.id)!.receivedMessages.length).toBeGreaterThan(fableBeforeHuman);
+    expect(childrenBySession.get(neon.id)!.receivedMessages.length).toBeGreaterThan(neonBeforeHuman);
+
+    // 6. Polled authorized human reply also resets chatter and flushes held wakeups immediately!
+    await tripAndHoldTwo("poll-human");
+    pollQueue.push({
+      id: "msg_poll_human_1",
+      channel: team.boardChannel,
+      threadId,
+      text: "Human poll override",
+      createdAt: new Date().toISOString(),
+      by: { handle: "operator" },
+    });
+    await daemon.pollBoardOnce(Date.now());
+    expect(boardRouter.isChannelChatterTripped(team.boardChannel)).toBe(false);
+    expect(daemon.getSnapshot().chatterChannelNotices).toBeUndefined();
+    expect(
+      childrenBySession.get(fable.id)!.receivedMessages.some((m) => m.includes("poll-human held-1")),
+    ).toBe(true);
+    expect(
+      childrenBySession.get(neon.id)!.receivedMessages.some((m) => m.includes("poll-human held-2")),
+    ).toBe(true);
   });
 
-  it("surfaces suppressedSessionIds & suppressedReason on replyBoardThread hq2Delivery, CLI warning formatter, TUI toast, and onWakeupSuppressed callback", async () => {
+  it("persists deferredChatterWakeups across daemon restart and flushes cleanly without duplicate delivery", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-chatter-restart-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    const threadChannels = new Map<string, string>();
+    let msgSeq = 1;
+    const makeRouter = () =>
+      new BoardRouter({
+        boardConfig: { scope: "acme", name: "hq2" },
+        chatterMaxWakeups: 1,
+        chatterWindowMs: 5 * 60_000,
+        runner: async (_cmd, args) => {
+          const sub = args[1];
+          if (sub === "reply") {
+            const threadId = args[2]!;
+            const text = args[3]!;
+            const asIdx = args.indexOf("--as");
+            const asProfile = asIdx >= 0 ? args[asIdx + 1] : undefined;
+            const channel = threadChannels.get(threadId) ?? "hq/improve";
+            const id = `msg_restart_${msgSeq++}`;
+            return {
+              stdout: JSON.stringify({
+                id,
+                channel,
+                threadId,
+                parentId: threadId,
+                text,
+                createdAt: new Date().toISOString(),
+                by: asProfile ? { profile: asProfile } : { handle: "operator" },
+              }),
+              stderr: "",
+            };
+          }
+          if (sub === "read") {
+            return { stdout: JSON.stringify({ messages: [], cursor: "cur_after_restart" }), stderr: "" };
+          }
+          return { stdout: "{}", stderr: "" };
+        },
+      });
+
+    // Daemon 1: trips chatter (max=1) and holds a wakeup for fable
+    const d1Children = new Map<string, AutoAckProtocolChild>();
+    const d1 = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(hq2Home),
+      boardRouter: makeRouter(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      spawnProtocolProcess: (_cmd, _args, opts) => {
+        const sid = opts.env?.HQ2_SESSION_ID ?? "unknown";
+        const child = new AutoAckProtocolChild();
+        d1Children.set(sid, child);
+        return child as unknown as ChildProcess;
+      },
+    });
+    await d1.start({ listenSocket: false });
+
+    const { team } = await d1.createTeam({ name: "improve", cwd: hq2Home, slots: [] });
+    const neon = await d1.createSession({
+      name: "neon",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-neon",
+    });
+    const fable = await d1.createSession({
+      name: "fable",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-fable",
+    });
+    const threadId = "msg_restart_root";
+    threadChannels.set(threadId, team.boardChannel);
+
+    await d1.replyBoardThread(threadId, "@fable first pass", { asProfile: neon.boardProfile });
+    const held = await d1.replyBoardThread(threadId, "@fable held sign-off before restart", {
+      asProfile: neon.boardProfile,
+    });
+    expect(held?.hq2Delivery?.suppressedReason).toBe("chatter_limit");
+    expect(held?.hq2Delivery?.suppressedSessionIds).toEqual([fable.id]);
+
+    // Shut down Daemon 1 for restart (preserving desiredState="running") BEFORE the chatter window clears —
+    // deferred wakeup must be persisted in state.json!
+    await d1.shutdown({ stopSessions: false });
+    const persisted = JSON.parse(readFileSync(join(hq2Home, "state.json"), "utf8")) as {
+      deferredChatterWakeups?: Array<{ sessionId: string; messageId: string }>;
+    };
+    expect(persisted.deferredChatterWakeups).toHaveLength(1);
+    expect(persisted.deferredChatterWakeups![0]).toMatchObject({
+      sessionId: fable.id,
+      messageId: held!.id,
+    });
+
+    // Daemon 2 boots from the same hq2Home and flushes the persisted held wakeup exactly ONCE!
+    const d2Children = new Map<string, AutoAckProtocolChild>();
+    const d2 = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(hq2Home),
+      boardRouter: makeRouter(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      spawnProtocolProcess: (_cmd, _args, opts) => {
+        const sid = opts.env?.HQ2_SESSION_ID ?? "unknown";
+        const child = new AutoAckProtocolChild();
+        d2Children.set(sid, child);
+        return child as unknown as ChildProcess;
+      },
+    });
+    cleanups.push(() => d2.shutdown({ stopSessions: true }).catch(() => {}));
+    await d2.start({ listenSocket: false });
+
+    const flushed = await d2.flushDeferredChatterWakeups();
+    expect(flushed.flushedMessages).toBeLessThanOrEqual(1);
+    // Allow any boot timer to settle and verify fable received the held sign-off EXACTLY ONCE
+    await new Promise((r) => setTimeout(r, 40));
+    const fableMsgs = d2Children.get(fable.id)?.receivedMessages ?? [];
+    expect(fableMsgs.filter((m) => m.includes("held sign-off before restart"))).toHaveLength(1);
+
+    // Subsequent flush is a no-op (zero duplicates)
+    const retryFlush = await d2.flushDeferredChatterWakeups();
+    expect(retryFlush).toEqual({ flushedMessages: 0, flushedWakeups: 0 });
+    expect(
+      (d2Children.get(fable.id)?.receivedMessages ?? []).filter((m) =>
+        m.includes("held sign-off before restart"),
+      ),
+    ).toHaveLength(1);
+
+    // Stopped sessions are pruned cleanly from deferredChatterWakeups without delivering
+    await d2.replyBoardThread(threadId, "@fable hold while running then stop", {
+      asProfile: neon.boardProfile,
+    });
+    await d2.stopSession(fable.id);
+    const prunedFlush = await d2.flushDeferredChatterWakeups({ nowMs: Date.now() + 6 * 60_000 });
+    expect(prunedFlush).toEqual({ flushedMessages: 0, flushedWakeups: 0 });
+    expect(d2.getSnapshot().chatterChannelNotices).toBeUndefined();
+  });
+
+  it("surfaces suppressedSessionIds & suppressedReason with held-wakeup wording on replyBoardThread, CLI, MCP, TUI toast, and onWakeupSuppressed callback", async () => {
     const { hq2Home, daemon, threadChannels } = createChatterDaemonHarness({
       chatterMaxWakeups: 1,
       chatterWindowMs: 5 * 60_000,
@@ -1796,14 +2030,15 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
     );
     expect(second?.hq2Delivery?.suppressedSessionIds).toHaveLength(2);
 
-    // CLI warning helper formats clear non-silent warning with teammate profiles
+    // CLI warning helper formats clear non-silent held-wakeup warning with teammate profiles
     const sessions = daemon.getSnapshot().sessions;
     const cliWarn = formatBoardWakeSuppressionWarning(second, sessions);
     expect(cliWarn).toContain("chatter_limit");
+    expect(cliWarn).toContain("held until the chatter window clears");
     expect(cliWarn).toContain("@improve-neon");
     expect(cliWarn).toContain("@improve-fable");
 
-    // MCP board_reply also includes a clear warning + suppressedSessionIds when chatter-suppressed
+    // MCP board_reply also includes a clear held-wakeup warning + suppressedSessionIds
     const mcpResult = await (
       daemon as unknown as {
         mcpServer: {
@@ -1825,12 +2060,14 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
       expect.arrayContaining([neon.id, fable.id]),
     );
     expect(mcpPayload.warning).toContain("chatter_limit");
+    expect(mcpPayload.warning).toContain("held until the chatter window clears");
     expect(mcpPayload.warning).toContain("@improve-neon");
     expect(mcpPayload.warning).toContain("@improve-fable");
 
-    // TUI delivery toast also reflects suppression honestly
+    // TUI delivery toast also reflects held wakeups honestly
     const toast = formatDeliveryStatusToast(second?.hq2Delivery, sessions);
     expect(toast).toContain("chatter_limit");
+    expect(toast).toContain("held until the chatter window clears");
     expect(toast).toContain("neon");
     expect(toast).toContain("fable");
 

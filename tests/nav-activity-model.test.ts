@@ -155,4 +155,67 @@ describe("Activity: needs you", () => {
     expect(awaiting[0]!.requestText).toBe(question);
     expect(requestKindWord(awaiting[0]!.kind)).toBe("decision");
   });
+
+  it("surfaces ONE deduplicated chatter-hold Activity item per channel, updates N in place, and clears once drained", () => {
+    const base = snap();
+    const withTwoHeld = buildActivityItems({
+      snapshot: {
+        ...base,
+        chatterChannelNotices: [
+          {
+            channel: "hq/web",
+            consecutiveTrips: 2,
+            heldWakeCount: 2,
+            latestThreadId: "th_loop",
+            updatedAt: "2026-12-12T09:10:00.000Z",
+          },
+        ],
+      },
+      threads: [],
+      transcriptsBySession: new Map(),
+      readState: emptyReadState(LONG_AGO),
+    });
+    expect(withTwoHeld.awaiting).toHaveLength(1);
+    expect(withTwoHeld.awaiting[0]).toMatchObject({
+      id: "chatter-hold:hq/web",
+      kind: "chatter_hold",
+      threadId: "th_loop",
+      title: "Agents in #hq/web are messaging each other a lot; 2 wakes held",
+      target: { kind: "team", teamId: "t_web" },
+    });
+    expect(requestKindWord(withTwoHeld.awaiting[0]!.kind)).toBe("chatter limit");
+
+    // Subsequent trip updates N in place with the same Activity item ID
+    const withThreeHeld = buildActivityItems({
+      snapshot: {
+        ...base,
+        chatterChannelNotices: [
+          {
+            channel: "hq/web",
+            consecutiveTrips: 3,
+            heldWakeCount: 3,
+            latestThreadId: "th_loop",
+            updatedAt: "2026-12-12T09:11:00.000Z",
+          },
+        ],
+      },
+      threads: [],
+      transcriptsBySession: new Map(),
+      readState: emptyReadState(LONG_AGO),
+    });
+    expect(withThreeHeld.awaiting).toHaveLength(1);
+    expect(withThreeHeld.awaiting[0]!.id).toBe("chatter-hold:hq/web");
+    expect(withThreeHeld.awaiting[0]!.title).toBe(
+      "Agents in #hq/web are messaging each other a lot; 3 wakes held",
+    );
+
+    // Cleared once held wakes drain or a human posts
+    const cleared = buildActivityItems({
+      snapshot: base,
+      threads: [],
+      transcriptsBySession: new Map(),
+      readState: emptyReadState(LONG_AGO),
+    });
+    expect(cleared.awaiting).toEqual([]);
+  });
 });

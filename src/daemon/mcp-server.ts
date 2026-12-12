@@ -1095,7 +1095,7 @@ export class Hq2McpServer {
     });
     return {
       ...msg,
-      warning: `Message posted, but wakeup was suppressed (${reason}) for ${targets.join(", ")} — channel hit the anti-loop chatter limit.`,
+      warning: `Message posted, but wakeup for ${targets.join(", ")} is held until the chatter window clears (${reason}).`,
     };
   }
 }

@@ -250,6 +250,8 @@ export interface SuppressedWakeup {
   channel: string;
   author: string;
   sessionIds: string[];
+  /** Full wakeup decisions held for this message so hq2d can defer & flush them without data loss. */
+  wakeups: WakeupDecision[];
   reason: WakeupSuppressionReason;
 }
 
@@ -1772,12 +1774,17 @@ export class BoardRouter {
       if (!isHuman) {
         if (this.isChannelChatterTripped(channel, nowMs)) {
           const author = msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "agent";
+          const heldWakeups: WakeupDecision[] = matchedRecipients.map(({ session, reason }) => ({
+            sessionId: session.id,
+            event: makeEvent(reason),
+          }));
           const entry: SuppressedWakeup = {
             messageId: msg.id,
             threadId,
             channel,
             author,
             sessionIds: matchedRecipients.map((r) => r.session.id),
+            wakeups: heldWakeups,
             reason: "chatter_limit",
           };
           suppressed.push(entry);
@@ -1811,6 +1818,25 @@ export class BoardRouter {
     if (!bucket) return false;
     bucket.timestamps = bucket.timestamps.filter((t) => nowMs - t <= this.chatterWindowMs);
     return bucket.timestamps.length >= this.chatterMaxWakeups;
+  }
+
+  /**
+   * Returns milliseconds until this channel's rolling chatter bucket has at least one free slot
+   * (`0` if a slot is available immediately).
+   */
+  getChannelChatterNextSlotDelayMs(channel: string, nowMs = Date.now()): number {
+    const key = normalizeChannel(channel);
+    const bucket = this.chatterByChannel.get(key);
+    if (!bucket) return 0;
+    bucket.timestamps = bucket.timestamps.filter((t) => nowMs - t <= this.chatterWindowMs);
+    if (bucket.timestamps.length < this.chatterMaxWakeups) {
+      if (bucket.timestamps.length === 0) {
+        this.chatterByChannel.delete(key);
+      }
+      return 0;
+    }
+    const oldest = bucket.timestamps[0]!;
+    return Math.max(1, oldest + this.chatterWindowMs - nowMs + 1);
   }
 
   /**

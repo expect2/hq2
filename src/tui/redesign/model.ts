@@ -373,6 +373,7 @@ export type ActivityItemKind =
   | "work_cleanup"
   | "session_error"
   | "undelivered_message"
+  | "chatter_hold"
   | "review"
   | "mention"
   /** A thread with unread replies that are for the human. */
@@ -837,6 +838,36 @@ export function buildActivityItems(options: {
     });
   }
 
+  // 3d. Channel anti-loop chatter holds (one deduplicated item per channel after >= 2 consecutive trips)
+  for (const notice of snapshot.chatterChannelNotices ?? []) {
+    const chan = normalizeChannel(notice.channel);
+    if (!chan || removedChannels.has(chan)) continue;
+    const team = teamsByChannel.get(chan);
+    const group = groupsByChannel.get(chan);
+    const target: WorkspaceNavTarget = team
+      ? { kind: "team", teamId: team.id }
+      : group
+        ? { kind: "group", groupId: group.id }
+        : { kind: "activity" };
+    const placeLabel = team ? `#${team.name}` : group ? `#${group.name}` : `#${chan}`;
+    const wakesLabel = notice.heldWakeCount === 1 ? "1 wake held" : `${notice.heldWakeCount} wakes held`;
+    const message = `Agents in #${chan} are messaging each other a lot; ${wakesLabel}`;
+    awaiting.push({
+      id: `chatter-hold:${chan}`,
+      group: "awaiting",
+      kind: "chatter_hold",
+      title: message,
+      detail: message,
+      requestText: message,
+      authorLabel: "hq2",
+      placeLabel,
+      createdAt: notice.updatedAt,
+      unread: true,
+      target,
+      ...(notice.latestThreadId ? { threadId: notice.latestThreadId } : {}),
+    });
+  }
+
   // 4. Open Board decisions/questions and mentions/review requests
   const vercelUser = snapshot.boardAuth?.vercelUser?.toLowerCase();
   const vercelUserId = snapshot.boardAuth?.vercelUserId?.trim();
@@ -1199,7 +1230,9 @@ export function formatDeliveryStatusToast(
   const parts: string[] = [];
   if (suppressed.length > 0) {
     const who = suppressed.join(", ");
-    parts.push(`${who} wakeup suppressed (${delivery.suppressedReason ?? "chatter_limit"})`);
+    parts.push(
+      `${who} wakeup held until the chatter window clears (${delivery.suppressedReason ?? "chatter_limit"})`,
+    );
   }
   if (rejected.length > 0) parts.push(busyDeliveryText(rejected, "rejected"));
   if (steered.length > 0) parts.push(busyDeliveryText(steered, "steered"));
