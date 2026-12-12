@@ -1927,6 +1927,34 @@ describe("Onboarding Batch D (R3, R4, R6)", () => {
     });
     expect(staleMsg).toContain("stale/recycled PID (55501)");
     expect(staleMsg).toContain("hq2 restart");
+
+    // When hq2d.pid does not exist and socket connect fails with ENOENT -> clear not-running diagnostic
+    const emptyHome = makeTempDir("hq2-r4-doctor-empty-");
+    const enoentErr = Object.assign(new Error("connect ENOENT"), { code: "ENOENT" });
+    const notRunningMsg = formatDaemonConnectFailureDiagnosis(enoentErr, {
+      hq2Home: emptyHome,
+      platform: "linux",
+    });
+    expect(notRunningMsg).toBe(
+      `hq2d is not running at ${join(emptyHome, "hq2d.sock")}. Run hq2 or hq2 restart to start it.`,
+    );
+  });
+
+  it("R4: `hq2 doctor` does not auto-start a failing daemon when hq2d is stopped and fails fast with a clear message", async () => {
+    const emptyHome = makeTempDir("hq2-r4-doctor-nostart-");
+    const prevHome = process.env.HQ2_HOME;
+    process.env.HQ2_HOME = emptyHome;
+    try {
+      const startedAt = Date.now();
+      await expect(runCli(["doctor"])).rejects.toThrow(
+        new RegExp(`hq2d is not running at .*hq2d\\.sock\\. Run hq2 or hq2 restart to start it\\.`),
+      );
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(existsSync(join(emptyHome, "hq2d.pid"))).toBe(false);
+    } finally {
+      if (prevHome === undefined) delete process.env.HQ2_HOME;
+      else process.env.HQ2_HOME = prevHome;
+    }
   });
 
   it("R6: `hq2 team start` blocks uninstalled CLI with install hint unless --allow-missing-cli is passed", async () => {
@@ -1982,6 +2010,56 @@ describe("Onboarding Batch D (R3, R4, R6)", () => {
         "1",
       ]);
       expect(createCalls).toHaveLength(2);
+
+      // 4. Unconditionally calls harnesses.refresh even when snap.harnesses already has stale entries
+      let refreshCount = 0;
+      const staleFalseClient = {
+        snapshot: async () => makeSnapshot({ harnesses: makeFakeHarnessProbes([]) }), // stale: claude available: false
+        call: async (method: string, params?: unknown) => {
+          if (method === "harnesses.refresh") {
+            refreshCount += 1;
+            return makeFakeHarnessProbes(["claude"]); // freshly installed claude!
+          }
+          if (method === "team.create") {
+            createCalls.push(params);
+            return {
+              team: {
+                id: "t-r6-fresh",
+                name: "gamma",
+                boardChannel: "hq/gamma",
+                cwd: "/tmp",
+                createdAt: new Date().toISOString(),
+              },
+              sessions: [],
+            };
+          }
+          return [];
+        },
+      } as unknown as Hq2Client;
+      await handleTeam(staleFalseClient, ["start", "gamma", "--harness", "claude", "--agents", "1"]);
+      expect(refreshCount).toBe(1);
+      expect(createCalls).toHaveLength(3);
+
+      // 5. Conversely, catches newly uninstalled CLI when snap.harnesses still had stale available: true
+      let removedRefreshCount = 0;
+      const staleTrueClient = {
+        snapshot: async () => makeSnapshot({ harnesses: makeFakeHarnessProbes(["claude"]) }), // stale: available: true
+        call: async (method: string, params?: unknown) => {
+          if (method === "harnesses.refresh") {
+            removedRefreshCount += 1;
+            return makeFakeHarnessProbes([]); // claude was uninstalled!
+          }
+          if (method === "team.create") {
+            createCalls.push(params);
+          }
+          return [];
+        },
+      } as unknown as Hq2Client;
+      await expect(
+        handleTeam(staleTrueClient, ["start", "delta", "--harness", "claude", "--agents", "1"]),
+      ).rejects.toThrow(/Claude Code isn’t installed — install with:/);
+      expect(removedRefreshCount).toBe(1);
+      expect(createCalls).toHaveLength(3);
     } finally {
       logSpy.mockRestore();
     }

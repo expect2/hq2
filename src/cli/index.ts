@@ -349,7 +349,9 @@ export async function runCli(argv: string[]): Promise<void> {
     return;
   }
 
-  const client = new Hq2Client();
+  const client = new Hq2Client(
+    cmd === "doctor" || cmd === "diag" ? { autoStart: false } : undefined,
+  );
   try {
     switch (cmd) {
       case "doctor":
@@ -1565,13 +1567,11 @@ export async function handleTeam(client: Hq2Client, args: string[]): Promise<voi
 
     if (slots.length > 0 && !flags.has("allow-missing-cli")) {
       let snap = await client.snapshot();
-      if (snap.harnesses.length === 0) {
-        const refreshed = await client
-          .call<DaemonSnapshot["harnesses"]>("harnesses.refresh")
-          .catch(() => null);
-        if (refreshed) {
-          snap = { ...snap, harnesses: refreshed };
-        }
+      const refreshed = await client
+        .call<DaemonSnapshot["harnesses"]>("harnesses.refresh")
+        .catch(() => null);
+      if (Array.isArray(refreshed) && refreshed.length > 0) {
+        snap = { ...snap, harnesses: refreshed };
       }
       validateTeamSlotHarnesses(slots, snap);
     }
@@ -4427,7 +4427,7 @@ export function formatDaemonConnectFailureDiagnosis(
   const inspectPid = options?.inspectPid ?? inspectExistingDaemonPid;
   const pidInfo = inspectPid(paths.pidPath);
   if (pidInfo.pid === null && !existsSync(paths.pidPath)) {
-    return null;
+    return `hq2d is not running at ${paths.socketPath}. Run hq2 or hq2 restart to start it.`;
   }
 
   if (pidInfo.sandboxBlocked) {

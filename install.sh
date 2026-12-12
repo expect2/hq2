@@ -329,7 +329,13 @@ else
   if [ -f "$HQ2_HOME/hq2d.pid" ]; then
     RUNNING_PID="$(tr -d '[:space:]' < "$HQ2_HOME/hq2d.pid" 2>/dev/null || true)"
     if [ -n "$RUNNING_PID" ] && kill -0 "$RUNNING_PID" 2>/dev/null; then
-      RUNNING_CMD="$(ps -p "$RUNNING_PID" -o command= 2>/dev/null || true)"
+      RUNNING_CMD=""
+      if [ -r "/proc/$RUNNING_PID/cmdline" ]; then
+        RUNNING_CMD="$(tr '\0' ' ' < "/proc/$RUNNING_PID/cmdline" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
+      fi
+      if [ -z "$RUNNING_CMD" ]; then
+        RUNNING_CMD="$(ps -p "$RUNNING_PID" -o command= 2>/dev/null || true)"
+      fi
       HQ2D_CMD_RE='^([^[:space:]]*/)?hq2d([[:space:]]|$)|^([^[:space:]]*/)?(bun|node)[[:space:]]+(run[[:space:]]+)?([^[:space:]]*/)?hq2d\.mjs([[:space:]]|$)|^([^[:space:]]*/)?hq2d\.mjs([[:space:]]|$)|^(([^[:space:]]*/)?(bun|node)[[:space:]]+(run[[:space:]]+)?)?([^[:space:]]*/)?hq2(\.mjs)?[[:space:]]+daemon([[:space:]]|$)|^([^[:space:]]*/)?(bun|node)[[:space:]]+(run[[:space:]]+)?([^[:space:]]*/)?src/daemon/entry\.ts([[:space:]]|$)'
       if printf "%s" "$RUNNING_CMD" | grep -Eq "$HQ2D_CMD_RE"; then
         warn "An unmanaged hq2d process (pid $RUNNING_PID) is already running and boot setup was skipped (HQ2_SKIP_BOOT=1). Restart it (e.g. 'hq2 down && hq2') so it picks up the new build."
