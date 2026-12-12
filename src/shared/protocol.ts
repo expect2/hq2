@@ -997,6 +997,10 @@ export interface MessageDeliveryStatus {
   steeredSessionIds: string[];
   queuedSessionIds: string[];
   rejectedSessionIds?: string[];
+  /** Sessions whose wakeup was suppressed (e.g. by the channel anti-loop chatter circuit breaker). */
+  suppressedSessionIds?: string[];
+  /** Machine-readable reason why wakeups in `suppressedSessionIds` were suppressed. */
+  suppressedReason?: "chatter_limit";
   /** True when the message is held in unassignedRoleQueue because no eligible point person could receive it. */
   held?: boolean;
   /** Human-readable reason when a role message is held/undelivered (e.g. all teammates unavailable/crashed). */
@@ -1079,6 +1083,8 @@ export interface Hq2DaemonState {
   pendingWorkCleanups?: PendingWorkCleanupRequest[];
   /** Role-addressed messages currently held because no eligible agent was available to receive them. */
   heldRoleMessages?: HeldRoleMessage[];
+  /** Deduplicated per-channel chatter notices surfaced after >= 2 consecutive chatter trips while wakes are held. */
+  chatterChannelNotices?: ChatterChannelNotice[];
   /** Durable teleport move records keyed by sessionId for crash-safe owner/generation reconciliation. */
   teleportMoves?: Record<string, TeleportMoveRecord>;
   /** Durable per-session delivered outbox & Board message IDs (capped to 500 per session) for cross-host dedupe. */
@@ -1091,6 +1097,69 @@ export interface Hq2DaemonState {
   remoteWakeupReceipts?: Record<string, RemoteWakeupReceipt>;
   /** Monotonic epoch-ms watermark of the newest evicted/expired remote wakeup receipt (blocks late replay). */
   remoteWakeupReceiptWatermarkMs?: number;
+  /** Deduplicated peer wakeups held by the channel anti-loop chatter circuit breaker (pruned on delivery or session stop/removal). */
+  deferredChatterWakeups?: DeferredChatterWakeup[];
+  /** Consecutive chatter circuit-breaker trip count per normalized channel (reset on pass or authorized human message). */
+  chatterConsecutiveTrips?: Record<string, number>;
+  /** Unresolved uncertain deferred chatter deliveries awaiting human review (cleared when an authorized human posts in the channel). */
+  chatterUncertainDeliveries?: ChatterUncertainDelivery[];
+}
+
+export interface DeferredChatterWakeup {
+  /** Normalized channel (without leading `#`). */
+  channel: string;
+  /** Target session ID whose wakeup is held. */
+  sessionId: string;
+  /** Originating Board/local message ID (dedupe key: `${sessionId}::${messageId}`). */
+  messageId: string;
+  /** Originating thread ID. */
+  threadId: string;
+  /** Originating author profile/handle for structured logging. */
+  author: string;
+  /** Full wakeup event ready to dispatch once a chatter slot opens or an authorized human posts. */
+  event: WakeupEvent;
+  /** ISO timestamp when this wakeup was held. */
+  heldAt: string;
+  /** ISO timestamp persisted right BEFORE the native prompt write (two-phase crash-recovery marker). */
+  submittingAt?: string;
+}
+
+export interface ChatterUncertainDelivery {
+  /** Normalized channel (without leading `#`). */
+  channel: string;
+  /** Originating thread ID. */
+  threadId: string;
+  /** Originating message ID. */
+  messageId: string;
+  /** Target session ID whose delivery outcome was uncertain. */
+  sessionId: string;
+  /** Optional display name of the target session. */
+  sessionName?: string;
+  /** ISO timestamp when the uncertain outcome was recorded. */
+  at: string;
+}
+
+export interface ChatterChannelNotice {
+  /** Normalized channel (without leading `#`). */
+  channel: string;
+  /** Consecutive chatter trip count (>= 2 when surfaced for held wakes). */
+  consecutiveTrips: number;
+  /** Current number of held wakes waiting in this channel. */
+  heldWakeCount: number;
+  /** Most recent thread ID where a wake was held. */
+  latestThreadId?: string;
+  /** Count of unresolved uncertain deferred deliveries in this channel. */
+  uncertainCount?: number;
+  /** Most recent uncertain deferred delivery in this channel. */
+  latestUncertain?: {
+    threadId: string;
+    messageId: string;
+    sessionId: string;
+    sessionName?: string;
+    at: string;
+  };
+  /** ISO timestamp when this notice was last updated. */
+  updatedAt: string;
 }
 
 export interface PersistedQueuedPrompt {
@@ -1155,6 +1224,8 @@ export interface DaemonSnapshot {
   pendingWorkCleanups?: PendingWorkCleanupRequest[];
   /** Role-addressed messages currently held because no eligible agent was available to receive them. */
   heldRoleMessages?: HeldRoleMessage[];
+  /** Deduplicated per-channel chatter notices surfaced after >= 2 consecutive chatter trips while wakes are held. */
+  chatterChannelNotices?: ChatterChannelNotice[];
   pluginViews: PluginViewRegistration[];
   plugins: InstalledPluginStatus[];
   /** Additive redesign workspace state (groups, point person, layouts; bulk local messages fetched via RPC). */

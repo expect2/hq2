@@ -63,6 +63,8 @@ export interface WorkspaceRoutingContext {
   onDecisionThreadRoot?: (threadId: string, authorProfile: string) => void;
   /** Called when an unmentioned team/group human message cannot be assigned yet because all running members are unavailable. */
   onWaitingRoleMessage?: (item: HeldRoleMessage) => void;
+  /** Called when a non-human message's wakeups are suppressed by the channel anti-loop chatter circuit breaker. */
+  onWakeupSuppressed?: (suppressed: SuppressedWakeup) => void;
 }
 
 const RUNNER_MAX_BUFFER = 16 * 1024 * 1024;
@@ -238,6 +240,24 @@ export function resolveBoardTarget(
 export interface WakeupDecision {
   sessionId: string;
   event: WakeupEvent;
+}
+
+export type WakeupSuppressionReason = "chatter_limit";
+
+export interface SuppressedWakeup {
+  messageId: string;
+  threadId: string;
+  channel: string;
+  author: string;
+  sessionIds: string[];
+  /** Full wakeup decisions held for this message so hq2d can defer & flush them without data loss. */
+  wakeups: WakeupDecision[];
+  reason: WakeupSuppressionReason;
+}
+
+export interface EvaluateWakeupsResult {
+  wakeups: WakeupDecision[];
+  suppressed: SuppressedWakeup[];
 }
 
 export interface ChatterBucket {
@@ -1224,6 +1244,7 @@ export class BoardRouter {
     messages: BoardMessage[];
     candidateMessages?: BoardMessage[];
     wakeups: WakeupDecision[];
+    suppressed?: SuppressedWakeup[];
     cursor?: string;
     lastMessageAt?: string;
   }> {
@@ -1232,6 +1253,7 @@ export class BoardRouter {
         messages: [],
         candidateMessages: [],
         wakeups: [],
+        suppressed: [],
         cursor: this.cursor,
         lastMessageAt: this.getLastMessageAt(),
       };
@@ -1355,6 +1377,7 @@ export class BoardRouter {
           messages: newlySeen,
           candidateMessages: [],
           wakeups: [],
+          suppressed: [],
           cursor: this.cursor,
           lastMessageAt,
         };
@@ -1400,11 +1423,18 @@ export class BoardRouter {
         return true;
       });
 
-      const wakeups = this.evaluateWakeups(wakeupCandidates, sessions, teams, nowMs, workspace);
+      const { wakeups, suppressed } = this.evaluateWakeupsDetailed(
+        wakeupCandidates,
+        sessions,
+        teams,
+        nowMs,
+        workspace,
+      );
       return {
         messages: newlySeen,
         candidateMessages: wakeupCandidates,
         wakeups,
+        suppressed,
         cursor: this.cursor,
         lastMessageAt,
       };
@@ -1431,6 +1461,20 @@ export class BoardRouter {
     nowMs = Date.now(),
     workspace?: WorkspaceRoutingContext,
   ): WakeupDecision[] {
+    return this.evaluateWakeupsDetailed(newMessages, sessions, teams, nowMs, workspace).wakeups;
+  }
+
+  /**
+   * Same wakeup matching + per-message anti-loop chatter circuit breaker as `evaluateWakeups()`,
+   * also returning structured suppression records whenever the chatter breaker drops wakeups.
+   */
+  evaluateWakeupsDetailed(
+    newMessages: BoardMessage[],
+    sessions: AgentSession[],
+    teams: Team[],
+    nowMs = Date.now(),
+    workspace?: WorkspaceRoutingContext,
+  ): EvaluateWakeupsResult {
     const teamsById = new Map(teams.map((t) => [t.id, t]));
     const teamsByChannel = new Map(teams.map((t) => [normalizeChannel(t.boardChannel), t]));
     const groupsByChannel = new Map(
@@ -1452,6 +1496,7 @@ export class BoardRouter {
       }
     }
     const decisions: WakeupDecision[] = [];
+    const suppressed: SuppressedWakeup[] = [];
     const processedIds = new Set<string>();
 
     for (const msg of newMessages) {
@@ -1479,7 +1524,7 @@ export class BoardRouter {
 
       // Authorization gate for human / external synced messages:
       // unauthorized external messages remain visible in thread (board.activity),
-      // but NEVER wake or steer persistent agents.
+      // but NEVER wake or steer persistent agents (and NEVER reset channel chatter).
       if (
         isHuman &&
         !isAuthorizedHumanMessage(msg, workspace?.authorizedHumanIds, {
@@ -1488,6 +1533,11 @@ export class BoardRouter {
         })
       ) {
         continue;
+      }
+
+      // Authorized human activity in a channel resets its anti-loop chatter counter.
+      if (isHuman) {
+        this.resetChannelChatter(channel);
       }
 
       const removedGuestsInThread = new Set(
@@ -1675,6 +1725,9 @@ export class BoardRouter {
         workspace?.onAmbiguousMention?.(ambiguity);
         continue;
       }
+      // Collect all matching recipients for this message first, then enforce the anti-loop
+      // chatter circuit breaker ONCE per triggering non-human message (not per recipient fanout!).
+      const matchedRecipients: Array<{ session: AgentSession; reason: WakeupEvent["reason"] }> = [];
       for (const session of boardEligibleSessions) {
         if (session.desiredState !== "running") continue;
         if (!session.boardProfile) continue;
@@ -1709,22 +1762,47 @@ export class BoardRouter {
 
         if (!explicitMention && !humanReplyInAgentThread) continue;
 
-        // Anti-loop chatter circuit breaker (human replies always bypass!)
-        if (!isHuman && this.isChannelChatterTripped(channel, nowMs)) {
+        matchedRecipients.push({
+          session,
+          reason: explicitMention ? "mention" : "human_reply",
+        });
+      }
+
+      if (matchedRecipients.length === 0) continue;
+
+      // Anti-loop chatter circuit breaker (checked & recorded once per message; human replies always bypass!)
+      if (!isHuman) {
+        if (this.isChannelChatterTripped(channel, nowMs)) {
+          const author = msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "agent";
+          const heldWakeups: WakeupDecision[] = matchedRecipients.map(({ session, reason }) => ({
+            sessionId: session.id,
+            event: makeEvent(reason),
+          }));
+          const entry: SuppressedWakeup = {
+            messageId: msg.id,
+            threadId,
+            channel,
+            author,
+            sessionIds: matchedRecipients.map((r) => r.session.id),
+            wakeups: heldWakeups,
+            reason: "chatter_limit",
+          };
+          suppressed.push(entry);
+          workspace?.onWakeupSuppressed?.(entry);
           continue;
         }
-        if (!isHuman) {
-          this.recordChannelWakeup(channel, nowMs);
-        }
+        this.recordChannelWakeup(channel, nowMs);
+      }
 
+      for (const { session, reason } of matchedRecipients) {
         decisions.push({
           sessionId: session.id,
-          event: makeEvent(explicitMention ? "mention" : "human_reply"),
+          event: makeEvent(reason),
         });
       }
     }
 
-    return decisions;
+    return { wakeups: decisions, suppressed };
   }
 
   /**
@@ -1743,6 +1821,25 @@ export class BoardRouter {
   }
 
   /**
+   * Returns milliseconds until this channel's rolling chatter bucket has at least one free slot
+   * (`0` if a slot is available immediately).
+   */
+  getChannelChatterNextSlotDelayMs(channel: string, nowMs = Date.now()): number {
+    const key = normalizeChannel(channel);
+    const bucket = this.chatterByChannel.get(key);
+    if (!bucket) return 0;
+    bucket.timestamps = bucket.timestamps.filter((t) => nowMs - t <= this.chatterWindowMs);
+    if (bucket.timestamps.length < this.chatterMaxWakeups) {
+      if (bucket.timestamps.length === 0) {
+        this.chatterByChannel.delete(key);
+      }
+      return 0;
+    }
+    const oldest = bucket.timestamps[0]!;
+    return Math.max(1, oldest + this.chatterWindowMs - nowMs + 1);
+  }
+
+  /**
    * Checks and records a chatter budget slot for direct agent-to-agent messaging.
    * Returns `false` if the pair/channel has exceeded `chatterMaxWakeups` within `chatterWindowMs`.
    */
@@ -1750,6 +1847,22 @@ export class BoardRouter {
     if (this.isChannelChatterTripped(key, nowMs)) return false;
     this.recordChannelWakeup(key, nowMs);
     return true;
+  }
+
+  /**
+   * Releases one previously reserved chatter budget slot matching `timestampMs`
+   * (used when every recipient of a flushed deferred message fails pre-write before any frame is sent).
+   */
+  releaseChatterBudgetSlot(channel: string, timestampMs: number): void {
+    const key = normalizeChannel(channel);
+    const bucket = this.chatterByChannel.get(key);
+    if (!bucket) return;
+    const idx = bucket.timestamps.lastIndexOf(timestampMs);
+    if (idx === -1) return;
+    bucket.timestamps.splice(idx, 1);
+    if (bucket.timestamps.length === 0) {
+      this.chatterByChannel.delete(key);
+    }
   }
 
   private recordChannelWakeup(channel: string, nowMs: number): void {
@@ -1772,6 +1885,7 @@ export class BoardRouter {
         messages: BoardMessage[];
         candidateMessages?: BoardMessage[];
         wakeups: WakeupDecision[];
+        suppressed?: SuppressedWakeup[];
         cursor?: string;
         lastMessageAt?: string;
       }) => void)
@@ -1787,6 +1901,7 @@ export class BoardRouter {
       messages: BoardMessage[];
       candidateMessages?: BoardMessage[];
       wakeups: WakeupDecision[];
+      suppressed?: SuppressedWakeup[];
       cursor?: string;
       lastMessageAt?: string;
     }) => void,
@@ -1799,7 +1914,7 @@ export class BoardRouter {
         const { sessions, teams, workspace } = getState();
         if (teams.length === 0 && !this.getResolvedTarget().configured) return;
         const res = await this.pollOnce(sessions, teams, Date.now(), workspace);
-        if (res.messages.length > 0 || res.wakeups.length > 0) {
+        if (res.messages.length > 0 || res.wakeups.length > 0 || (res.suppressed?.length ?? 0) > 0) {
           onResult(res);
         }
       } catch {
