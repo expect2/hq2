@@ -15,6 +15,40 @@ import { fileURLToPath } from "node:url";
 import { getHq2Paths } from "../shared/paths.js";
 import type { DaemonEvent, DaemonSnapshot } from "../shared/protocol.js";
 import { type Hq2HandshakePayload, NdjsonRpcPeer } from "../shared/rpc-stdio.js";
+import {
+  type EndpointSupervisorInspection,
+  type InspectEndpointSupervisorOptions,
+  inspectEndpointSupervisor,
+  nudgeEndpointSupervisor,
+  sameFilesystemEndpointPath,
+  type ServiceManagerKind,
+  type SupervisorExecFile,
+} from "./supervisor.js";
+
+export {
+  inspectEndpointSupervisor,
+  nudgeEndpointSupervisor,
+  sameFilesystemEndpointPath,
+  type EndpointSupervisorInspection,
+  type InspectEndpointSupervisorOptions,
+  type ServiceManagerKind,
+  type SupervisorExecFile,
+};
+
+export interface DaemonSupervisorHooks {
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  uid?: number | null;
+  env?: NodeJS.ProcessEnv;
+  execFile?: SupervisorExecFile;
+  inspectSupervisor?: (endpoint: DaemonEndpoint) => Promise<EndpointSupervisorInspection>;
+  nudgeSupervisor?: (
+    inspection: Extract<EndpointSupervisorInspection, { kind: "managed" }>,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  spawnDaemon?: (options: { hq2Home: string; hostAlias?: string; ide2Bin?: string }) => void;
+  /** Override wait budget (ms) when deferring to a managed supervisor (default: Math.max(connectTimeoutMs, 15_000)). */
+  managedWaitTimeoutMs?: number;
+}
 
 export interface Hq2ClientOptions {
   hq2Home?: string;
@@ -24,6 +58,8 @@ export interface Hq2ClientOptions {
   autoReconnect?: boolean;
   /** Base reconnect polling interval in ms after a daemon disconnect (default: 200). */
   reconnectIntervalMs?: number;
+  /** Optional supervisor inspection/nudge/spawn overrides (primarily for testing and platform injection). */
+  supervisor?: DaemonSupervisorHooks;
 }
 
 export interface DaemonEndpoint {
@@ -216,6 +252,49 @@ function releaseStartLock(lockPath: string | null): void {
   }
 }
 
+const MANAGED_SUPERVISOR_MIN_WAIT_MS = 15_000;
+
+async function inspectSupervisorForClient(
+  endpoint: DaemonEndpoint,
+  hooks?: DaemonSupervisorHooks,
+): Promise<EndpointSupervisorInspection> {
+  if (hooks?.inspectSupervisor) {
+    return hooks.inspectSupervisor(endpoint);
+  }
+  return inspectEndpointSupervisor({
+    hq2Home: endpoint.hq2Home,
+    socketPath: endpoint.socketPath,
+    platform: hooks?.platform,
+    homeDir: hooks?.homeDir,
+    uid: hooks?.uid,
+    env: hooks?.env,
+    execFile: hooks?.execFile,
+  });
+}
+
+async function nudgeSupervisorForClient(
+  inspection: Extract<EndpointSupervisorInspection, { kind: "managed" }>,
+  hooks?: DaemonSupervisorHooks,
+): Promise<{ ok: boolean; error?: string }> {
+  if (hooks?.nudgeSupervisor) {
+    return hooks.nudgeSupervisor(inspection);
+  }
+  return nudgeEndpointSupervisor({
+    inspection,
+    uid: hooks?.uid,
+    execFile: hooks?.execFile,
+  });
+}
+
+function formatManagerQueryFailedError(
+  endpoint: DaemonEndpoint,
+  inspection: Extract<EndpointSupervisorInspection, { kind: "manager_query_failed" }>,
+): Error {
+  return new Error(
+    `Refusing to spawn an unmanaged hq2d for ${endpoint.socketPath}: this endpoint is managed by ${inspection.manager} (${inspection.serviceFilePath}), but querying ${inspection.manager} failed (${inspection.error}). Restore ${inspection.manager} access or run \`hq2 restart\`.`,
+  );
+}
+
 export async function connectOrStartDaemonSocket(options?: {
   hq2Home?: string;
   autoStart?: boolean;
@@ -223,10 +302,12 @@ export async function connectOrStartDaemonSocket(options?: {
   connectTimeoutMs?: number;
   hostAlias?: string;
   ide2Bin?: string;
+  supervisor?: DaemonSupervisorHooks;
 }): Promise<{ socket: Socket; endpoint: DaemonEndpoint }> {
   const endpoint = resolveDaemonEndpoint({ hq2Home: options?.hq2Home });
   const autoStart = options?.autoStart ?? true;
   const connectTimeoutMs = options?.connectTimeoutMs ?? 8_000;
+  const hooks = options?.supervisor;
 
   let initialError: unknown;
   try {
@@ -246,8 +327,47 @@ export async function connectOrStartDaemonSocket(options?: {
     );
   }
 
-  const canSpawn =
-    !existing.alive && (options?.allowStartInsideSession === true || !process.env.HQ2_SESSION_ID);
+  const supervisor = await inspectSupervisorForClient(endpoint, hooks);
+  if (supervisor.kind === "manager_query_failed") {
+    throw formatManagerQueryFailedError(endpoint, supervisor);
+  }
+
+  const canAct = options?.allowStartInsideSession === true || !process.env.HQ2_SESSION_ID;
+
+  if (supervisor.kind === "managed") {
+    let nudgeError: string | undefined;
+    if (canAct) {
+      const nudgeRes = await nudgeSupervisorForClient(supervisor, hooks);
+      if (!nudgeRes.ok && nudgeRes.error) {
+        nudgeError = nudgeRes.error;
+      }
+    }
+
+    const waitBudget =
+      hooks?.managedWaitTimeoutMs ?? Math.max(connectTimeoutMs, MANAGED_SUPERVISOR_MIN_WAIT_MS);
+    const deadline = Date.now() + waitBudget;
+    let lastError: unknown = initialError;
+
+    while (true) {
+      try {
+        const socket = await connectUnixSocket(endpoint.socketPath);
+        return { socket, endpoint };
+      } catch (err) {
+        lastError = err;
+      }
+      if (Date.now() >= deadline) break;
+      await delay(Math.min(100, Math.max(1, deadline - Date.now())));
+    }
+
+    const detail = lastError instanceof Error ? lastError.message : String(lastError);
+    const nudgeNote = nudgeError ? `; supervisor nudge failed: ${nudgeError}` : "";
+    throw new Error(
+      `Unable to connect to ${supervisor.manager}-managed hq2d (${supervisor.serviceId}) at ${endpoint.socketPath} after waiting ${waitBudget}ms: ${detail}${nudgeNote}`,
+    );
+  }
+
+  const canSpawn = !existing.alive && canAct;
+  const doSpawn = hooks?.spawnDaemon ?? spawnBackgroundDaemon;
 
   let lockPath: string | null = null;
   let spawned = false;
@@ -258,7 +378,7 @@ export async function connectOrStartDaemonSocket(options?: {
     lockPath = tryAcquireStartLock(endpoint.hq2Home);
     if (!lockPath) return;
     if (!inspectExistingDaemonPid(endpoint.pidPath).alive) {
-      spawnBackgroundDaemon({
+      doSpawn({
         hq2Home: endpoint.hq2Home,
         hostAlias: options?.hostAlias,
         ide2Bin: options?.ide2Bin,
@@ -313,6 +433,7 @@ export class Hq2Client {
   private readonly connectTimeoutMs: number;
   private readonly autoReconnect: boolean;
   private readonly reconnectIntervalMs: number;
+  private readonly supervisorHooks?: DaemonSupervisorHooks;
   private readonly eventListeners = new Set<(event: DaemonEvent) => void>();
   private closedByUser = false;
   private hasConnectedOnce = false;
@@ -329,6 +450,7 @@ export class Hq2Client {
     this.connectTimeoutMs = options?.connectTimeoutMs ?? 8_000;
     this.autoReconnect = options?.autoReconnect ?? true;
     this.reconnectIntervalMs = Math.max(25, options?.reconnectIntervalMs ?? 200);
+    this.supervisorHooks = options?.supervisor;
   }
 
   get handshake(): Hq2HandshakePayload | null {
@@ -361,9 +483,53 @@ export class Hq2Client {
       );
     }
 
+    const endpoint: DaemonEndpoint = {
+      hq2Home: this.hq2Home,
+      socketPath: this.socketPath,
+      pidPath: this.pidPath,
+    };
+    const supervisor = await inspectSupervisorForClient(endpoint, this.supervisorHooks);
+    if (supervisor.kind === "manager_query_failed") {
+      throw formatManagerQueryFailedError(endpoint, supervisor);
+    }
+
+    if (supervisor.kind === "managed") {
+      let nudgeError: string | undefined;
+      if (!process.env.HQ2_SESSION_ID) {
+        const nudgeRes = await nudgeSupervisorForClient(supervisor, this.supervisorHooks);
+        if (!nudgeRes.ok && nudgeRes.error) {
+          nudgeError = nudgeRes.error;
+        }
+      }
+
+      const waitBudget =
+        this.supervisorHooks?.managedWaitTimeoutMs ??
+        Math.max(this.connectTimeoutMs, MANAGED_SUPERVISOR_MIN_WAIT_MS);
+      const deadline = Date.now() + waitBudget;
+      let lastError: unknown = initialError;
+
+      while (!this.closedByUser) {
+        try {
+          await this.tryConnectOnce();
+          return;
+        } catch (err) {
+          lastError = err;
+        }
+        if (Date.now() >= deadline) break;
+        await delay(Math.min(120, Math.max(1, deadline - Date.now())));
+      }
+
+      const detail = lastError instanceof Error ? lastError.message : String(lastError);
+      const nudgeNote = nudgeError ? `; supervisor nudge failed: ${nudgeError}` : "";
+      throw new Error(
+        `Unable to connect to ${supervisor.manager}-managed hq2d (${supervisor.serviceId}) at ${this.socketPath} after waiting ${waitBudget}ms: ${detail}${nudgeNote}`,
+      );
+    }
+
     // Never spawn a second daemon if hq2d is already alive (e.g. still booting) or
     // when invoked from inside an agent session where hq2d is guaranteed to own us.
     const canSpawn = !existing.alive && !process.env.HQ2_SESSION_ID;
+    const doSpawn = this.supervisorHooks?.spawnDaemon ?? spawnBackgroundDaemon;
     let lockPath: string | null = null;
     let spawned = false;
 
@@ -373,7 +539,7 @@ export class Hq2Client {
       lockPath = tryAcquireStartLock(this.hq2Home);
       if (!lockPath) return;
       if (!inspectExistingDaemonPid(this.pidPath).alive) {
-        spawnBackgroundDaemon({ hq2Home: this.hq2Home });
+        doSpawn({ hq2Home: this.hq2Home });
         spawned = true;
       }
     };
@@ -384,7 +550,7 @@ export class Hq2Client {
     const deadline = Date.now() + waitBudget;
     let lastError: unknown = initialError;
     try {
-      while (Date.now() < deadline) {
+      while (!this.closedByUser && Date.now() < deadline) {
         await delay(120);
         try {
           await this.tryConnectOnce();

@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
@@ -11,13 +11,34 @@ import {
 } from "../shared/paths.js";
 import type { PendingUpgradeNotice } from "../shared/protocol.js";
 import { Hq2Client, inspectExistingDaemonPid } from "./client.js";
+import {
+  type EndpointSupervisorInspection,
+  inspectEndpointSupervisor,
+  LINUX_SYSTEMD_UNIT_NAME,
+  MACOS_LAUNCH_AGENT_LABEL,
+  nudgeEndpointSupervisor,
+  parseLaunchctlPrintOutput,
+  sameFilesystemEndpointPath,
+  type ServiceManagerKind,
+} from "./supervisor.js";
+
+export {
+  inspectEndpointSupervisor,
+  LINUX_SYSTEMD_UNIT_NAME,
+  MACOS_LAUNCH_AGENT_LABEL,
+  nudgeEndpointSupervisor,
+  parseLaunchctlPrintOutput,
+  sameFilesystemEndpointPath,
+  type EndpointSupervisorInspection,
+  type ServiceManagerKind,
+};
 
 const execFileAsync = promisify(execFile);
 
-export const MACOS_LAUNCH_AGENT_LABEL = "dev.expect2.hq2d";
-export const LINUX_SYSTEMD_UNIT_NAME = "hq2d.service";
 export const HQ2_DAEMON_COMMAND_RE =
   /^(?:[^\s]*\/)?hq2d(?:\s|$)|^(?:[^\s]*\/)?(?:bun|node)\s+(?:run\s+)?(?:[^\s]*\/)?hq2d\.mjs(?:\s|$)|^(?:[^\s]*\/)?hq2d\.mjs(?:\s|$)|^(?:(?:[^\s]*\/)?(?:bun|node)\s+(?:run\s+)?)?(?:[^\s]*\/)?hq2(?:\.mjs)?\s+daemon(?:\s|$)|^(?:[^\s]*\/)?(?:bun|node)\s+(?:run\s+)?(?:[^\s]*\/)?src\/daemon\/entry\.ts(?:\s|$)/;
+
+export type PidDaemonClassification = "hq2d" | "not_hq2d" | "dead" | "unknown";
 
 /**
  * Single authoritative classifier confirming whether a `ps -o command=` line
@@ -28,6 +49,102 @@ export function isHq2DaemonCommand(cmdLine: string): boolean {
   const trimmed = cmdLine.trim();
   if (!trimmed) return false;
   return HQ2_DAEMON_COMMAND_RE.test(trimmed);
+}
+
+/**
+ * Classifies whether a PID belongs to a running `hq2d` process using the single
+ * strict `HQ2_DAEMON_COMMAND_RE` (`isHq2DaemonCommand`) classifier.
+ *
+ * Conservative on `ps` failures (sandbox, EPERM, timeout, missing binary, or non-zero exit
+ * while the PID is still alive/EPERM): returns `"unknown"` instead of `"not_hq2d"`, so
+ * callers NEVER unlink a live `hq2d.pid` and NEVER send `SIGTERM` to an unverified PID.
+ */
+export function classifyPidAsHq2Daemon(
+  pid: number,
+  options?: {
+    readCommandLine?: (pid: number) => string | null;
+    readProcCmdline?: (pid: number) => string | null;
+    platform?: NodeJS.Platform;
+    execPs?: (pid: number) => { status: number | null; stdout?: string; stderr?: string; error?: Error };
+    probePidAlive?: (pid: number) => "alive" | "dead" | "eperm";
+  },
+): PidDaemonClassification {
+  if (!Number.isInteger(pid) || pid <= 0) return "not_hq2d";
+
+  if (options?.readCommandLine) {
+    const cmdLine = options.readCommandLine(pid);
+    if (cmdLine === null) return "unknown";
+    const trimmed = cmdLine.trim();
+    if (!trimmed) return "dead";
+    return isHq2DaemonCommand(trimmed) ? "hq2d" : "not_hq2d";
+  }
+
+  const probeAlive = (): "alive" | "dead" | "eperm" =>
+    options?.probePidAlive ? options.probePidAlive(pid) : defaultProbePidAlive(pid);
+
+  const effectivePlatform = options?.platform ?? (options?.readProcCmdline ? "linux" : process.platform);
+  const tryProcFirst = Boolean(options?.readProcCmdline) || effectivePlatform === "linux";
+
+  if (tryProcFirst) {
+    const procRes = readLinuxProcCmdline(pid, options?.readProcCmdline);
+    if (procRes.ok) {
+      if (procRes.cmd) {
+        return isHq2DaemonCommand(procRes.cmd) ? "hq2d" : "not_hq2d";
+      }
+      if (probeAlive() === "dead") {
+        return "dead";
+      }
+      // Empty cmdline on a live PID -> fall back to ps
+    } else if (procRes.code === "ENOENT" && probeAlive() === "dead") {
+      return "dead";
+    }
+    // EACCES/EPERM or unreadable /proc -> fall back to ps
+  }
+
+  if (effectivePlatform === "win32" && !options?.execPs) {
+    return "unknown";
+  }
+
+  let res: { status: number | null; stdout?: string; stderr?: string; error?: Error };
+  try {
+    res = options?.execPs
+      ? options.execPs(pid)
+      : spawnSync("ps", ["-p", String(pid), "-o", "command="], {
+          encoding: "utf8",
+          timeout: 1_500,
+        });
+  } catch {
+    return "unknown";
+  }
+
+  if (res.error) {
+    return "unknown";
+  }
+
+  if (res.status === 0) {
+    const cmd = typeof res.stdout === "string" ? res.stdout.trim() : "";
+    if (!cmd) return "dead";
+    return isHq2DaemonCommand(cmd) ? "hq2d" : "not_hq2d";
+  }
+
+  // Non-zero exit from `ps`: distinguish genuinely exited PID (`ESRCH` -> `"dead"`)
+  // from a live/EPERM PID that `ps` failed to inspect (sandbox, permissions -> `"unknown"`).
+  const aliveCheck = probeAlive();
+  return aliveCheck === "dead" ? "dead" : "unknown";
+}
+
+/**
+ * Positively verifies that `pid` is actually a running `hq2d` process using the
+ * unified strict `HQ2_DAEMON_COMMAND_RE` classifier. Returns `true` ONLY when positively
+ * confirmed (returns `false` on unrelated processes, dead PIDs, or failed `ps`).
+ */
+export function isPidHq2Daemon(
+  pid: number,
+  readCommandLine?: (pid: number) => string | null,
+): boolean {
+  return (
+    classifyPidAsHq2Daemon(pid, readCommandLine ? { readCommandLine } : undefined) === "hq2d"
+  );
 }
 
 export type BootExecFile = (
@@ -62,12 +179,20 @@ export interface BootInstallResult {
   filePath?: string;
   activated: boolean;
   restarted?: boolean;
+  handedOver?: boolean;
+  verifiedPid?: number;
   skippedRestartReason?: "same_build" | "working_agents" | "unverified_daemon";
   workingAgentsCount?: number;
   unmanagedDaemonWarning?: string;
   lingerEnabled?: boolean;
   lingerWarning?: string;
   message: string;
+}
+
+export interface DaemonSocketHandshakeProbe {
+  healthy: boolean;
+  pid: number | null;
+  sandboxBlocked: boolean;
 }
 
 export interface InstallBootPersistenceParams {
@@ -97,6 +222,15 @@ export interface InstallBootPersistenceParams {
     | RunningDaemonUpgradeInfo
     | null
     | Promise<RunningDaemonUpgradeInfo | null>;
+  /** Optional hooks for verified handover (tests & custom runtimes). */
+  classifyPid?: (pid: number) => PidDaemonClassification;
+  signalPid?: (pid: number, signal: NodeJS.Signals) => void;
+  isPidAlive?: (pid: number) => boolean;
+  probeSocket?: (socketPath: string, timeoutMs?: number) => Promise<DaemonSocketHandshakeProbe>;
+  inspectSupervisor?: () => Promise<EndpointSupervisorInspection>;
+  handoverExitTimeoutMs?: number;
+  handoverVerifyTimeoutMs?: number;
+  handoverPollIntervalMs?: number;
 }
 
 export function formatLinuxLingerWarning(username: string): string {
@@ -301,7 +435,7 @@ export async function detectVerifiedRunningDaemon(options: {
     });
     try {
       await client.connect();
-      return { pid: pidInfo.pid, alive: true };
+      return { pid: client.handshake?.pid ?? pidInfo.pid, alive: true };
     } catch (err) {
       const errCode = (err as NodeJS.ErrnoException | undefined)?.code;
       if (errCode === "EPERM" || errCode === "EACCES") {
@@ -542,6 +676,183 @@ export function clearPendingUpgradeNotice(hq2Home: string): void {
 export const UNVERIFIED_DAEMON_SKIP_RESTART_MESSAGE =
   "Could not verify whether hq2d has working agents (diagnostic check failed or timed out); skipping restart — run `hq2 restart` when idle (or rerun with --force-restart).";
 
+export async function probeDaemonSocketHandshake(
+  hq2Home: string,
+  timeoutMs = 800,
+): Promise<DaemonSocketHandshakeProbe> {
+  const paths = getHq2Paths(hq2Home);
+  if (!existsSync(paths.socketPath)) {
+    return { healthy: false, pid: null, sandboxBlocked: false };
+  }
+  const client = new Hq2Client({
+    hq2Home: paths.home,
+    autoStart: false,
+    autoReconnect: false,
+    connectTimeoutMs: timeoutMs,
+  });
+  try {
+    await client.connect();
+    return {
+      healthy: true,
+      pid: typeof client.handshake?.pid === "number" ? client.handshake.pid : null,
+      sandboxBlocked: false,
+    };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "EPERM" || code === "EACCES") {
+      return { healthy: true, pid: null, sandboxBlocked: true };
+    }
+    return { healthy: false, pid: null, sandboxBlocked: false };
+  } finally {
+    client.close();
+  }
+}
+
+export async function terminateVerifiedIncumbentDaemon(options: {
+  pid: number;
+  classifyPid: (pid: number) => PidDaemonClassification;
+  signalPid?: (pid: number, signal: NodeJS.Signals) => void;
+  isPidAlive?: (pid: number) => boolean;
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+}): Promise<
+  | { ok: true }
+  | { ok: false; reason: "not_hq2d" | "dead" | "unknown" | "signal_failed" | "exit_timeout"; error: string }
+> {
+  const { pid, classifyPid } = options;
+  const kind = classifyPid(pid);
+  if (kind !== "hq2d") {
+    return {
+      ok: false,
+      reason: kind,
+      error:
+        kind === "unknown"
+          ? `Refusing to signal unverified pid ${pid} (process inspection failed).`
+          : `Refusing to signal pid ${pid} (classified as ${kind}, not hq2d).`,
+    };
+  }
+
+  const sendSignal = options.signalPid ?? ((targetPid: number, sig: NodeJS.Signals) => process.kill(targetPid, sig));
+  const checkAlive =
+    options.isPidAlive ??
+    ((targetPid: number) => {
+      try {
+        process.kill(targetPid, 0);
+        return true;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code === "EPERM";
+      }
+    });
+  const timeoutMs = options.timeoutMs ?? 5_000;
+  const pollIntervalMs = options.pollIntervalMs ?? 25;
+
+  let exited = false;
+  try {
+    sendSignal(pid, "SIGTERM");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ESRCH") {
+      exited = true;
+    } else {
+      return {
+        ok: false,
+        reason: "signal_failed",
+        error: `Unable to signal incumbent hq2d (pid ${pid}: ${code ?? (err instanceof Error ? err.message : String(err))}); incumbent remains in control.`,
+      };
+    }
+  }
+
+  if (!exited) {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      if (!checkAlive(pid)) {
+        exited = true;
+        break;
+      }
+      if (Date.now() >= deadline) break;
+      await new Promise((r) => setTimeout(r, Math.min(pollIntervalMs, Math.max(1, deadline - Date.now()))));
+    }
+  }
+
+  if (!exited) {
+    return {
+      ok: false,
+      reason: "exit_timeout",
+      error: `Incumbent hq2d (pid ${pid}) did not exit within ${timeoutMs}ms; incumbent remains in control.`,
+    };
+  }
+
+  return { ok: true };
+}
+
+export async function verifySupervisedHandover(options: {
+  hq2Home: string;
+  previousPid: number | null;
+  probeSocket: (socketPath: string, timeoutMs?: number) => Promise<DaemonSocketHandshakeProbe>;
+  inspectSupervisor: () => Promise<EndpointSupervisorInspection>;
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+}): Promise<
+  | { ok: true; pid: number; manager: ServiceManagerKind }
+  | {
+      ok: false;
+      error: string;
+      lastSocketPid: number | null;
+      lastSupervisorPid: number | null;
+      lastSupervisorState: string;
+    }
+> {
+  const paths = getHq2Paths(options.hq2Home);
+  const timeoutMs = options.timeoutMs ?? 10_000;
+  const pollIntervalMs = options.pollIntervalMs ?? 100;
+  const deadline = Date.now() + timeoutMs;
+
+  let lastSocketPid: number | null = null;
+  let lastSupervisorPid: number | null = null;
+  let lastSupervisorState = "unknown";
+
+  while (true) {
+    const remaining = Math.max(50, deadline - Date.now());
+    const [probe, sup] = await Promise.all([
+      options.probeSocket(paths.socketPath, Math.min(500, remaining)),
+      options.inspectSupervisor(),
+    ]);
+
+    if (probe.healthy && probe.pid !== null) {
+      lastSocketPid = probe.pid;
+    }
+    if (sup.kind === "managed") {
+      lastSupervisorPid = sup.pid;
+      lastSupervisorState = sup.subState ? `${sup.state} (${sup.subState})` : sup.state;
+      if (
+        probe.healthy &&
+        probe.pid !== null &&
+        (options.previousPid === null || probe.pid !== options.previousPid) &&
+        sup.active &&
+        sup.pid !== null &&
+        probe.pid === sup.pid
+      ) {
+        return { ok: true, pid: probe.pid, manager: sup.manager };
+      }
+    } else if (sup.kind === "manager_query_failed") {
+      lastSupervisorState = `query_failed (${sup.error})`;
+    } else {
+      lastSupervisorState = `unmanaged (${sup.reason})`;
+    }
+
+    if (Date.now() >= deadline) break;
+    await new Promise((r) => setTimeout(r, Math.min(pollIntervalMs, Math.max(1, deadline - Date.now()))));
+  }
+
+  return {
+    ok: false,
+    error: `Timed out after ${timeoutMs}ms verifying supervised handover on ${paths.socketPath} (socket pid=${lastSocketPid ?? "none"}, supervisor pid=${lastSupervisorPid ?? "none"}, state=${lastSupervisorState}).`,
+    lastSocketPid,
+    lastSupervisorPid,
+    lastSupervisorState,
+  };
+}
+
 type ManagedRestartDecision =
   | { action: "restart"; serviceConfigChanged: boolean; deferredForPid: number | null }
   | { action: "skip_same_build"; message: string }
@@ -635,6 +946,172 @@ export async function installBootPersistence(
           ...(params.readProcCmdline ? { readProcCmdline: params.readProcCmdline } : {}),
         });
 
+  const classifyPid: (pid: number) => PidDaemonClassification =
+    params.classifyPid ??
+    ((pid) =>
+      classifyPidAsHq2Daemon(pid, {
+        platform,
+        ...(params.readProcCmdline ? { readProcCmdline: params.readProcCmdline } : {}),
+      }));
+  const probeSocket =
+    params.probeSocket ??
+    ((_socketPath: string, timeoutMs?: number) => probeDaemonSocketHandshake(paths.home, timeoutMs));
+
+  const attemptVerifiedUnmanagedHandover = async (opts: {
+    manager: ServiceManagerKind;
+    serviceFilePath: string;
+    existingPid: number | null;
+    unitChanged: boolean;
+    expectedBuildId?: string;
+    activateService: () => Promise<boolean>;
+    uid?: number;
+  }): Promise<
+    | { handled: false }
+    | {
+        handled: true;
+        activated: boolean;
+        restarted: boolean;
+        handedOver?: boolean;
+        verifiedPid?: number;
+        skippedRestartReason?: "working_agents" | "unverified_daemon";
+        workingAgentsCount?: number;
+        unmanagedDaemonWarning?: string;
+        message: string;
+      }
+  > => {
+    // 1. Verify incumbent PID owns this endpoint and is genuinely hq2d
+    let socketPid: number | null = null;
+    if (params.probeSocket || existsSync(paths.socketPath)) {
+      const probe = await probeSocket(paths.socketPath, 500);
+      if (probe.sandboxBlocked) {
+        return { handled: false };
+      }
+      if (probe.healthy && probe.pid !== null) {
+        socketPid = probe.pid;
+      }
+    }
+    const incumbentPid = socketPid ?? opts.existingPid;
+    if (incumbentPid === null) {
+      return { handled: false };
+    }
+    const pidKind = classifyPid(incumbentPid);
+    if (pidKind !== "hq2d") {
+      return { handled: false };
+    }
+
+    // 2. Preserve busy-agent deferral unless --force-restart
+    if (!params.forceRestart) {
+      const runningInfo = params.inspectRunningDaemon
+        ? await params.inspectRunningDaemon()
+        : await inspectRunningDaemonForUpgrade({ hq2Home: paths.home });
+      if (!runningInfo || runningInfo.inspectionFailed) {
+        writePendingUpgradeNotice(paths.home, {
+          buildId: opts.expectedBuildId || "newer build",
+          installedAt: new Date().toISOString(),
+          reason: "unverified_daemon",
+          ...(opts.unitChanged ? { serviceConfigChanged: true } : {}),
+          deferredForPid: incumbentPid,
+        });
+        return {
+          handled: true,
+          activated: false,
+          restarted: false,
+          skippedRestartReason: "unverified_daemon",
+          unmanagedDaemonWarning: formatUnmanagedDaemonWarning(incumbentPid),
+          message: UNVERIFIED_DAEMON_SKIP_RESTART_MESSAGE,
+        };
+      }
+      if (runningInfo.alive && runningInfo.workingSessionsCount > 0) {
+        writePendingUpgradeNotice(paths.home, {
+          buildId: opts.expectedBuildId || "newer build",
+          installedAt: new Date().toISOString(),
+          reason: "working_agents",
+          workingAgentsCount: runningInfo.workingSessionsCount,
+          ...(opts.unitChanged ? { serviceConfigChanged: true } : {}),
+          deferredForPid: runningInfo.pid ?? incumbentPid,
+        });
+        return {
+          handled: true,
+          activated: false,
+          restarted: false,
+          skippedRestartReason: "working_agents",
+          workingAgentsCount: runningInfo.workingSessionsCount,
+          unmanagedDaemonWarning: formatUnmanagedDaemonWarning(incumbentPid),
+          message: formatWorkingAgentsSkipRestartMessage(runningInfo.workingSessionsCount),
+        };
+      }
+    }
+
+    // 3. Safe to hand over: terminate verified unmanaged hq2d cleanly, activate service, verify PID === supervisor PID
+    const term = await terminateVerifiedIncumbentDaemon({
+      pid: incumbentPid,
+      classifyPid,
+      signalPid: params.signalPid,
+      isPidAlive: params.isPidAlive,
+      timeoutMs: params.handoverExitTimeoutMs ?? 5_000,
+    });
+    if (!term.ok) {
+      return {
+        handled: true,
+        activated: false,
+        restarted: false,
+        unmanagedDaemonWarning: term.error,
+        message: `Unable to hand over unmanaged hq2d (pid ${incumbentPid}) to ${opts.manager}: ${term.error}`,
+      };
+    }
+
+    const serviceStarted = await opts.activateService();
+    if (!serviceStarted) {
+      return {
+        handled: true,
+        activated: false,
+        restarted: false,
+        unmanagedDaemonWarning: `Stopped unmanaged hq2d (pid ${incumbentPid}) but failed to start ${opts.manager} service (${opts.serviceFilePath}).`,
+        message: `Stopped unmanaged hq2d (pid ${incumbentPid}) but failed to activate ${opts.manager} service (${opts.serviceFilePath}).`,
+      };
+    }
+
+    const inspectSup =
+      params.inspectSupervisor ??
+      (() =>
+        inspectEndpointSupervisor({
+          hq2Home: paths.home,
+          socketPath: paths.socketPath,
+          platform,
+          homeDir: home,
+          uid: opts.uid,
+          execFile: exec,
+        }));
+    const verified = await verifySupervisedHandover({
+      hq2Home: paths.home,
+      previousPid: incumbentPid,
+      probeSocket,
+      inspectSupervisor: inspectSup,
+      timeoutMs: params.handoverVerifyTimeoutMs ?? 10_000,
+      pollIntervalMs: params.handoverPollIntervalMs ?? 100,
+    });
+    if (!verified.ok) {
+      return {
+        handled: true,
+        activated: false,
+        restarted: false,
+        handedOver: false,
+        unmanagedDaemonWarning: verified.error,
+        message: `Started ${opts.manager} service (${opts.serviceFilePath}), but handover verification failed: ${verified.error}`,
+      };
+    }
+
+    clearPendingUpgradeNotice(paths.home);
+    return {
+      handled: true,
+      activated: true,
+      restarted: true,
+      handedOver: true,
+      verifiedPid: verified.pid,
+      message: `Handed over unmanaged hq2d (pid ${incumbentPid}) to ${opts.manager} (pid ${verified.pid}; ${opts.serviceFilePath})`,
+    };
+  };
+
   if (platform === "darwin") {
     const plistPath = join(
       home,
@@ -665,19 +1142,93 @@ export async function installBootPersistence(
 
     const uid = params.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
     const serviceTarget = uid !== undefined ? `gui/${uid}/${MACOS_LAUNCH_AGENT_LABEL}` : undefined;
+    const expectedBuildId = params.buildId ?? (HQ2_BUILD_ID !== "dev" ? HQ2_BUILD_ID : undefined);
 
     let managedByLaunchd = false;
+    let launchdPrintStdout = "";
     if (serviceTarget) {
       try {
-        await exec("launchctl", ["print", serviceTarget]);
+        const printRes = await exec("launchctl", ["print", serviceTarget]);
         managedByLaunchd = true;
+        launchdPrintStdout = printRes.stdout;
       } catch {
         managedByLaunchd = false;
       }
     }
 
+    const activateLaunchdService = async (reloadLoaded: boolean): Promise<boolean> => {
+      if (uid !== undefined) {
+        const domainTarget = `gui/${uid}`;
+        if (reloadLoaded) {
+          try {
+            await exec("launchctl", ["bootout", domainTarget, plistPath]);
+            await exec("launchctl", ["bootstrap", domainTarget, plistPath]);
+            return true;
+          } catch {
+            // Fall through to unload + load -w
+          }
+        } else {
+          try {
+            await exec("launchctl", ["bootstrap", domainTarget, plistPath]);
+            return true;
+          } catch {
+            // Fall through to unload + load -w
+          }
+        }
+      }
+      try {
+        await exec("launchctl", ["unload", plistPath]).catch(() => {});
+        await exec("launchctl", ["load", "-w", plistPath]);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
     if (managedByLaunchd && serviceTarget && uid !== undefined) {
-      const expectedBuildId = params.buildId ?? (HQ2_BUILD_ID !== "dev" ? HQ2_BUILD_ID : undefined);
+      // Check if launchctl print explicitly reports inactive/mismatched PID while an unmanaged hq2d answers on the socket
+      if (launchdPrintStdout.trim().length > 0) {
+        const parsedPrint = parseLaunchctlPrintOutput(launchdPrintStdout);
+        const socketProbe =
+          params.probeSocket || existsSync(paths.socketPath)
+            ? await probeSocket(paths.socketPath, 500)
+            : null;
+        const hasUnmanagedMismatch =
+          Boolean(socketProbe?.healthy && socketProbe.pid !== null) &&
+          (!parsedPrint.active || parsedPrint.pid === null || parsedPrint.pid !== socketProbe!.pid);
+        if (hasUnmanagedMismatch) {
+          const handover = await attemptVerifiedUnmanagedHandover({
+            manager: "launchd",
+            serviceFilePath: plistPath,
+            existingPid: socketProbe!.pid,
+            unitChanged,
+            expectedBuildId,
+            uid,
+            activateService: () => activateLaunchdService(true),
+          });
+          if (handover.handled) {
+            return {
+              method: "launchd",
+              filePath: plistPath,
+              activated: handover.activated,
+              restarted: handover.restarted,
+              ...(handover.handedOver !== undefined ? { handedOver: handover.handedOver } : {}),
+              ...(handover.verifiedPid !== undefined ? { verifiedPid: handover.verifiedPid } : {}),
+              ...(handover.skippedRestartReason
+                ? { skippedRestartReason: handover.skippedRestartReason }
+                : {}),
+              ...(handover.workingAgentsCount !== undefined
+                ? { workingAgentsCount: handover.workingAgentsCount }
+                : {}),
+              ...(handover.unmanagedDaemonWarning
+                ? { unmanagedDaemonWarning: handover.unmanagedDaemonWarning }
+                : {}),
+              message: handover.message,
+            };
+          }
+        }
+      }
+
       const decision = await decideManagedUpgradeRestart({
         unitChanged,
         params,
@@ -787,6 +1338,35 @@ export async function installBootPersistence(
 
     const existing = await detectDaemon();
     if (existing.alive) {
+      const handover = await attemptVerifiedUnmanagedHandover({
+        manager: "launchd",
+        serviceFilePath: plistPath,
+        existingPid: existing.pid,
+        unitChanged,
+        expectedBuildId,
+        uid,
+        activateService: () => activateLaunchdService(false),
+      });
+      if (handover.handled) {
+        return {
+          method: "launchd",
+          filePath: plistPath,
+          activated: handover.activated,
+          restarted: handover.restarted,
+          ...(handover.handedOver !== undefined ? { handedOver: handover.handedOver } : {}),
+          ...(handover.verifiedPid !== undefined ? { verifiedPid: handover.verifiedPid } : {}),
+          ...(handover.skippedRestartReason
+            ? { skippedRestartReason: handover.skippedRestartReason }
+            : {}),
+          ...(handover.workingAgentsCount !== undefined
+            ? { workingAgentsCount: handover.workingAgentsCount }
+            : {}),
+          ...(handover.unmanagedDaemonWarning
+            ? { unmanagedDaemonWarning: handover.unmanagedDaemonWarning }
+            : {}),
+          message: handover.message,
+        };
+      }
       const warning = formatUnmanagedDaemonWarning(existing.pid);
       return {
         method: "launchd",
@@ -864,6 +1444,8 @@ export async function installBootPersistence(
 
       let activated = false;
       let restarted = false;
+      let handedOver: boolean | undefined;
+      let verifiedPid: number | undefined;
       let skippedRestartReason: "same_build" | "working_agents" | "unverified_daemon" | undefined;
       let workingAgentsCount: number | undefined;
       let unmanagedDaemonWarning: string | undefined;
@@ -927,10 +1509,39 @@ export async function installBootPersistence(
         const existing = await detectDaemon();
         if (existing.alive) {
           await exec("systemctl", ["--user", "enable", LINUX_SYSTEMD_UNIT_NAME]);
-          activated = false;
-          restarted = false;
-          unmanagedDaemonWarning = formatUnmanagedDaemonWarning(existing.pid);
-          message = `Enabled systemd user service (${unitPath}); existing unmanaged hq2d${existing.pid ? ` (pid ${existing.pid})` : ""} was not restarted`;
+          const handover = await attemptVerifiedUnmanagedHandover({
+            manager: "systemd",
+            serviceFilePath: unitPath,
+            existingPid: existing.pid,
+            unitChanged,
+            expectedBuildId,
+            activateService: async () => {
+              try {
+                await exec("systemctl", ["--user", "start", LINUX_SYSTEMD_UNIT_NAME]);
+                return true;
+              } catch {
+                return false;
+              }
+            },
+          });
+          if (handover.handled) {
+            activated = handover.activated;
+            restarted = handover.restarted;
+            handedOver = handover.handedOver;
+            verifiedPid = handover.verifiedPid;
+            skippedRestartReason = handover.skippedRestartReason;
+            workingAgentsCount = handover.workingAgentsCount;
+            unmanagedDaemonWarning = handover.unmanagedDaemonWarning;
+            message = handover.message;
+            if (activated) {
+              pendingServiceConfigChanged = false;
+            }
+          } else {
+            activated = false;
+            restarted = false;
+            unmanagedDaemonWarning = formatUnmanagedDaemonWarning(existing.pid);
+            message = `Enabled systemd user service (${unitPath}); existing unmanaged hq2d${existing.pid ? ` (pid ${existing.pid})` : ""} was not restarted`;
+          }
         } else {
           await exec("systemctl", ["--user", "enable", "--now", LINUX_SYSTEMD_UNIT_NAME]);
           clearPendingUpgradeNotice(paths.home);
@@ -963,6 +1574,8 @@ export async function installBootPersistence(
         filePath: unitPath,
         activated,
         restarted,
+        ...(handedOver !== undefined ? { handedOver } : {}),
+        ...(verifiedPid !== undefined ? { verifiedPid } : {}),
         ...(skippedRestartReason ? { skippedRestartReason } : {}),
         ...(workingAgentsCount !== undefined ? { workingAgentsCount } : {}),
         ...(unmanagedDaemonWarning ? { unmanagedDaemonWarning } : {}),

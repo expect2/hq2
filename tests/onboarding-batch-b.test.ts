@@ -2158,32 +2158,45 @@ describe("Onboarding Batch D (R3, R4, R6)", () => {
     expect(isDaemonBuildMismatch("dev", "bbb2222-2000")).toBe(false);
     expect(isDaemonBuildMismatch("dev", undefined)).toBe(false);
 
-    // 2. Neutral banner copy in all orders, preview vs normal, NEVER mentions kill or Older/updated
+    // 2. Neutral action-first R20 banner copy in all orders, preview vs normal, fits cleanly at 120 cols, NEVER mentions kill, Older/updated, or bracketed key hints
     const cases = [
-      { daemonPid: 5150, daemonBuildId: "bbb2222-2000", clientBuildId: "aaa1111-1000", previewMode: false },
-      { daemonPid: 5150, daemonBuildId: "aaa1111-1000", clientBuildId: "bbb2222-2000", previewMode: false },
-      { daemonPid: 5150, daemonBuildId: "bbb2222-dirty-deadbeef", clientBuildId: "aaa1111-1000", previewMode: false },
-      { daemonPid: 5150, daemonBuildId: undefined, clientBuildId: "aaa1111-1000", previewMode: false },
+      {
+        input: { daemonPid: 5150, daemonBuildId: "bbb2222-2000", clientBuildId: "aaa1111-1000", previewMode: false },
+        expected: "▲ Run `hq2 restart` when idle (builds differ: daemon bbb2222-2000, TUI aaa1111-1000)",
+      },
+      {
+        input: { daemonPid: 5150, daemonBuildId: "aaa1111-1000", clientBuildId: "bbb2222-2000", previewMode: false },
+        expected: "▲ Run `hq2 restart` when idle (builds differ: daemon aaa1111-1000, TUI bbb2222-2000)",
+      },
+      {
+        input: { daemonPid: 5150, daemonBuildId: "bbb2222-dirty-deadbeef", clientBuildId: "aaa1111-1000", previewMode: false },
+        expected: "▲ Run `hq2 restart` when idle (builds differ: daemon bbb2222-dirty, TUI aaa1111-1000)",
+      },
+      {
+        input: { daemonPid: 5150, daemonBuildId: undefined, clientBuildId: "aaa1111-1000", previewMode: false },
+        expected: "▲ Run `hq2 restart` when idle (builds differ: daemon unknown, TUI aaa1111-1000)",
+      },
     ];
     for (const c of cases) {
-      const banner = formatDaemonBuildMismatchBanner(c);
-      expect(banner).toBe(
-        "▲ This window and the background service are different builds (pid 5150). If you just upgraded, run hq2 restart when agents are idle, then relaunch.",
-      );
+      const banner = formatDaemonBuildMismatchBanner(c.input);
+      expect(banner).toBe(c.expected);
+      expect(banner.length).toBeLessThanOrEqual(116); // fits cleanly inside 120 cols with 4-col padding
+      expect(banner.startsWith("▲ Run `hq2 restart`")).toBe(true);
       expect(banner).not.toMatch(/\bkill\b/i);
+      expect(banner).not.toMatch(/\[[a-z0-9]\]/i);
       expect(banner).not.toContain("Older daemon");
       expect(banner).not.toContain("Daemon updated");
     }
-    expect(
-      formatDaemonBuildMismatchBanner({
-        daemonPid: 6160,
-        daemonBuildId: undefined,
-        clientBuildId: "aaa1111-1000",
-        previewMode: true,
-      }),
-    ).toBe(
-      "▲ This window and the preview service are different builds (pid 6160). If you just upgraded, run hq2 restart when agents are idle, then relaunch.",
+    const previewBanner = formatDaemonBuildMismatchBanner({
+      daemonPid: 6160,
+      daemonBuildId: undefined,
+      clientBuildId: "aaa1111-1000",
+      previewMode: true,
+    });
+    expect(previewBanner).toBe(
+      "▲ Run `hq2 restart` when idle (preview builds differ: daemon unknown, TUI aaa1111-1000)",
     );
+    expect(previewBanner.length).toBeLessThanOrEqual(116);
 
     // 3. R15: enrichDiagnosticsWithBuildInfo + printDiagnosticsSummary (mismatch, missing daemon build, matching)
     const mismatched = enrichDiagnosticsWithBuildInfo(
@@ -2344,7 +2357,7 @@ describe("Onboarding Batch D (R3, R4, R6)", () => {
     await tui.settle();
 
     // Before restart: mismatch banner AND pending_upgrade Activity item are visible
-    expect(tui.lastFrame()).toContain("different builds");
+    expect(tui.lastFrame()).toContain("builds differ");
     expect(tui.lastFrame()).toContain("hq2 was upgraded to new-build-r13");
 
     // Simulate `hq2 restart`: stop daemonA and start daemonB with the upgraded buildId (clears pending-upgrade.json)
@@ -2385,7 +2398,7 @@ describe("Onboarding Batch D (R3, R4, R6)", () => {
     expect(latestSnap!.pendingUpgrade).toBeUndefined();
 
     // Open TUI automatically cleared BOTH the mismatch banner AND the resolved pending_upgrade Activity item!
-    expect(tui.lastFrame()).not.toContain("different builds");
+    expect(tui.lastFrame()).not.toContain("builds differ");
     expect(tui.lastFrame()).not.toContain("hq2 was upgraded to new-build-r13");
   });
 
@@ -2828,5 +2841,73 @@ describe("Onboarding Batch F: M3 (local-only board CLI), M4 (immediate probe/ski
       if (prevHq2Home === undefined) delete process.env.HQ2_HOME;
       else process.env.HQ2_HOME = prevHq2Home;
     }
+  });
+
+  it("Fable #184 #1: `hq2 board post` and `hq2 board reply` always surface a clear non-empty error when BOARD_URL is configured and the write fails", async () => {
+    const prevBoardUrl = process.env.BOARD_URL;
+    const hq2Home = makeTempDir("hq2-fable184-board-err-");
+    process.env.BOARD_URL = "https://board.unauth.example.test";
+    cleanups.push(() => {
+      if (prevBoardUrl === undefined) delete process.env.BOARD_URL;
+      else process.env.BOARD_URL = prevBoardUrl;
+    });
+
+    // 1. Empty stderr / banner-only stderr (`Vercel CLI 50.1.0\n`) on `board post` and `board reply`
+    const failingRouter = new BoardRouter({
+      runner: async (_cmd, args) => {
+        if (args[1] === "post") {
+          const err = Object.assign(new Error(""), { stderr: "Vercel CLI 50.1.0\n", stdout: "" });
+          throw err;
+        }
+        const err = Object.assign(new Error(""), { stderr: "   \n", stdout: "" });
+        throw err;
+      },
+      useDirectHttp: false,
+    });
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(),
+      boardRouter: failingRouter,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+    });
+    cleanups.push(() => daemon.shutdown());
+    await daemon.start({ listenSocket: true });
+
+    const client = new Hq2Client({ hq2Home, autoStart: false });
+    cleanups.push(() => client.close());
+    await client.connect();
+
+    await expect(handleBoard(client, ["post", "hq/foo", "Hello world"])).rejects.toThrow(
+      /Board is configured \(https:\/\/board\.unauth\.example\.test\) but the post failed: .+/i,
+    );
+    await expect(handleBoard(client, ["reply", "msg_remote_99", "Follow up"])).rejects.toThrow(
+      /Board is configured \(https:\/\/board\.unauth\.example\.test\) but the reply failed: .+/i,
+    );
+
+    // 2. Explicit Vercel auth failure message is preserved inside the clear Board-configured error
+    const authFailRouter = new BoardRouter({
+      runner: async () => {
+        const err = Object.assign(new Error("Command failed"), {
+          stderr: "Vercel CLI 50.1.0\nError: No existing credentials found. Please run `vercel login`\n",
+          stdout: "",
+        });
+        throw err;
+      },
+      useDirectHttp: false,
+    });
+    await expect(
+      authFailRouter.postMessage({ channel: "hq/foo", text: "Need auth" }),
+    ).rejects.toThrow(
+      /Board is configured \(https:\/\/board\.unauth\.example\.test\) but the post failed:.*vercel login/i,
+    );
+    await expect(
+      authFailRouter.replyToThread({ threadId: "msg_1", text: "Need auth reply" }),
+    ).rejects.toThrow(
+      /Board is configured \(https:\/\/board\.unauth\.example\.test\) but the reply failed:.*vercel login/i,
+    );
   });
 });

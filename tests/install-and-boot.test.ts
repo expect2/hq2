@@ -3327,4 +3327,120 @@ exit 69
     expect(readFileSync(linkedProfile, "utf8")).toBe("export EDITOR=vi\n");
     expect(readFileSync(backing, "utf8")).toBe("export EDITOR=vi\n");
   });
+
+  it("R19 (Fable #177): HQ2_REF=<branch> checks out a local branch (never detached HEAD) on fresh clone, update, and R11 override, while tags & SHAs detach cleanly", () => {
+    const tmp = makeTempDir("hq2-r19-branch-checkout-");
+    const originRepo = join(tmp, "origin-repo");
+    const overrideRepo = join(tmp, "override-repo");
+    const standaloneScript = join(tmp, "install.sh");
+    const stubBin = join(tmp, "stub-bin");
+    mkdirSync(stubBin, { recursive: true });
+    copyFileSync(INSTALL_SH, standaloneScript);
+    writeExecutable(
+      join(stubBin, "bun"),
+      '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "1.4.4"; fi\nexit 0\n',
+    );
+    writeExecutable(join(stubBin, "tmux"), "#!/bin/sh\nexit 0\n");
+
+    const git = (args: string[], cwd: string) =>
+      execFileSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      }).trim();
+
+    const currentBranchOrNull = (cwd: string): string | null => {
+      const res = spawnSync("git", ["symbolic-ref", "--short", "-q", "HEAD"], {
+        cwd,
+        encoding: "utf8",
+      });
+      return res.status === 0 ? res.stdout.trim() : null;
+    };
+
+    const seedRepo = (dir: string, tag: string) => {
+      mkdirSync(join(dir, "bin"), { recursive: true });
+      git(["init", "-b", "main"], dir);
+      writeFileSync(join(dir, "package.json"), '{"name":"hq2"}\n', "utf8");
+      writeFileSync(join(dir, "VERSION"), `${tag}-main\n`, "utf8");
+      writeExecutable(join(dir, "bin", "hq2.mjs"), "#!/usr/bin/env bash\nexit 0\n");
+      git(["add", "."], dir);
+      git(["commit", "-m", `${tag}-main`], dir);
+      const mainSha = git(["rev-parse", "HEAD"], dir);
+      git(["tag", "v0.2.0"], dir);
+
+      git(["checkout", "-b", "feat/foo"], dir);
+      writeFileSync(join(dir, "VERSION"), `${tag}-feat\n`, "utf8");
+      git(["add", "."], dir);
+      git(["commit", "-m", `${tag}-feat`], dir);
+      const featSha = git(["rev-parse", "HEAD"], dir);
+      git(["checkout", "main"], dir);
+      return { mainSha, featSha };
+    };
+
+    const origin = seedRepo(originRepo, "origin");
+    const override = seedRepo(overrideRepo, "override");
+
+    const runInstall = (homeDir: string, extraEnv: Record<string, string>) =>
+      spawnSync("/bin/bash", [standaloneScript], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: homeDir,
+          HQ2_HOME: join(homeDir, ".hq2"),
+          HQ2_BIN_DIR: join(homeDir, ".local", "bin"),
+          PATH: `${stubBin}:${process.env.PATH ?? ""}`,
+          HQ2_SKIP_BOOT: "1",
+          HQ2_NO_MODIFY_PATH: "1",
+          ...extraEnv,
+        },
+      });
+
+    // 1. Fresh clone with HQ2_REF=feat/foo -> local branch feat/foo (NOT detached HEAD)
+    const home1 = join(tmp, "home-fresh-feat");
+    mkdirSync(home1, { recursive: true });
+    const app1 = join(home1, ".hq2", "app");
+    const rFreshFeat = runInstall(home1, { HQ2_REPO_URL: originRepo, HQ2_REF: "feat/foo" });
+    expect(rFreshFeat.status).toBe(0);
+    expect(git(["rev-parse", "HEAD"], app1)).toBe(origin.featSha);
+    expect(currentBranchOrNull(app1)).toBe("feat/foo");
+
+    // 2. Update existing checkout to HQ2_REF=main -> local branch main (NOT detached HEAD)
+    const rUpdateMain = runInstall(home1, { HQ2_REPO_URL: originRepo, HQ2_REF: "main" });
+    expect(rUpdateMain.status).toBe(0);
+    expect(git(["rev-parse", "HEAD"], app1)).toBe(origin.mainSha);
+    expect(currentBranchOrNull(app1)).toBe("main");
+
+    // 3. Override remote HQ2_REPO_URL + HQ2_REF=feat/foo -> local branch feat/foo AND preserves origin (R11)!
+    const rOverrideFeat = runInstall(home1, { HQ2_REPO_URL: overrideRepo, HQ2_REF: "feat/foo" });
+    expect(rOverrideFeat.status).toBe(0);
+    expect(git(["rev-parse", "HEAD"], app1)).toBe(override.featSha);
+    expect(currentBranchOrNull(app1)).toBe("feat/foo");
+    expect(git(["remote", "get-url", "origin"], app1)).toBe(originRepo);
+    expect(git(["rev-parse", "refs/remotes/origin/main"], app1)).toBe(origin.mainSha);
+    expect(git(["remote"], app1).split(/\s+/).filter(Boolean)).toEqual(["origin"]);
+
+    // 4. Tag HQ2_REF=v0.2.0 detaches cleanly
+    const rTag = runInstall(home1, { HQ2_REPO_URL: originRepo, HQ2_REF: "v0.2.0" });
+    expect(rTag.status).toBe(0);
+    expect(git(["rev-parse", "HEAD"], app1)).toBe(origin.mainSha);
+    expect(currentBranchOrNull(app1)).toBeNull();
+
+    // 5. Commit SHA detaches cleanly
+    const rSha = runInstall(home1, { HQ2_REPO_URL: originRepo, HQ2_REF: origin.featSha });
+    expect(rSha.status).toBe(0);
+    expect(git(["rev-parse", "HEAD"], app1)).toBe(origin.featSha);
+    expect(currentBranchOrNull(app1)).toBeNull();
+
+    // 6. Switching back from detached HEAD via HQ2_REF=main attaches local branch main again
+    const rReattach = runInstall(home1, { HQ2_REPO_URL: originRepo, HQ2_REF: "main" });
+    expect(rReattach.status).toBe(0);
+    expect(git(["rev-parse", "HEAD"], app1)).toBe(origin.mainSha);
+    expect(currentBranchOrNull(app1)).toBe("main");
+  });
 });

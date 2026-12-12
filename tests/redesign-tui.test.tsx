@@ -1999,8 +1999,8 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     try {
       await tui.settle();
       const initial = tui.lastFrame();
-      // 1. Mismatch banner targets exact daemonPid, uses R12 neutral equality-only wording, and NEVER instructs `kill <pid>` (review 644, R5, R12)
-      expect(initial).toContain("This window and the preview service are different builds (pid 4242)");
+      // 1. Mismatch banner puts action first (R20), uses R12 neutral equality-only wording, and NEVER instructs `kill <pid>` (review 644, R5, R12, R20)
+      expect(initial).toContain("▲ Run `hq2 restart` when idle (preview builds differ:");
       expect(initial).not.toContain("Older preview daemon");
       expect(initial).not.toContain("kill 4242");
       expect(initial).not.toContain("~/.hq2-preview");
@@ -2087,7 +2087,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       tuiSlash.unmount();
     }
 
-    // 5b. R12 (+R5): daemon build mismatch banner compares equality ONLY (never orders timestamps, never instructs `kill <pid>`)
+    // 5b. R12 (+R5, R20): daemon build mismatch banner puts action first, fits cleanly at 120 cols without truncation, compares equality ONLY, never instructs `kill <pid>`
     const newerSnap = makeSnapshot({
       daemonPid: 5150,
       daemonBuildId: "bbb2222-2000",
@@ -2101,17 +2101,18 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
         cwd="/repo"
         clientBuildId="aaa1111-1000"
       />,
-      { columns: 160, rows: 24 },
+      { columns: 120, rows: 24 },
     );
     try {
       await tuiNewer.settle();
       const frame = tuiNewer.lastFrame();
       expect(frame).toContain(
-        "▲ This window and the background service are different builds (pid 5150). If you just upgraded, run hq2 restart when agents are idle, then relaunch.",
+        "▲ Run `hq2 restart` when idle (builds differ: daemon bbb2222-2000, TUI aaa1111-1000)",
       );
       expect(frame).not.toContain("Older daemon");
       expect(frame).not.toContain("Daemon updated");
       expect(frame).not.toContain("kill 5150");
+      expect(frame).not.toMatch(/▲ Run `hq2 restart`[^\n]*…/);
     } finally {
       tuiNewer.unmount();
     }
@@ -2130,22 +2131,23 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
         cwd="/repo"
         clientBuildId="aaa1111-1000"
       />,
-      { columns: 160, rows: 24 },
+      { columns: 120, rows: 24 },
     );
     try {
       await tuiMissing.settle();
       const frame = tuiMissing.lastFrame();
       expect(frame).toContain(
-        "▲ This window and the background service are different builds (pid 6160). If you just upgraded, run hq2 restart when agents are idle, then relaunch.",
+        "▲ Run `hq2 restart` when idle (builds differ: daemon unknown, TUI aaa1111-1000)",
       );
       expect(frame).not.toContain("kill 6160");
+      expect(frame).not.toMatch(/▲ Run `hq2 restart`[^\n]*…/);
       // Once snapshot reports matching buildId, banner hides immediately
       missingBackend.emit({
         type: "snapshot",
         snapshot: { ...missingBuildSnap, daemonBuildId: "aaa1111-1000" },
       });
       await tuiMissing.settle();
-      expect(tuiMissing.lastFrame()).not.toContain("different builds");
+      expect(tuiMissing.lastFrame()).not.toContain("builds differ");
     } finally {
       tuiMissing.unmount();
     }

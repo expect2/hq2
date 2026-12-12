@@ -262,7 +262,13 @@ export class NdjsonRpcPeer {
       if (parsed.ok) {
         entry.resolve(parsed.result);
       } else {
-        entry.reject(new Error(parsed.error ?? "Remote RPC error"));
+        entry.reject(
+          new Error(
+            typeof parsed.error === "string" && parsed.error.trim()
+              ? parsed.error
+              : "Remote RPC error",
+          ),
+        );
       }
     } else if (parsed.kind === "evt") {
       for (const listener of this.eventListeners) {
@@ -294,11 +300,17 @@ export class NdjsonRpcPeer {
       const result = await this.options.onRequest(method, params);
       this.writeFrame({ kind: "res", id, ok: true, result });
     } catch (err) {
+      const message =
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : typeof err === "string" && err.trim()
+            ? err
+            : `RPC handler for "${method}" failed`;
       this.writeFrame({
         kind: "res",
         id,
         ok: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: message,
       });
     }
   }

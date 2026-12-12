@@ -18,7 +18,8 @@ if (useDist) {
   }
   const { runCli } = await import(distEntry);
   runCli(process.argv.slice(2)).catch((err) => {
-    console.error(err instanceof Error ? err.message : String(err));
+    const msg = err instanceof Error ? err.message.trim() : String(err ?? "").trim();
+    console.error(msg || (err instanceof Error ? err.name : "Command failed"));
     process.exit(1);
   });
 } else {
@@ -34,7 +35,8 @@ if (useDist) {
   }
   const { runCli } = await import("../src/cli/index.ts");
   runCli(process.argv.slice(2)).catch((err) => {
-    console.error(err instanceof Error ? err.message : String(err));
+    const msg = err instanceof Error ? err.message.trim() : String(err ?? "").trim();
+    console.error(msg || (err instanceof Error ? err.name : "Command failed"));
     process.exit(1);
   });
 }

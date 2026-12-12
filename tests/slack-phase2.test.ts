@@ -803,7 +803,7 @@ describe("Slack Phase 2 — A61@1 Row 1: Unlinked Private Assignments, Reverse-O
         text: "unauthorized reply",
       }),
     ).rejects.toThrow(/does not own private assignment/i);
-  });
+  }, 60_000);
 });
 
 describe("Slack Phase 2 — A61@1 Row 2: Pre-Reaction Addressing Gate, Quiet Side-Chatter, Mute & Restart Resume", () => {

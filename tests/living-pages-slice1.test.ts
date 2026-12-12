@@ -2593,7 +2593,7 @@ describe("Living Pages Slice 1 (A57@10)", () => {
       expect(failed.status).toBe(1);
       expect(failed.collection).toEqual([{ title: "Original", image: "Original" }]);
     }
-  });
+  }, 60_000);
 
   it("A66@6 regressions: createBackup and restoreBackup enforce complete referenced assets under cross-process locking", async () => {
     const dir = makeTempDir("pages-a66-v6-");

@@ -449,9 +449,21 @@ export function isDaemonBuildMismatch(
   return daemon !== client;
 }
 
+function formatShortBuildId(buildId?: string | null): string {
+  const trimmed = typeof buildId === "string" ? buildId.trim() : "";
+  if (!trimmed) return "unknown";
+  if (trimmed.length <= 12) return trimmed;
+  const firstSegment = trimmed.split("-")[0] ?? "";
+  if (firstSegment.length >= 7 && firstSegment.length <= 12) {
+    return trimmed.includes("-dirty") ? `${firstSegment}-dirty` : firstSegment;
+  }
+  return trimmed.slice(0, 12);
+}
+
 /**
  * Formats the top mismatch banner when the TUI client build differs from the running daemon build.
- * Compares equality only (never orders build timestamps and never instructs `kill <pid>`).
+ * Action-first so it stays fully visible at 120 columns; neutral wording (never orders build
+ * timestamps, never instructs `kill <pid>`, and never uses bracketed key hints).
  */
 export function formatDaemonBuildMismatchBanner(params: {
   daemonPid: number;
@@ -459,10 +471,11 @@ export function formatDaemonBuildMismatchBanner(params: {
   clientBuildId: string;
   previewMode?: boolean;
 }): string {
-  const { daemonPid, previewMode } = params;
-  return previewMode
-    ? `▲ This window and the preview service are different builds (pid ${daemonPid}). If you just upgraded, run hq2 restart when agents are idle, then relaunch.`
-    : `▲ This window and the background service are different builds (pid ${daemonPid}). If you just upgraded, run hq2 restart when agents are idle, then relaunch.`;
+  const { daemonBuildId, clientBuildId, previewMode } = params;
+  const daemonShort = formatShortBuildId(daemonBuildId);
+  const clientShort = formatShortBuildId(clientBuildId);
+  const label = previewMode ? "preview builds differ" : "builds differ";
+  return `▲ Run \`hq2 restart\` when idle (${label}: daemon ${daemonShort}, TUI ${clientShort})`;
 }
 
 export function formatHumanStatus(status: string | undefined): string {

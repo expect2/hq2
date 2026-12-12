@@ -3630,10 +3630,28 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
     expect(recoveryDeliveries[0]!.prompt).toMatch(/inspect/i);
     expect(recoveryDeliveries[0]!.prompt).toMatch(/without repeating already-done side effects/i);
 
-    // 5. Original acceptance receipt still preserved, InterruptedTurnRecord & Activity item resolved!
+    // 5. Original acceptance receipt still preserved; R17: InterruptedTurnRecord & Activity item stay open
+    //    until the claiming recovery owner actually posts a reply in that thread!
     expect(daemonInternal.state.roleMessageAssignments?.[assignmentKey]).toMatchObject({
       sessionId: owner.id,
       status: "dispatched",
+    });
+    const snapClaimed = daemon.getSnapshot();
+    expect(snapClaimed.interruptedTurns).toHaveLength(1);
+    const claimingId = recoveryDeliveries[0]!.sessionId;
+    expect(snapClaimed.interruptedTurns![0]!.claimedBySessionId).toBe(claimingId);
+    const actClaimed = buildActivityItems({
+      snapshot: snapClaimed,
+      workspace: daemon.workspaceStore.getState(),
+      threads: [],
+      transcriptsBySession: new Map(),
+    });
+    expect(actClaimed.awaiting.filter((a) => a.kind === "interrupted_turn")).toHaveLength(1);
+
+    // Once the claiming recovery owner posts its reply in the thread, the Activity item resolves!
+    const claimingProfile = claimingId === owner.id ? "fable" : "neon";
+    await daemon.replyBoardThread(post.message.id, "Inspected partial work and completed cleanly.", {
+      asProfile: claimingProfile,
     });
     const snapAfter = daemon.getSnapshot();
     expect(snapAfter.interruptedTurns ?? []).toHaveLength(0);
@@ -3818,7 +3836,115 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
     expect(recoveryDeliveries[0]!.sessionId).toBe(originalOwner.id);
     expect(recoveryDeliveries[0]!.prompt).toContain("[hq2 mid-turn crash recovery handoff]");
     expect(recoveryDeliveries[0]!.prompt).toContain(post.message.id);
+    // R17: InterruptedTurnRecord stays open after recovery claim until original resumed owner replies
+    expect(daemon.getSnapshot().interruptedTurns).toHaveLength(1);
+    expect(daemon.getSnapshot().interruptedTurns![0]!.claimedBySessionId).toBe(originalOwner.id);
+    await daemon.replyBoardThread(post.message.id, "Recovered and finished.", {
+      asProfile: "neon",
+    });
     expect(daemon.getSnapshot().interruptedTurns ?? []).toHaveLength(0);
+  });
+
+  it("R17 (Fable #177): resuming crashed original owner keeps interrupted_turn Activity item open with zero duplicate handoffs until that owner posts a reply", async () => {
+    const hq2Home = makeTempHome("hq2-r17-resume-reply-");
+    const { team, fable, astra } = makeTrio();
+    const convId = teamConversationId(team.id);
+    const owner: AgentSession = {
+      ...fable,
+      id: "s-r17-owner",
+      name: "fable",
+      boardProfile: "fable",
+      runtimeMode: "protocol",
+      desiredState: "running",
+      status: "completed",
+    };
+    const peer: AgentSession = {
+      ...astra,
+      id: "s-r17-peer",
+      name: "astra",
+      boardProfile: "astra",
+      runtimeMode: "protocol",
+      desiredState: "stopped",
+      status: "stopped",
+    };
+    seedState(hq2Home, { teams: [team], sessions: [owner, peer] });
+
+    const { daemon } = createTestDaemon(hq2Home);
+    (daemon as unknown as { hasCustomProtocolSpawner: boolean }).hasCustomProtocolSpawner = true;
+    daemon.workspaceStore.setPointPerson(convId, owner.id);
+    const daemonInternal = daemon as unknown as {
+      state: Hq2DaemonState;
+      protocolManager: {
+        sendMessage: (
+          session: AgentSession,
+          prompt: string,
+          opts?: { onBeforePromptWrite?: () => void; source?: { label?: string } },
+        ) => Promise<{ queued: boolean; steered: boolean; accepted: boolean; dispatchOutcome: string }>;
+        hooks: {
+          onStatusChange?: (sessionId: string, status: AgentSession["status"], detail?: string) => void;
+        };
+      };
+    };
+
+    const recoveryDeliveries: Array<{ sessionId: string; prompt: string }> = [];
+    daemonInternal.protocolManager.sendMessage = async (session, prompt, opts) => {
+      if (opts?.source?.label === "recovery_handoff") {
+        recoveryDeliveries.push({ sessionId: session.id, prompt });
+        return { queued: false, steered: false, accepted: true, dispatchOutcome: "accepted" };
+      }
+      opts?.onBeforePromptWrite?.();
+      return { queued: false, steered: false, accepted: true, dispatchOutcome: "accepted" };
+    };
+
+    const post = await daemon.sendLocalConversationPost({
+      conversationId: convId,
+      text: "Check migration status before reply",
+    });
+
+    // Crash owner mid-turn before replying
+    daemonInternal.protocolManager.hooks.onStatusChange?.(owner.id, "crashed", "SIGKILL");
+    expect(daemon.getSnapshot().interruptedTurns).toHaveLength(1);
+
+    // Resume crashed original owner -> recovery handoff accepted, but NO reply posted yet
+    await daemon.startSession(owner.id);
+    expect(recoveryDeliveries).toHaveLength(1);
+    expect(recoveryDeliveries[0]!.sessionId).toBe(owner.id);
+
+    // 1. interrupted_turn Activity item MUST remain visible because no reply was posted!
+    const snapResumed = daemon.getSnapshot();
+    expect(snapResumed.interruptedTurns).toHaveLength(1);
+    expect(snapResumed.interruptedTurns![0]!.claimedBySessionId).toBe(owner.id);
+    const actResumed = buildActivityItems({
+      snapshot: snapResumed,
+      workspace: daemon.workspaceStore.getState(),
+      threads: [],
+      transcriptsBySession: new Map(),
+    });
+    expect(actResumed.awaiting.some((a) => a.kind === "interrupted_turn" && a.threadId === post.message.id)).toBe(
+      true,
+    );
+
+    // 2. Subsequent reconcile ticks MUST NOT resend duplicate recovery handoffs while owner is running
+    await daemon.reconcileRoleAssignmentsAndHeldQueue();
+    expect(recoveryDeliveries).toHaveLength(1);
+    expect(daemon.getSnapshot().interruptedTurns).toHaveLength(1);
+
+    // 3. Unrelated peer replying in the same thread MUST NOT clear the interrupted_turn Activity item!
+    await daemon.replyBoardThread(post.message.id, "Standing by if you need review", { asProfile: "astra" });
+    expect(daemon.getSnapshot().interruptedTurns).toHaveLength(1);
+
+    // 4. ONLY when the resumed claiming owner (`fable`) posts a reply in that thread does it clear!
+    await daemon.replyBoardThread(post.message.id, "Inspected partial work and finished migration.", {
+      asProfile: "fable",
+    });
+    expect(daemon.getSnapshot().interruptedTurns ?? []).toHaveLength(0);
+    const actFinal = buildActivityItems({
+      snapshot: daemon.getSnapshot(),
+      workspace: daemon.workspaceStore.getState(),
+      threads: [],
+      transcriptsBySession: new Map(),
+    });
+    expect(actFinal.awaiting.filter((a) => a.kind === "interrupted_turn")).toHaveLength(0);
   });
 
   it("R3 (A102@1): survives lost-ack crash, ignores unrelated peer comments, survives recovery-lost-ack without duplicate handoffs, and records transcript progress", async () => {

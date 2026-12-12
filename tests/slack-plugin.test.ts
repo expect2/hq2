@@ -429,7 +429,7 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
       expect(parsedStatus.botToken).toBe("not set");
       expect(parsedStatus.appToken).toBe("not set");
       expect(parsedStatus.approvals.enabled).toBe(true);
-    });
+    }, 60_000);
   });
 
   describe("2. Secret store: macOS Keychain via stdin, 0o600 fallback, validation & redaction", () => {

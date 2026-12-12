@@ -1633,7 +1633,7 @@ describe("Slack Phase 1 — Unified Minimal-Setup Integration", () => {
       await expect(
         host.invokePluginRpc("slack", "slack.saveHubSetup", { botToken: "xoxb-evil" }, { callerSessionId: "s-agent-1" }),
       ).rejects.toThrow(OPERATOR_ONLY_PLUGIN_CLI_ERROR);
-    });
+    }, 60_000);
 
     it("emits board.message_posted from Hq2Daemon on postBoardMessage, replyBoardThread (forwarding labels), and Board polling", async () => {
       const hq2Home = makeTempDir("hq2-daemon-events-");

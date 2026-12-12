@@ -228,7 +228,7 @@ else
       say "Updating $INSTALL_DIR to ref: $HQ2_REF"
       if [ "$USE_OVERRIDE_REMOTE" -eq 1 ]; then
         if git -C "$INSTALL_DIR" fetch --no-tags "$TARGET_REMOTE" "+refs/heads/$HQ2_REF:refs/remotes/$TARGET_REMOTE/$HQ2_REF" 2>/dev/null; then
-          git -C "$INSTALL_DIR" checkout --detach "refs/remotes/$TARGET_REMOTE/$HQ2_REF"
+          git -C "$INSTALL_DIR" checkout --no-track -B "$HQ2_REF" "refs/remotes/$TARGET_REMOTE/$HQ2_REF"
         elif git -C "$INSTALL_DIR" fetch --no-tags "$TARGET_REMOTE" "+refs/tags/$HQ2_REF:refs/remotes/$TARGET_REMOTE/tags/$HQ2_REF" 2>/dev/null \
           && git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/remotes/$TARGET_REMOTE/tags/$HQ2_REF"; then
           git -C "$INSTALL_DIR" checkout --detach "refs/remotes/$TARGET_REMOTE/tags/$HQ2_REF"
@@ -261,6 +261,7 @@ else
       else
         if git -C "$INSTALL_DIR" fetch --tags origin "+refs/heads/$HQ2_REF:refs/remotes/origin/$HQ2_REF" 2>/dev/null; then
           git -C "$INSTALL_DIR" checkout -B "$HQ2_REF" "refs/remotes/origin/$HQ2_REF"
+          git -C "$INSTALL_DIR" branch --set-upstream-to="origin/$HQ2_REF" "$HQ2_REF" >/dev/null 2>&1 || true
         elif git -C "$INSTALL_DIR" fetch origin "+refs/tags/$HQ2_REF:refs/tags/$HQ2_REF" 2>/dev/null \
           && git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/tags/$HQ2_REF"; then
           git -C "$INSTALL_DIR" checkout --detach "refs/tags/$HQ2_REF"
@@ -339,11 +340,17 @@ else
       if ! git clone --depth 1 --branch "$HQ2_REF" "$REPO_URL" "$INSTALL_DIR" 2>/dev/null; then
         rm -rf "$INSTALL_DIR"
         git clone "$REPO_URL" "$INSTALL_DIR"
-        if ! git -C "$INSTALL_DIR" rev-parse --verify --quiet "${HQ2_REF}^{commit}" >/dev/null; then
+        if git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/remotes/origin/$HQ2_REF"; then
+          git -C "$INSTALL_DIR" checkout -B "$HQ2_REF" "refs/remotes/origin/$HQ2_REF"
+          git -C "$INSTALL_DIR" branch --set-upstream-to="origin/$HQ2_REF" "$HQ2_REF" >/dev/null 2>&1 || true
+        elif git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/tags/$HQ2_REF"; then
+          git -C "$INSTALL_DIR" checkout --detach "refs/tags/$HQ2_REF"
+        elif git -C "$INSTALL_DIR" rev-parse --verify --quiet "${HQ2_REF}^{commit}" >/dev/null; then
+          git -C "$INSTALL_DIR" checkout --detach "${HQ2_REF}^{commit}"
+        else
           rm -rf "$INSTALL_DIR"
           die "Ref '$HQ2_REF' not found in $REPO_URL (no matching branch, tag, or commit)."
         fi
-        git -C "$INSTALL_DIR" checkout --detach "${HQ2_REF}^{commit}"
       fi
     else
       git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"

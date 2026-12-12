@@ -251,11 +251,15 @@ import {
   type SavedPaneSlot,
 } from "../shared/workspace.js";
 import {
+  classifyPidAsHq2Daemon,
   clearPendingUpgradeNotice,
   isHq2DaemonCommand,
+  isPidHq2Daemon,
   readLinuxProcCmdline,
   readPendingUpgradeNotice,
+  type PidDaemonClassification,
 } from "./boot.js";
+export { classifyPidAsHq2Daemon, isPidHq2Daemon, type PidDaemonClassification };
 import {
   pinRuntimeBundles,
   sanitizeBuildId,
@@ -392,114 +396,7 @@ export interface Hq2DaemonOptions {
   distDir?: string;
 }
 
-export type PidDaemonClassification = "hq2d" | "not_hq2d" | "dead" | "unknown";
-
-/**
- * Classifies whether a PID belongs to a running `hq2d` process using the single
- * strict `HQ2_DAEMON_COMMAND_RE` (`isHq2DaemonCommand`) classifier from `boot.ts`.
- *
- * Conservative on `ps` failures (sandbox, EPERM, timeout, missing binary, or non-zero exit
- * while the PID is still alive/EPERM): returns `"unknown"` instead of `"not_hq2d"`, so
- * callers NEVER unlink a live `hq2d.pid` and NEVER send `SIGTERM` to an unverified PID.
- */
-export function classifyPidAsHq2Daemon(
-  pid: number,
-  options?: {
-    readCommandLine?: (pid: number) => string | null;
-    readProcCmdline?: (pid: number) => string | null;
-    platform?: NodeJS.Platform;
-    execPs?: (pid: number) => { status: number | null; stdout?: string; stderr?: string; error?: Error };
-    probePidAlive?: (pid: number) => "alive" | "dead" | "eperm";
-  },
-): PidDaemonClassification {
-  if (!Number.isInteger(pid) || pid <= 0) return "not_hq2d";
-
-  if (options?.readCommandLine) {
-    const cmdLine = options.readCommandLine(pid);
-    if (cmdLine === null) return "unknown";
-    const trimmed = cmdLine.trim();
-    if (!trimmed) return "dead";
-    return isHq2DaemonCommand(trimmed) ? "hq2d" : "not_hq2d";
-  }
-
-  const probeAlive = (): "alive" | "dead" | "eperm" =>
-    options?.probePidAlive
-      ? options.probePidAlive(pid)
-      : (() => {
-          try {
-            process.kill(pid, 0);
-            return "alive" as const;
-          } catch (err) {
-            return (err as NodeJS.ErrnoException).code === "EPERM"
-              ? ("eperm" as const)
-              : ("dead" as const);
-          }
-        })();
-
-  const effectivePlatform = options?.platform ?? (options?.readProcCmdline ? "linux" : process.platform);
-  const tryProcFirst = Boolean(options?.readProcCmdline) || effectivePlatform === "linux";
-
-  if (tryProcFirst) {
-    const procRes = readLinuxProcCmdline(pid, options?.readProcCmdline);
-    if (procRes.ok) {
-      if (procRes.cmd) {
-        return isHq2DaemonCommand(procRes.cmd) ? "hq2d" : "not_hq2d";
-      }
-      if (probeAlive() === "dead") {
-        return "dead";
-      }
-      // Empty cmdline on a live PID -> fall back to ps
-    } else if (procRes.code === "ENOENT" && probeAlive() === "dead") {
-      return "dead";
-    }
-    // EACCES/EPERM or unreadable /proc -> fall back to ps
-  }
-
-  if (effectivePlatform === "win32" && !options?.execPs) {
-    return "unknown";
-  }
-
-  let res: { status: number | null; stdout?: string; stderr?: string; error?: Error };
-  try {
-    res = options?.execPs
-      ? options.execPs(pid)
-      : spawnSync("ps", ["-p", String(pid), "-o", "command="], {
-          encoding: "utf8",
-          timeout: 1_500,
-        });
-  } catch {
-    return "unknown";
-  }
-
-  if (res.error) {
-    return "unknown";
-  }
-
-  if (res.status === 0) {
-    const cmd = typeof res.stdout === "string" ? res.stdout.trim() : "";
-    if (!cmd) return "dead";
-    return isHq2DaemonCommand(cmd) ? "hq2d" : "not_hq2d";
-  }
-
-  // Non-zero exit from `ps`: distinguish genuinely exited PID (`ESRCH` -> `"dead"`)
-  // from a live/EPERM PID that `ps` failed to inspect (sandbox, permissions -> `"unknown"`).
-  const aliveCheck = probeAlive();
-  return aliveCheck === "dead" ? "dead" : "unknown";
-}
-
-/**
- * Positively verifies that `pid` is actually a running `hq2d` process using the
- * unified strict `HQ2_DAEMON_COMMAND_RE` classifier. Returns `true` ONLY when positively
- * confirmed (returns `false` on unrelated processes, dead PIDs, or failed `ps`).
- */
-export function isPidHq2Daemon(
-  pid: number,
-  readCommandLine?: (pid: number) => string | null,
-): boolean {
-  return (
-    classifyPidAsHq2Daemon(pid, readCommandLine ? { readCommandLine } : undefined) === "hq2d"
-  );
-}
+// `PidDaemonClassification`, `classifyPidAsHq2Daemon`, and `isPidHq2Daemon` are defined in `./boot.js` and re-exported above.
 
 /**
  * Persistent `hq2d` host supervisor.
@@ -5673,9 +5570,10 @@ export class Hq2Daemon {
       }
 
       if (outcome === "accepted") {
-        record.resolvedAt = new Date().toISOString();
+        // R17 (Fable #177): Resuming / claiming recovery must NOT clear the `interrupted_turn`
+        // Activity item without a reply. Keep it open (locked to `record.claimedBySessionId`)
+        // until the claiming owner actually posts a reply in that thread (`markThreadReplyPosted`).
         record.recoveryUncertain = undefined;
-        this.pruneInterruptedTurns();
         this.saveState();
         this.broadcast({ type: "session.updated", session: target });
         this.broadcastSnapshot();

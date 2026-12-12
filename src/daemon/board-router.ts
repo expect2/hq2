@@ -955,6 +955,7 @@ export class BoardRouter {
 
     // Fast path: direct Vercel Messageboard HTTPS API (~250ms)
     // Skip direct HTTP when `--no-sync` or `--attach` is requested so Vercel CLI guarantees both flags.
+    let directHttpError: string | undefined;
     const http = skipDirectHttp ? null : await this.ensureDirectHttpReady();
     if (http) {
       try {
@@ -970,12 +971,17 @@ export class BoardRouter {
           this.mergeCachedMessages([direct]);
           return direct;
         }
-      } catch {
+      } catch (err) {
+        directHttpError = extractCliError(err) || (err instanceof Error ? err.message.trim() : "");
         // Fall through to Vercel CLI (carrying --idempotency-key when set so server deduplicates cleanly)
       }
     }
 
     const target = this.getResolvedTarget();
+    const targetDesc =
+      target.label && target.label !== "unconfigured"
+        ? target.label
+        : target.boardUrl || "Vercel Board";
     const args = ["board", "post", channel, text, "--json"];
     if (params.asProfile) {
       args.push("--as", params.asProfile);
@@ -1007,10 +1013,16 @@ export class BoardRouter {
       });
       stdout = res.stdout;
     } catch (err) {
-      throw new Error(extractCliError(err) || "Failed to post message to Vercel Board");
+      const reason =
+        extractCliError(err) ||
+        directHttpError ||
+        "vercel board post failed with no output (check Vercel authentication with `vercel login` or verify BOARD_URL)";
+      throw new Error(`Board is configured (${targetDesc}) but the post failed: ${reason}`);
     }
     const cliErr = extractJsonErrorStatus(stdout);
-    if (cliErr) throw new Error(cliErr);
+    if (cliErr) {
+      throw new Error(`Board is configured (${targetDesc}) but the post failed: ${cliErr}`);
+    }
     const parsed = parseBoardMessagesJson(stdout);
     const raw = parsed[0] ?? null;
     const msg: BoardMessage | null = raw
@@ -1063,6 +1075,7 @@ export class BoardRouter {
 
     // Fast path: direct Vercel Messageboard HTTPS API (~250ms)
     // Skip direct HTTP when `--no-sync` or `--attach` is requested so Vercel CLI guarantees both flags.
+    let directHttpError: string | undefined;
     const http = skipDirectHttp ? null : await this.ensureDirectHttpReady();
     if (http) {
       try {
@@ -1084,6 +1097,7 @@ export class BoardRouter {
         if (err instanceof BoardHttpConflictError) {
           throw err;
         }
+        directHttpError = extractCliError(err) || (err instanceof Error ? err.message.trim() : "");
         // When an idempotent direct HTTP write fails ambiguously (e.g., dropped ack after commit),
         // reconcile against the authoritative thread BEFORE falling back to CLI!
         if (effectiveIdempotencyKey) {
@@ -1132,6 +1146,10 @@ export class BoardRouter {
     }
 
     const target = this.getResolvedTarget();
+    const targetDesc =
+      target.label && target.label !== "unconfigured"
+        ? target.label
+        : target.boardUrl || "Vercel Board";
     const args = ["board", "reply", threadId, text, "--json"];
     if (params.asProfile) {
       args.push("--as", params.asProfile);
@@ -1166,10 +1184,16 @@ export class BoardRouter {
       });
       stdout = res.stdout;
     } catch (err) {
-      throw new Error(extractCliError(err) || "Failed to reply to Vercel Board thread");
+      const reason =
+        extractCliError(err) ||
+        directHttpError ||
+        "vercel board reply failed with no output (check Vercel authentication with `vercel login` or verify BOARD_URL)";
+      throw new Error(`Board is configured (${targetDesc}) but the reply failed: ${reason}`);
     }
     const cliErr = extractJsonErrorStatus(stdout);
-    if (cliErr) throw new Error(cliErr);
+    if (cliErr) {
+      throw new Error(`Board is configured (${targetDesc}) but the reply failed: ${cliErr}`);
+    }
     const parsed = parseBoardMessagesJson(stdout);
     const raw = parsed[0] ?? null;
     const msg: BoardMessage | null = raw
@@ -2464,28 +2488,49 @@ export function buildThreadSummaries(messages: BoardMessage[]): BoardThreadSumma
   return summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
-function extractCliError(err: unknown): string {
-  const e = err as { stderr?: string; stdout?: string; message?: string };
-  const raw = (e.stderr || e.stdout || e.message || String(err)).trim();
-  const jsonStart = raw.indexOf("{");
+function extractMeaningfulCliText(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const jsonStart = trimmed.indexOf("{");
   if (jsonStart >= 0) {
     try {
-      const parsed = JSON.parse(raw.slice(jsonStart)) as Record<string, unknown>;
-      if (typeof parsed.error === "string") return parsed.error;
+      const parsed = JSON.parse(trimmed.slice(jsonStart)) as Record<string, unknown>;
+      if (typeof parsed.error === "string" && parsed.error.trim()) return parsed.error.trim();
       if (parsed.error && typeof parsed.error === "object") {
         const msg = (parsed.error as Record<string, unknown>).message;
-        if (typeof msg === "string") return msg;
+        if (typeof msg === "string" && msg.trim()) return msg.trim();
       }
-      if (typeof parsed.message === "string") return parsed.message;
+      if (typeof parsed.message === "string" && parsed.message.trim()) return parsed.message.trim();
     } catch {
       // fall through
     }
   }
-  const lines = raw
+  const lines = trimmed
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith("Vercel CLI"));
-  return lines[0] ?? raw.slice(0, 180);
+  return lines[0] ?? "";
+}
+
+function extractCliError(err: unknown): string {
+  const e = err as { stderr?: string; stdout?: string; message?: string };
+  for (const candidate of [e?.stderr, e?.stdout, e?.message]) {
+    if (typeof candidate !== "string") continue;
+    const extracted = extractMeaningfulCliText(candidate);
+    if (extracted) return extracted;
+  }
+  const fallback =
+    typeof e?.stderr === "string" && e.stderr.trim()
+      ? e.stderr.trim()
+      : typeof e?.stdout === "string" && e.stdout.trim()
+        ? e.stdout.trim()
+        : typeof e?.message === "string" && e.message.trim()
+          ? e.message.trim()
+          : "";
+  if (fallback && !/^Vercel CLI\b/.test(fallback)) {
+    return fallback.slice(0, 180);
+  }
+  return "";
 }
 
 export function parseVercelUserIdJson(rawStdout: string): string | undefined {
