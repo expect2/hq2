@@ -2119,4 +2119,425 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
       sessionIds: expect.arrayContaining([neon.id, fable.id]),
     });
   });
+
+  it("A100@1 #1: commits boardSeenMessageIds/boardCursor and deferredChatterWakeups atomically in ONE saveState() on both poll and immediate paths", async () => {
+    const { hq2Home, daemon, boardRouter, threadChannels, pollQueue } = createChatterDaemonHarness({
+      chatterMaxWakeups: 1,
+      chatterWindowMs: 5 * 60_000,
+    });
+    await daemon.start({ listenSocket: false });
+
+    const { team } = await daemon.createTeam({ name: "improve", cwd: hq2Home, slots: [] });
+    const neon = await daemon.createSession({
+      name: "neon",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-neon",
+    });
+    const fable = await daemon.createSession({
+      name: "fable",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-fable",
+    });
+    const threadId = "msg_atomic_root";
+    threadChannels.set(threadId, team.boardChannel);
+    boardRouter.setCursor("cur_seed");
+    boardRouter.seedSeenMessageIds(["cur_seed"]);
+
+    const snapshots: Array<{
+      seenIds: string[];
+      cursor?: string;
+      heldMsgIds: string[];
+    }> = [];
+    const internal = daemon as unknown as {
+      saveState: () => void;
+      state: {
+        boardSeenMessageIds?: string[];
+        boardCursor?: string;
+        deferredChatterWakeups?: Array<{ messageId: string }>;
+      };
+    };
+    const origSaveState = internal.saveState.bind(daemon);
+    internal.saveState = () => {
+      snapshots.push({
+        seenIds: [...(internal.state.boardSeenMessageIds ?? [])],
+        cursor: internal.state.boardCursor,
+        heldMsgIds: (internal.state.deferredChatterWakeups ?? []).map((d) => d.messageId),
+      });
+      origSaveState();
+    };
+
+    // 1. Poll path: msg_poll_1 consumes slot (1/1), msg_poll_2 trips and MUST be held in the SAME saveState as seen/cursor
+    const now = Date.now();
+    pollQueue.push(
+      {
+        id: "msg_poll_1",
+        channel: team.boardChannel,
+        threadId,
+        text: "@fable poll 1",
+        createdAt: new Date(now + 1_000).toISOString(),
+        by: { profile: neon.boardProfile },
+      },
+      {
+        id: "msg_poll_2",
+        channel: team.boardChannel,
+        threadId,
+        text: "@neon poll 2 held",
+        createdAt: new Date(now + 2_000).toISOString(),
+        by: { profile: fable.boardProfile },
+      },
+    );
+    await daemon.pollBoardOnce(now + 3_000);
+    const sawPoll2WithoutHold = snapshots.some(
+      (s) =>
+        (s.seenIds.includes("msg_poll_2") || s.cursor === "msg_poll_2") &&
+        !s.heldMsgIds.includes("msg_poll_2"),
+    );
+    expect(sawPoll2WithoutHold).toBe(false);
+    expect(
+      snapshots.some(
+        (s) => s.seenIds.includes("msg_poll_2") && s.heldMsgIds.includes("msg_poll_2"),
+      ),
+    ).toBe(true);
+
+    // 2. Immediate path: replyBoardThread while tripped MUST commit seen+held together in ONE saveState
+    snapshots.length = 0;
+    const imm = await daemon.replyBoardThread(threadId, "@fable immediate held", {
+      asProfile: neon.boardProfile,
+    });
+    expect(imm?.id).toBeTruthy();
+    const sawImmWithoutHold = snapshots.some(
+      (s) => s.seenIds.includes(imm!.id) && !s.heldMsgIds.includes(imm!.id),
+    );
+    expect(sawImmWithoutHold).toBe(false);
+    expect(
+      snapshots.some((s) => s.seenIds.includes(imm!.id) && s.heldMsgIds.includes(imm!.id)),
+    ).toBe(true);
+  });
+
+  it("A100@1 #2: per-recipient durable acceptance retains ONLY failed sibling on pre-write failure (zero sibling duplicate) and retires uncertain with WARN", async () => {
+    const { hq2Home, daemon, threadChannels } = createChatterDaemonHarness({
+      chatterMaxWakeups: 1,
+      chatterWindowMs: 5 * 60_000,
+    });
+    await daemon.start({ listenSocket: false });
+
+    const { team } = await daemon.createTeam({ name: "improve", cwd: hq2Home, slots: [] });
+    const neon = await daemon.createSession({
+      name: "neon",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-neon",
+    });
+    const fable = await daemon.createSession({
+      name: "fable",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-fable",
+    });
+    const astra = await daemon.createSession({
+      name: "astra",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-astra",
+    });
+    const threadId = "msg_partial_flush_root";
+    threadChannels.set(threadId, team.boardChannel);
+
+    // Consume 1/1 slot, then hold a 2-recipient message (@neon @fable)
+    await daemon.replyBoardThread(threadId, "@fable prime slot", { asProfile: neon.boardProfile });
+    const held = await daemon.replyBoardThread(threadId, "@neon @fable dual sign-off", {
+      asProfile: astra.boardProfile,
+    });
+    expect(held?.hq2Delivery?.suppressedSessionIds).toHaveLength(2);
+
+    const callsBySession: Record<string, number> = {};
+    let failFable = true;
+    const internal = daemon as unknown as {
+      sendWakeupToSession: (
+        sid: string,
+        ev: unknown,
+      ) => Promise<{ delivered: boolean; queued: boolean; uncertain?: boolean }>;
+    };
+    const origSend = internal.sendWakeupToSession.bind(daemon);
+    internal.sendWakeupToSession = async (sid: string, ev: unknown) => {
+      callsBySession[sid] = (callsBySession[sid] ?? 0) + 1;
+      if (sid === fable.id && failFable) {
+        return { delivered: false, queued: false, uncertain: false };
+      }
+      return origSend(sid, ev);
+    };
+
+    // First flush after window: neon succeeds and is removed; fable fails pre-write and is RETAINED on disk!
+    const t1 = Date.now() + 6 * 60_000;
+    await daemon.flushDeferredChatterWakeups({ nowMs: t1 });
+    expect(callsBySession[neon.id]).toBe(1);
+    expect(callsBySession[fable.id]).toBe(1);
+    const persistedAfterPartial = JSON.parse(readFileSync(join(hq2Home, "state.json"), "utf8")) as {
+      deferredChatterWakeups?: Array<{ sessionId: string; messageId: string }>;
+    };
+    expect(persistedAfterPartial.deferredChatterWakeups).toHaveLength(1);
+    expect(persistedAfterPartial.deferredChatterWakeups![0]).toMatchObject({
+      sessionId: fable.id,
+      messageId: held!.id,
+    });
+
+    // Retry flush after fable recovers: ONLY fable is retried; neon is NEVER duplicated!
+    failFable = false;
+    await daemon.flushDeferredChatterWakeups({ nowMs: t1 + 6 * 60_000 });
+    expect(callsBySession[neon.id]).toBe(1);
+    expect(callsBySession[fable.id]).toBe(2);
+    const persistedAfterRetry = JSON.parse(readFileSync(join(hq2Home, "state.json"), "utf8")) as {
+      deferredChatterWakeups?: Array<{ sessionId: string; messageId: string }>;
+    };
+    expect(persistedAfterRetry.deferredChatterWakeups).toBeUndefined();
+
+    // Uncertain delivery outcome retires the record AND logs WARN uncertain_deferred_delivery
+    const heldUncertain = await daemon.replyBoardThread(threadId, "@fable uncertain check", {
+      asProfile: astra.boardProfile,
+    });
+    expect(heldUncertain?.hq2Delivery?.suppressedSessionIds).toEqual([fable.id]);
+    internal.sendWakeupToSession = async () => ({ delivered: false, queued: false, uncertain: true });
+    await daemon.flushDeferredChatterWakeups({ nowMs: t1 + 12 * 60_000 });
+    const persistedAfterUncertain = JSON.parse(
+      readFileSync(join(hq2Home, "state.json"), "utf8"),
+    ) as { deferredChatterWakeups?: unknown[] };
+    expect(persistedAfterUncertain.deferredChatterWakeups).toBeUndefined();
+    const logContent = readFileSync(getDaemonLogPath(hq2Home), "utf8");
+    expect(logContent).toContain("[WARN] [board.wake]");
+    expect(logContent).toContain("uncertain_deferred_delivery");
+  });
+
+  it("A100@1 #3: enforces strict event order for mixed poll batches ([human, peerA, peerB] keeps peerB held; [peerA, peerB, human] flushes peerB)", async () => {
+    const { hq2Home, daemon, boardRouter, threadChannels, pollQueue, childrenBySession } =
+      createChatterDaemonHarness({
+        chatterMaxWakeups: 1,
+        chatterWindowMs: 5 * 60_000,
+      });
+    await daemon.start({ listenSocket: false });
+
+    const { team } = await daemon.createTeam({ name: "improve", cwd: hq2Home, slots: [] });
+    const neon = await daemon.createSession({
+      name: "neon",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-neon",
+    });
+    const fable = await daemon.createSession({
+      name: "fable",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-fable",
+    });
+    const threadId = "msg_order_root";
+    threadChannels.set(threadId, team.boardChannel);
+    boardRouter.setCursor("cur_seed");
+    boardRouter.seedSeenMessageIds(["cur_seed"]);
+
+    // Case 1: Single poll [human, peerA, peerB] at limit=1 -> peerA delivers, peerB MUST STAY HELD!
+    const now = Date.now();
+    pollQueue.push(
+      {
+        id: "msg_ord_human_1",
+        channel: team.boardChannel,
+        threadId,
+        text: "@neon human kickoff",
+        createdAt: new Date(now + 1_000).toISOString(),
+        by: { handle: "operator" },
+      },
+      {
+        id: "msg_ord_peerA_1",
+        channel: team.boardChannel,
+        threadId,
+        text: "@fable peerA after human",
+        createdAt: new Date(now + 2_000).toISOString(),
+        by: { profile: neon.boardProfile },
+      },
+      {
+        id: "msg_ord_peerB_1",
+        channel: team.boardChannel,
+        threadId,
+        text: "@neon peerB must stay held",
+        createdAt: new Date(now + 3_000).toISOString(),
+        by: { profile: fable.boardProfile },
+      },
+    );
+    await daemon.pollBoardOnce(now + 4_000);
+    expect(
+      childrenBySession.get(fable.id)!.receivedMessages.some((m) => m.includes("peerA after human")),
+    ).toBe(true);
+    expect(
+      childrenBySession.get(neon.id)!.receivedMessages.some((m) => m.includes("peerB must stay held")),
+    ).toBe(false);
+    const persistedCase1 = JSON.parse(readFileSync(join(hq2Home, "state.json"), "utf8")) as {
+      deferredChatterWakeups?: Array<{ messageId: string }>;
+    };
+    expect(persistedCase1.deferredChatterWakeups?.map((d) => d.messageId)).toEqual(["msg_ord_peerB_1"]);
+    expect(boardRouter.isChannelChatterTripped(team.boardChannel, now + 4_000)).toBe(true);
+
+    // Clear for Case 2
+    await daemon.flushDeferredChatterWakeups({ nowMs: now + 10 * 60_000, bypassChatterBudget: true });
+    boardRouter.resetChannelChatter(team.boardChannel);
+
+    // Case 2: Single poll [peerA2, peerB2, human2] at limit=1 -> peerA2 delivers, peerB2 trips BEFORE human2,
+    // and human2 immediately flushes peerB2!
+    const t2 = now + 20 * 60_000;
+    pollQueue.push(
+      {
+        id: "msg_ord_peerA_2",
+        channel: team.boardChannel,
+        threadId,
+        text: "@fable peerA2 before human2",
+        createdAt: new Date(t2 + 1_000).toISOString(),
+        by: { profile: neon.boardProfile },
+      },
+      {
+        id: "msg_ord_peerB_2",
+        channel: team.boardChannel,
+        threadId,
+        text: "@neon peerB2 flushed by human2",
+        createdAt: new Date(t2 + 2_000).toISOString(),
+        by: { profile: fable.boardProfile },
+      },
+      {
+        id: "msg_ord_human_2",
+        channel: team.boardChannel,
+        threadId,
+        text: "@fable human2 unlocks",
+        createdAt: new Date(t2 + 3_000).toISOString(),
+        by: { handle: "operator" },
+      },
+    );
+    await daemon.pollBoardOnce(t2 + 4_000);
+    expect(
+      childrenBySession
+        .get(fable.id)!
+        .receivedMessages.some((m) => m.includes("peerA2 before human2")),
+    ).toBe(true);
+    expect(
+      childrenBySession
+        .get(neon.id)!
+        .receivedMessages.some((m) => m.includes("peerB2 flushed by human2")),
+    ).toBe(true);
+    const persistedCase2 = JSON.parse(readFileSync(join(hq2Home, "state.json"), "utf8")) as {
+      deferredChatterWakeups?: Array<{ messageId: string }>;
+    };
+    expect(persistedCase2.deferredChatterWakeups).toBeUndefined();
+    expect(boardRouter.isChannelChatterTripped(team.boardChannel, t2 + 4_000)).toBe(false);
+  });
+
+  it("A100@1 #4: retains 201+ outstanding held wakes on disk and across restart without silent eviction", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-chatter-no-evict-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+
+    const pollQueue: BoardMessage[] = [];
+    const makeRouter = () =>
+      new BoardRouter({
+        boardConfig: { scope: "acme", name: "hq2" },
+        chatterMaxWakeups: 1,
+        chatterWindowMs: 5 * 60_000,
+        runner: async (_cmd, args) => {
+          if (args[1] === "read") {
+            const batch = pollQueue.splice(0);
+            return {
+              stdout: JSON.stringify({
+                messages: batch.map((m) => ({
+                  id: m.id,
+                  channel: m.channel,
+                  re: m.threadId ?? null,
+                  text: m.text,
+                  createdAt: m.createdAt,
+                  by: { actor: `u+${m.by?.profile}`, profile: m.by?.profile },
+                  author: { handle: `operator/${m.by?.profile}`, name: m.by?.profile },
+                })),
+                cursor: batch.at(-1)?.id ?? "cur_seed",
+              }),
+              stderr: "",
+            };
+          }
+          return { stdout: "{}", stderr: "" };
+        },
+      });
+
+    const r1 = makeRouter();
+    const d1 = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(hq2Home),
+      boardRouter: r1,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      spawnProtocolProcess: () => new AutoAckProtocolChild() as unknown as ChildProcess,
+    });
+    await d1.start({ listenSocket: false });
+
+    const { team } = await d1.createTeam({ name: "improve", cwd: hq2Home, slots: [] });
+    const neon = await d1.createSession({
+      name: "neon",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-neon",
+    });
+    const fable = await d1.createSession({
+      name: "fable",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-fable",
+    });
+
+    r1.setCursor("cur_seed");
+    r1.seedSeenMessageIds(["cur_seed"]);
+    const now = Date.now();
+    // 1 passing message + 205 held messages = 205 held wakeups (> 200!)
+    for (let i = 0; i <= 205; i++) {
+      pollQueue.push({
+        id: `msg_burst_${i}`,
+        channel: team.boardChannel,
+        threadId: "th_burst",
+        text: `@fable burst ${i}`,
+        createdAt: new Date(now + i * 10).toISOString(),
+        by: { profile: neon.boardProfile },
+      });
+    }
+    await d1.pollBoardOnce(now + 5_000);
+    await d1.shutdown({ stopSessions: false });
+
+    const persisted = JSON.parse(readFileSync(join(hq2Home, "state.json"), "utf8")) as {
+      deferredChatterWakeups?: Array<{ messageId: string; sessionId: string }>;
+    };
+    expect(persisted.deferredChatterWakeups).toHaveLength(205);
+    expect(persisted.deferredChatterWakeups![0]!.messageId).toBe("msg_burst_1");
+    expect(persisted.deferredChatterWakeups![204]!.messageId).toBe("msg_burst_205");
+    expect(persisted.deferredChatterWakeups!.every((d) => d.sessionId === fable.id)).toBe(true);
+
+    // Reloading on Daemon 2 preserves ALL 205 held wakes (no `.slice(-200)` truncation!)
+    const d2 = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(hq2Home),
+      boardRouter: makeRouter(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      spawnProtocolProcess: () => new AutoAckProtocolChild() as unknown as ChildProcess,
+    });
+    cleanups.push(() => d2.shutdown({ stopSessions: true }).catch(() => {}));
+    const loadedHeld = (
+      d2 as unknown as { state: { deferredChatterWakeups?: Array<{ messageId: string }> } }
+    ).state.deferredChatterWakeups;
+    expect(loadedHeld).toHaveLength(205);
+    expect(loadedHeld![0]!.messageId).toBe("msg_burst_1");
+    expect(loadedHeld![204]!.messageId).toBe("msg_burst_205");
+  });
 });

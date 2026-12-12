@@ -1097,7 +1097,7 @@ export interface Hq2DaemonState {
   remoteWakeupReceipts?: Record<string, RemoteWakeupReceipt>;
   /** Monotonic epoch-ms watermark of the newest evicted/expired remote wakeup receipt (blocks late replay). */
   remoteWakeupReceiptWatermarkMs?: number;
-  /** Bounded (<= 200) deduplicated peer wakeups held by the channel anti-loop chatter circuit breaker. */
+  /** Deduplicated peer wakeups held by the channel anti-loop chatter circuit breaker (pruned on delivery or session stop/removal). */
   deferredChatterWakeups?: DeferredChatterWakeup[];
   /** Consecutive chatter circuit-breaker trip count per normalized channel (reset on pass or authorized human message). */
   chatterConsecutiveTrips?: Record<string, number>;
