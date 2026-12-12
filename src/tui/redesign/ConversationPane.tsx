@@ -138,6 +138,7 @@ export interface ConversationPaneProps {
   searchQuery?: string;
   textareaRef?: MutableRefObject<TextareaRenderable | null>;
   promptControlRef?: MutableRefObject<PromptBoxHandle | null>;
+  onUserDraftEdit?: (draftKey: string, nextText: string) => void;
   onJumpBottom?: () => void;
   onFocusComposer: () => void;
   onOpenMenu?: () => void;
@@ -1131,6 +1132,7 @@ export const ConversationPane = memo(function ConversationPane(props: Conversati
         resolveAudience={props.resolveAudience}
         computeCompletions={props.computeCompletions}
         onSubmit={props.onSubmitDraft}
+        onUserDraftEdit={props.onUserDraftEdit}
         sending={sending}
         maxLines={height >= 36 ? 8 : height >= 28 ? 6 : 4}
         extraTopBar={

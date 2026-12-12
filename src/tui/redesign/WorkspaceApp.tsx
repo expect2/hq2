@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { CliRenderEvents, type InputRenderable, type OptimizedBuffer, type ScrollBoxRenderable, type TextareaRenderable } from "@opentui/core";
 import { useKeyboard, useRenderer } from "@opentui/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -204,11 +205,15 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
     conversationId: string;
     text: string;
     threadId?: string;
+    idempotencyKey?: string;
   }): Promise<{
     message: BoardMessage;
     deliveredSessionIds?: string[];
     steeredSessionIds?: string[];
     queuedSessionIds?: string[];
+    rejectedSessionIds?: string[];
+    held?: boolean;
+    undeliveredReason?: string;
   }>;
   getLocalMessages?(conversationId: string): Promise<BoardMessage[]>;
   createGroup?(params: {
@@ -1026,6 +1031,15 @@ export function WorkspaceApp({
   const setFocusRegionSync = setFocusRegion;
   const mainPromptRef = useRef<PromptBoxHandle | null>(null);
   const panelPromptRef = useRef<PromptBoxHandle | null>(null);
+  /** Per-destination submission idempotency keys for failed local sends (reused only on exact-text retry; cleared on success or user edit). */
+  const pendingLocalSubmissionKeysRef = useRef<
+    Record<string, { idempotencyKey: string; text: string }>
+  >({});
+  const handleUserDraftEdit = useCallback((draftKey: string) => {
+    if (draftKey in pendingLocalSubmissionKeysRef.current) {
+      delete pendingLocalSubmissionKeysRef.current[draftKey];
+    }
+  }, []);
   const streamScrollRef = useRef<ScrollBoxRenderable | null>(null);
   const threadScrollRef = useRef<ScrollBoxRenderable | null>(null);
   const activityScrollRef = useRef<ScrollBoxRenderable | null>(null);
@@ -3489,6 +3503,7 @@ export function WorkspaceApp({
       let optPostTempId: string | null = null;
       let optSessionSendId: string | null = null;
       let optAnswerTempId: string | null = null;
+      let localIdempotencyKey: string | null = null;
       const removeOptPost = (tempId: string) => {
         setOptimisticPosts((prev) => prev.filter((p) => p.tempId !== tempId));
       };
@@ -3794,10 +3809,22 @@ export function WorkspaceApp({
             setTeamSelByConv((prev) => ({ ...prev, [currentConvId]: tempId }));
           }
           scrollPaneTo("stream", "bottom");
+          const existingSubmission = pendingLocalSubmissionKeysRef.current[submittedKey];
+          localIdempotencyKey =
+            existingSubmission && existingSubmission.text === text
+              ? existingSubmission.idempotencyKey
+              : randomUUID();
+          pendingLocalSubmissionKeysRef.current[submittedKey] = {
+            idempotencyKey: localIdempotencyKey,
+            text,
+          };
           const localRes = await backend.sendLocalConversationPost({
             conversationId: currentConvId,
             text,
+            idempotencyKey: localIdempotencyKey,
           });
+          delete pendingLocalSubmissionKeysRef.current[submittedKey];
+          localIdempotencyKey = null;
           const createdLocal = extractCreatedMessage(localRes);
           if (createdLocal) {
             // Keep confirmed local receipt even if follow-up getLocalMessages fails (astra 882)
@@ -3898,6 +3925,14 @@ export function WorkspaceApp({
           if (stillOnSubmitted) {
             mainPromptRef.current?.setText(restored);
             if (answeringTarget) setAnsweringRequest(answeringTarget);
+          }
+          if (localIdempotencyKey && restored.trim() === text) {
+            pendingLocalSubmissionKeysRef.current[submittedKey] = {
+              idempotencyKey: localIdempotencyKey,
+              text,
+            };
+          } else {
+            delete pendingLocalSubmissionKeysRef.current[submittedKey];
           }
           const errMsg = err instanceof Error ? err.message : String(err);
           pushToast(
@@ -4018,6 +4053,7 @@ export function WorkspaceApp({
         return next;
       });
       let replyTempId: string | null = null;
+      let localReplyIdempotencyKey: string | null = null;
       const removeOptReply = (tempId: string) => {
         setOptimisticReplies((prev) => {
           const remaining = (prev[tid] ?? []).filter((r) => r.tempId !== tempId);
@@ -4088,11 +4124,23 @@ export function WorkspaceApp({
             ],
           }));
           scrollPaneTo("thread", "bottom");
+          const existingReplySubmission = pendingLocalSubmissionKeysRef.current[submittedKey];
+          localReplyIdempotencyKey =
+            existingReplySubmission && existingReplySubmission.text === text
+              ? existingReplySubmission.idempotencyKey
+              : randomUUID();
+          pendingLocalSubmissionKeysRef.current[submittedKey] = {
+            idempotencyKey: localReplyIdempotencyKey,
+            text,
+          };
           const localRes = await backend.sendLocalConversationPost({
             conversationId: targetLocalConvId,
             threadId: tid,
             text,
+            idempotencyKey: localReplyIdempotencyKey,
           });
+          delete pendingLocalSubmissionKeysRef.current[submittedKey];
+          localReplyIdempotencyKey = null;
           const createdLocal = extractCreatedMessage(localRes);
           if (createdLocal) {
             // Keep confirmed local reply receipt even if follow-up getLocalMessages fails (astra 882)
@@ -4244,6 +4292,14 @@ export function WorkspaceApp({
         }
         if (activeMainDraftKeyRef.current === submittedKey) {
           mainPromptRef.current?.setText(restored);
+        }
+        if (localReplyIdempotencyKey && restored.trim() === text) {
+          pendingLocalSubmissionKeysRef.current[submittedKey] = {
+            idempotencyKey: localReplyIdempotencyKey,
+            text,
+          };
+        } else {
+          delete pendingLocalSubmissionKeysRef.current[submittedKey];
         }
         pushToast(
           "error",
@@ -8256,6 +8312,7 @@ export function WorkspaceApp({
         resolveAudience={resolveThreadAudience}
         computeCompletions={computeCompletions}
         onSubmitDraft={submitThreadDraft}
+        onUserDraftEdit={handleUserDraftEdit}
         sending={sendingKeys.has(threadDraftKey)}
         typingNames={threadTypingNames}
         reducedMotion={reducedMotion}
@@ -8484,6 +8541,7 @@ export function WorkspaceApp({
               resolveAudience={resolveMainAudience}
               computeCompletions={computeCompletions}
               onSubmitDraft={submitMainDraft}
+              onUserDraftEdit={handleUserDraftEdit}
               sending={sendingKeys.has(mainDraftKey)}
               textareaRef={mainComposerRef}
               promptControlRef={mainPromptRef}
@@ -8584,6 +8642,7 @@ export function WorkspaceApp({
               resolveAudience={resolveMainAudience}
               computeCompletions={computeCompletions}
               onSubmitDraft={submitMainDraft}
+              onUserDraftEdit={handleUserDraftEdit}
               sending={sendingKeys.has(mainDraftKey)}
               standalonePendingStatus={
                 activeSolo?.status === "working"

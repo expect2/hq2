@@ -5990,6 +5990,33 @@ export class Hq2Daemon {
     };
 
     if (resolved.mode === "waiting_point_person") {
+      if (!createdNewMsg) {
+        const existingRoleAssignment =
+          this.state.roleMessageAssignments?.[this.roleAssignmentKey(convId, msg.id)];
+        if (
+          existingRoleAssignment &&
+          (existingRoleAssignment.status === "dispatched" ||
+            existingRoleAssignment.status === "uncertain" ||
+            existingRoleAssignment.status === "submitting")
+        ) {
+          const dupDelivered =
+            existingRoleAssignment.status === "dispatched" && existingRoleAssignment.sessionId
+              ? [existingRoleAssignment.sessionId]
+              : [];
+          const hq2Delivery = {
+            deliveredSessionIds: dupDelivered,
+            steeredSessionIds: [],
+            queuedSessionIds: [],
+          };
+          return {
+            message: { ...msg, hq2Delivery },
+            deliveredSessionIds: dupDelivered,
+            steeredSessionIds: [],
+            queuedSessionIds: [],
+            stoppedTargetNames: resolved.stoppedTargets.map((s) => s.name),
+          };
+        }
+      }
       enqueueHeldOrRollback({
         id: randomUUID(),
         conversationId: convId,
@@ -6022,6 +6049,50 @@ export class Hq2Daemon {
         stoppedTargetNames: resolved.stoppedTargets.map((s) => s.name),
         held: true,
         undeliveredReason,
+      };
+    }
+
+    if (!createdNewMsg) {
+      // Duplicate idempotencyKey retry in a non-waiting mode: return the original persisted
+      // message and a receipt matching its existing delivery/assignment state without
+      // re-enqueuing or re-sending duplicate prompts to live agents (A102@2).
+      const roleKey = this.roleAssignmentKey(convId, msg.id);
+      const existingAssignment = this.state.roleMessageAssignments?.[roleKey];
+      const stillHeld = Boolean(
+        this.state.unassignedRoleQueue?.[convId]?.some((h) => h.sourceMessageId === msg.id),
+      );
+      const dupDelivered: string[] = [];
+      const dupQueued: string[] = [];
+      if (existingAssignment?.sessionId) {
+        if (existingAssignment.status === "dispatched") {
+          dupDelivered.push(existingAssignment.sessionId);
+        } else if (
+          existingAssignment.status === "reserved" &&
+          this.hasQueuedRoleMessageOnSession(existingAssignment.sessionId, msg.id)
+        ) {
+          dupQueued.push(existingAssignment.sessionId);
+        }
+      } else {
+        for (const s of allSessions) {
+          if (s.queuedWakeups.some((w) => w.messageId === msg.id)) {
+            dupQueued.push(s.id);
+          }
+        }
+      }
+      const dupUndeliveredReason = stillHeld ? this.buildUndeliveredRoleNotice(convId) : undefined;
+      const hq2Delivery = {
+        deliveredSessionIds: dupDelivered,
+        steeredSessionIds: [],
+        queuedSessionIds: dupQueued,
+        ...(stillHeld ? { held: true, undeliveredReason: dupUndeliveredReason } : {}),
+      };
+      return {
+        message: { ...msg, hq2Delivery },
+        deliveredSessionIds: dupDelivered,
+        steeredSessionIds: [],
+        queuedSessionIds: dupQueued,
+        stoppedTargetNames: resolved.stoppedTargets.map((s) => s.name),
+        ...(stillHeld ? { held: true, undeliveredReason: dupUndeliveredReason } : {}),
       };
     }
 

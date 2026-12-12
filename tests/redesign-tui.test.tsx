@@ -5,6 +5,7 @@ import type { ScrollBoxRenderable, TextareaRenderable } from "@opentui/core";
 import { createRef, useState } from "react";
 import { deriveArtifactCardActions } from "../src/shared/artifacts.js";
 import { describe, expect, it, vi } from "vitest";
+import { Hq2Daemon } from "../src/daemon/index.js";
 import { ProtocolSessionManager } from "../src/daemon/protocol-runner.js";
 import type {
   AgentSession,
@@ -6134,6 +6135,213 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       }
     } finally {
       await tui.unmount();
+    }
+  });
+
+  it("R14 (A102@2): both channel and thread local composers thread idempotencyKey cleanly across normal sends, lost-before-save, lost-after-save retries, intentional duplicates, and edited restores", async () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), "hq2-r14-a102v2-"));
+    const team: Team = {
+      id: "t_r14_idem",
+      name: "ops",
+      boardChannel: "hq/ops",
+      cwd: "/repo",
+      createdAt: "2026-12-12T10:00:00Z",
+    };
+    const convId = `team:${team.id}`;
+    const stoppedA = makeAgent("s_idem_a", "alpha", {
+      teamId: team.id,
+      desiredState: "stopped",
+      status: "stopped",
+    });
+    const stoppedB = makeAgent("s_idem_b", "beta", {
+      teamId: team.id,
+      desiredState: "stopped",
+      status: "stopped",
+    });
+    writeFileSync(
+      join(tmpHome, "state.json"),
+      JSON.stringify(
+        {
+          version: 1,
+          teams: [team],
+          sessions: [stoppedA, stoppedB],
+          hosts: [],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    writeFileSync(join(tmpHome, "config.json"), JSON.stringify({}, null, 2), "utf8");
+
+    const daemon = new Hq2Daemon({
+      hq2Home: tmpHome,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+    });
+
+    type FaultMode = "none" | "lost-before-save" | "lost-after-save";
+    let nextFault: FaultMode = "none";
+    const recordedCalls: Array<{
+      conversationId: string;
+      threadId?: string;
+      text: string;
+      idempotencyKey?: string;
+    }> = [];
+
+    const makeLiveSnapshot = (): DaemonSnapshot => {
+      const s = daemon.getSnapshot();
+      return {
+        ...s,
+        boardConfigured: false,
+        workspace: {
+          ...(s.workspace ?? createEmptyWorkspaceState()),
+          lastConversationId: convId,
+        },
+      };
+    };
+
+    try {
+      // Seed an existing local thread root so we can test BOTH the channel composer and the thread composer!
+      const seedRoot = daemon.workspaceStore.appendLocalMessage(convId, {
+        channel: team.boardChannel,
+        text: "Seed thread root",
+        by: { name: "you" },
+      });
+
+      const runComposerCases = async (surface: "channel" | "thread") => {
+        recordedCalls.length = 0;
+        const beforeMessages = daemon.workspaceStore.getLocalMessages(convId).length;
+        const beforeHeld = (daemon.getSnapshot().heldRoleMessages ?? []).length;
+
+        const initSnap = makeLiveSnapshot();
+        const { backend } = makeBackend(initSnap, {
+          getSnapshot: async () => makeLiveSnapshot(),
+          getLocalMessages: async (cid) => daemon.workspaceStore.getLocalMessages(cid),
+          sendLocalConversationPost: async (params) => {
+            recordedCalls.push({ ...params });
+            const mode = nextFault;
+            nextFault = "none";
+            if (mode === "lost-before-save") {
+              throw new Error("RPC dropped before daemon write");
+            }
+            const res = await daemon.sendLocalConversationPost(params);
+            backend.emit({ type: "snapshot", snapshot: makeLiveSnapshot() });
+            if (mode === "lost-after-save") {
+              throw new Error("RPC response lost after daemon write");
+            }
+            return res;
+          },
+        });
+
+        const tui = await renderTui(
+          <WorkspaceApp backend={backend} initialSnapshot={initSnap} cwd="/repo" />,
+          { columns: 140, rows: 34 },
+        );
+        try {
+          await tui.settle();
+          if (surface === "thread") {
+            // Open the seeded local thread and focus the thread reply composer:
+            // From empty main box: Esc (READING on thread list) -> Enter opens the selected thread (focusing panel-composer)
+            await keys(tui, ESC, "\r");
+            await tui.settle();
+            await tui.settle();
+            expect(tui.lastFrame()).toContain("Reply in this thread");
+          }
+
+          // 1. Normal send + intentional identical send -> 2 distinct messages, 2 distinct idempotencyKeys
+          await keys(tui, "Alpha ping", "\r");
+          await tui.settle();
+          await keys(tui, "Alpha ping", "\r");
+          await tui.settle();
+
+          expect(recordedCalls).toHaveLength(2);
+          expect(recordedCalls[0]!.idempotencyKey).toBeTruthy();
+          expect(recordedCalls[1]!.idempotencyKey).toBeTruthy();
+          expect(recordedCalls[1]!.idempotencyKey).not.toBe(recordedCalls[0]!.idempotencyKey);
+          if (surface === "thread") {
+            expect(recordedCalls[0]!.threadId).toBe(seedRoot.id);
+            expect(recordedCalls[1]!.threadId).toBe(seedRoot.id);
+          }
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 2);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 2);
+
+          // 2. Lost-before-save + retry (1 msg, 1 held, reused key) + intentional identical send (2 msgs, fresh key)
+          nextFault = "lost-before-save";
+          await keys(tui, "Before save msg", "\r");
+          await tui.settle();
+          expect(tui.lastFrame()).toContain("RPC dropped before daemon write");
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 2);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 2);
+
+          // Press Enter to retry untouched restored draft -> reuses exact same idempotencyKey!
+          await keys(tui, "\r");
+          await tui.settle();
+          expect(recordedCalls).toHaveLength(4);
+          expect(recordedCalls[3]!.idempotencyKey).toBe(recordedCalls[2]!.idempotencyKey);
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 3);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 3);
+
+          // Subsequent intentional identical send -> fresh idempotencyKey, creates another message!
+          await keys(tui, "Before save msg", "\r");
+          await tui.settle();
+          expect(recordedCalls).toHaveLength(5);
+          expect(recordedCalls[4]!.idempotencyKey).not.toBe(recordedCalls[3]!.idempotencyKey);
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 4);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 4);
+
+          // 3. Lost-after-save + retry (1 msg, 1 held, reused key) + intentional identical send (2 msgs, fresh key)
+          nextFault = "lost-after-save";
+          await keys(tui, "After save msg", "\r");
+          await tui.settle();
+          expect(tui.lastFrame()).toContain("RPC response lost after daemon write");
+          // Daemon persisted 1 message + 1 held entry before response dropped
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 5);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 5);
+
+          // Press Enter to retry untouched restored draft -> reuses idempotencyKey -> STILL 1 msg, 1 held!
+          await keys(tui, "\r");
+          await tui.settle();
+          expect(recordedCalls).toHaveLength(7);
+          expect(recordedCalls[6]!.idempotencyKey).toBe(recordedCalls[5]!.idempotencyKey);
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 5);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 5);
+
+          // Subsequent intentional identical send -> fresh idempotencyKey -> creates second message!
+          await keys(tui, "After save msg", "\r");
+          await tui.settle();
+          expect(recordedCalls).toHaveLength(8);
+          expect(recordedCalls[7]!.idempotencyKey).not.toBe(recordedCalls[6]!.idempotencyKey);
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 6);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 6);
+
+          // 4. Editing a restored draft (even Backspace + retype same char!) mints a fresh idempotencyKey!
+          nextFault = "lost-after-save";
+          await keys(tui, "Edit restoreX", "\r");
+          await tui.settle();
+          expect(recordedCalls).toHaveLength(9);
+          const failedKey = recordedCalls[8]!.idempotencyKey;
+          // User edits restored draft (Backspace 'X' then retype 'X') -> clears pending submission key!
+          await keys(tui, "\x7f", "X", "\r");
+          await tui.settle();
+          expect(recordedCalls).toHaveLength(10);
+          expect(recordedCalls[9]!.text).toBe("Edit restoreX");
+          expect(recordedCalls[9]!.idempotencyKey).not.toBe(failedKey);
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 8);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 8);
+        } finally {
+          await tui.unmount();
+        }
+      };
+
+      await runComposerCases("channel");
+      await runComposerCases("thread");
+    } finally {
+      await daemon.shutdown();
+      rmSync(tmpHome, { recursive: true, force: true });
     }
   });
 });
