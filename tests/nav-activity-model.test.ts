@@ -155,4 +155,134 @@ describe("Activity: needs you", () => {
     expect(awaiting[0]!.requestText).toBe(question);
     expect(requestKindWord(awaiting[0]!.kind)).toBe("decision");
   });
+
+  it("surfaces ONE deduplicated chatter-hold Activity item per channel, updates N in place, and clears once drained", () => {
+    const base = snap();
+    const withTwoHeld = buildActivityItems({
+      snapshot: {
+        ...base,
+        chatterChannelNotices: [
+          {
+            channel: "hq/web",
+            consecutiveTrips: 2,
+            heldWakeCount: 2,
+            latestThreadId: "th_loop",
+            updatedAt: "2026-12-12T09:10:00.000Z",
+          },
+        ],
+      },
+      threads: [],
+      transcriptsBySession: new Map(),
+      readState: emptyReadState(LONG_AGO),
+    });
+    expect(withTwoHeld.awaiting).toHaveLength(1);
+    expect(withTwoHeld.awaiting[0]).toMatchObject({
+      id: "chatter-hold:hq/web",
+      kind: "chatter_hold",
+      threadId: "th_loop",
+      title: "Agents in #hq/web are messaging each other a lot; 2 wakes held",
+      target: { kind: "team", teamId: "t_web" },
+    });
+    expect(requestKindWord(withTwoHeld.awaiting[0]!.kind)).toBe("chatter limit");
+
+    // Subsequent trip updates N in place with the same Activity item ID
+    const withThreeHeld = buildActivityItems({
+      snapshot: {
+        ...base,
+        chatterChannelNotices: [
+          {
+            channel: "hq/web",
+            consecutiveTrips: 3,
+            heldWakeCount: 3,
+            latestThreadId: "th_loop",
+            updatedAt: "2026-12-12T09:11:00.000Z",
+          },
+        ],
+      },
+      threads: [],
+      transcriptsBySession: new Map(),
+      readState: emptyReadState(LONG_AGO),
+    });
+    expect(withThreeHeld.awaiting).toHaveLength(1);
+    expect(withThreeHeld.awaiting[0]!.id).toBe("chatter-hold:hq/web");
+    expect(withThreeHeld.awaiting[0]!.title).toBe(
+      "Agents in #hq/web are messaging each other a lot; 3 wakes held",
+    );
+
+    // Cleared once held wakes drain or a human posts
+    const cleared = buildActivityItems({
+      snapshot: base,
+      threads: [],
+      transcriptsBySession: new Map(),
+      readState: emptyReadState(LONG_AGO),
+    });
+    expect(cleared.awaiting).toEqual([]);
+
+    // Uncertain deferred deliveries surface count + recipient hint both alongside holds and standalone
+    const withHeldAndUncertain = buildActivityItems({
+      snapshot: {
+        ...base,
+        chatterChannelNotices: [
+          {
+            channel: "hq/web",
+            consecutiveTrips: 2,
+            heldWakeCount: 2,
+            latestThreadId: "th_loop",
+            uncertainCount: 1,
+            latestUncertain: {
+              threadId: "th_uncertain",
+              messageId: "msg_unc_1",
+              sessionId: "s_fable",
+              sessionName: "fable",
+              at: "2026-12-12T09:12:00.000Z",
+            },
+            updatedAt: "2026-12-12T09:12:00.000Z",
+          },
+        ],
+      },
+      threads: [],
+      transcriptsBySession: new Map(),
+      readState: emptyReadState(LONG_AGO),
+    });
+    expect(withHeldAndUncertain.awaiting).toHaveLength(1);
+    expect(withHeldAndUncertain.awaiting[0]).toMatchObject({
+      id: "chatter-hold:hq/web",
+      kind: "chatter_hold",
+      threadId: "th_uncertain",
+      title:
+        "Agents in #hq/web are messaging each other a lot; 2 wakes held · 1 uncertain delivery for fable (check thread)",
+    });
+
+    const uncertainOnly = buildActivityItems({
+      snapshot: {
+        ...base,
+        chatterChannelNotices: [
+          {
+            channel: "hq/web",
+            consecutiveTrips: 0,
+            heldWakeCount: 0,
+            uncertainCount: 2,
+            latestUncertain: {
+              threadId: "th_uncertain_2",
+              messageId: "msg_unc_2",
+              sessionId: "s_neon",
+              sessionName: "neon",
+              at: "2026-12-12T09:13:00.000Z",
+            },
+            updatedAt: "2026-12-12T09:13:00.000Z",
+          },
+        ],
+      },
+      threads: [],
+      transcriptsBySession: new Map(),
+      readState: emptyReadState(LONG_AGO),
+    });
+    expect(uncertainOnly.awaiting).toHaveLength(1);
+    expect(uncertainOnly.awaiting[0]).toMatchObject({
+      id: "chatter-hold:hq/web",
+      kind: "chatter_hold",
+      threadId: "th_uncertain_2",
+      title: "Chatter recovery in #hq/web: 2 uncertain deliveries for neon (check thread)",
+    });
+  });
 });

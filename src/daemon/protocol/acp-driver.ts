@@ -708,8 +708,8 @@ export class AcpProtocolDriver implements ProtocolDriver {
       };
       this.handoffWaiters.add(onHandoff);
 
-      writeTriggered = true;
       opts?.onBeforePromptWrite?.();
+      writeTriggered = true;
       const promptPromise = this.rpc.request<Record<string, unknown>>("session/prompt", {
         sessionId: this.acpSessionId,
         prompt: [{ type: "text", text: prompt }],

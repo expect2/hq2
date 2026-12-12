@@ -41,6 +41,8 @@ export function requestKindWord(kind: ActivityItem["kind"]): string {
       return "error";
     case "undelivered_message":
       return "undelivered";
+    case "chatter_hold":
+      return "chatter limit";
     case "review":
       return "review asked";
     case "slack_assignment":
@@ -172,7 +174,9 @@ export const ActivityPane = memo(function ActivityPane({
                     ? "Enter opens the agent; install the CLI and hq2 will detect it."
                     : item.kind === "undelivered_message"
                       ? "No agent received this message; restart or add an agent."
-                      : LIT_HELP,
+                      : item.kind === "chatter_hold"
+                        ? "Held wakes deliver once the chatter window clears, or post in the channel to flush now."
+                        : LIT_HELP,
                 lineW,
               )}
             </text>

@@ -2331,6 +2331,10 @@ async function handleBoard(client: Hq2Client, args: string[]): Promise<void> {
     console.log(
       `Posted to #${msg?.channel ?? channel}${identity.asProfile ? ` as @${identity.asProfile}` : ""}${msg?.id ? ` (${msg.id})` : ""}.`,
     );
+    const postSuppressionWarn = formatBoardWakeSuppressionWarning(msg, snap?.sessions);
+    if (postSuppressionWarn) {
+      console.log(postSuppressionWarn);
+    }
     return;
   }
 
@@ -2410,12 +2414,30 @@ async function handleBoard(client: Hq2Client, args: string[]): Promise<void> {
     console.log(
       `Replied to ${threadId}${msg?.channel ? ` in #${msg.channel}` : ""}${identity.asProfile ? ` as @${identity.asProfile}` : ""}${msg?.id ? ` (${msg.id})` : ""}.`,
     );
+    const replySuppressionWarn = formatBoardWakeSuppressionWarning(msg, snap?.sessions);
+    if (replySuppressionWarn) {
+      console.log(replySuppressionWarn);
+    }
     return;
   }
 
   throw new Error(
     'Usage: hq2 board status | login | setup | channels | read <thread-id|channel> [--tail N] [--after <id>] [--all] | post <channel> "<msg>" | reply <thread-id> "<msg>"',
   );
+}
+
+export function formatBoardWakeSuppressionWarning(
+  msg: BoardMessage | null | undefined,
+  sessions: readonly AgentSession[] | undefined,
+): string | null {
+  const suppressedIds = msg?.hq2Delivery?.suppressedSessionIds;
+  if (!suppressedIds || suppressedIds.length === 0) return null;
+  const reason = msg?.hq2Delivery?.suppressedReason ?? "chatter_limit";
+  const targets = suppressedIds.map((id) => {
+    const s = sessions?.find((sess) => sess.id === id);
+    return s?.boardProfile ? `@${s.boardProfile}` : (s?.name ?? id);
+  });
+  return `Warning: wakeup for ${targets.join(", ")} is held until the chatter window clears (${reason}).`;
 }
 
 function collectInstalledPluginTemplateEntries(): {

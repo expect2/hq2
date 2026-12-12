@@ -1436,8 +1436,8 @@ export class ProtocolSessionManager {
       let writeTriggered = false;
       const onBeforePromptWrite = options?.onBeforePromptWrite
         ? () => {
-            writeTriggered = true;
             options.onBeforePromptWrite?.();
+            writeTriggered = true;
           }
         : undefined;
       let res: boolean | { rejected: true; error?: string } | { uncertain: true; error?: string };
@@ -2059,6 +2059,21 @@ export class ProtocolSessionManager {
     entry.needsAttention = null;
     this.emitStatusChange(entry, "working");
 
+    // Wrap caller's pre-write hook so any storage/checkpoint failure thrown BEFORE stdin.write
+    // is explicitly tagged as a pre-prompt failure (never misclassified as uncertain and never
+    // retiring a healthy persistent driver; Astra #91).
+    let beforePromptWriteThrew = false;
+    const wrappedBeforePromptWrite = onBeforePromptWrite
+      ? () => {
+          try {
+            onBeforePromptWrite();
+          } catch (err) {
+            beforePromptWriteThrew = true;
+            throw markPrePromptFailure(err);
+          }
+        }
+      : undefined;
+
     // Reuse an already-alive persistent driver!
     if (entry.driver && entry.driver.persistent && entry.driver.isAlive()) {
       const reusedDriver = entry.driver;
@@ -2066,7 +2081,7 @@ export class ProtocolSessionManager {
       try {
         await reusedDriver.startTurn(
           prompt,
-          onBeforePromptWrite ? { onBeforePromptWrite } : undefined,
+          wrappedBeforePromptWrite ? { onBeforePromptWrite: wrappedBeforePromptWrite } : undefined,
         );
         if (entry.driverGen !== reusedGen || entry.driver !== reusedDriver) {
           return "uncertain";
@@ -2075,6 +2090,18 @@ export class ProtocolSessionManager {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         const isCurrent = entry.driverGen === reusedGen && entry.driver === reusedDriver;
+        if (beforePromptWriteThrew && isPrePromptFailure(err)) {
+          // Pre-write hook failed before touching the persistent driver: keep the healthy driver
+          // alive, reset busy state back to completed, and return pre_prompt_failed for clean retry!
+          if (isCurrent) {
+            entry.busy = false;
+            entry.activeAction = undefined;
+            entry.turnStartedAt = undefined;
+            entry.activeTurnAnalyticsIds.splice(0);
+            this.emitStatusChange(entry, "completed");
+          }
+          return "pre_prompt_failed";
+        }
         if (isCurrent) {
           entry.driverGen += 1;
           const prevCleanup = entry.driverCleanup;
@@ -2161,7 +2188,7 @@ export class ProtocolSessionManager {
     try {
       await driver.startTurn(
         prompt,
-        onBeforePromptWrite ? { onBeforePromptWrite } : undefined,
+        wrappedBeforePromptWrite ? { onBeforePromptWrite: wrappedBeforePromptWrite } : undefined,
       );
       if (driverRetired || entry.driverGen !== driverGen || entry.driver !== driver) {
         return "uncertain";
@@ -2180,6 +2207,16 @@ export class ProtocolSessionManager {
       await driver.stop(true).catch(() => {});
       retireDriver();
       if (!isCurrent) return outcome;
+      if (beforePromptWriteThrew && outcome === "pre_prompt_failed") {
+        // Pre-write hook failed before sending any frame to the driver: restore session back to
+        // completed/idle so the very next retry dispatches cleanly without a crashed state.
+        entry.busy = false;
+        entry.activeAction = undefined;
+        entry.turnStartedAt = undefined;
+        entry.activeTurnAnalyticsIds.splice(0);
+        this.emitStatusChange(entry, "completed");
+        return outcome;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       entry.busy = false;
       entry.activeAction = undefined;

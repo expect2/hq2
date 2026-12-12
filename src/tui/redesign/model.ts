@@ -373,6 +373,7 @@ export type ActivityItemKind =
   | "work_cleanup"
   | "session_error"
   | "undelivered_message"
+  | "chatter_hold"
   | "review"
   | "mention"
   /** A thread with unread replies that are for the human. */
@@ -837,6 +838,51 @@ export function buildActivityItems(options: {
     });
   }
 
+  // 3d. Channel anti-loop chatter holds & uncertain deferred deliveries (one deduplicated item per channel)
+  for (const notice of snapshot.chatterChannelNotices ?? []) {
+    const chan = normalizeChannel(notice.channel);
+    if (!chan || removedChannels.has(chan)) continue;
+    const uncertainCount = notice.uncertainCount ?? 0;
+    if (notice.heldWakeCount <= 0 && uncertainCount <= 0) continue;
+    const team = teamsByChannel.get(chan);
+    const group = groupsByChannel.get(chan);
+    const target: WorkspaceNavTarget = team
+      ? { kind: "team", teamId: team.id }
+      : group
+        ? { kind: "group", groupId: group.id }
+        : { kind: "activity" };
+    const placeLabel = team ? `#${team.name}` : group ? `#${group.name}` : `#${chan}`;
+    const wakesLabel = notice.heldWakeCount === 1 ? "1 wake held" : `${notice.heldWakeCount} wakes held`;
+    const latestRecip = notice.latestUncertain?.sessionName
+      ? ` for ${notice.latestUncertain.sessionName}`
+      : "";
+    const uncertainLabel =
+      uncertainCount === 1
+        ? `1 uncertain delivery${latestRecip} (check thread)`
+        : `${uncertainCount} uncertain deliveries${latestRecip} (check thread)`;
+    const message =
+      notice.heldWakeCount > 0 && uncertainCount > 0
+        ? `Agents in #${chan} are messaging each other a lot; ${wakesLabel} · ${uncertainLabel}`
+        : notice.heldWakeCount > 0
+          ? `Agents in #${chan} are messaging each other a lot; ${wakesLabel}`
+          : `Chatter recovery in #${chan}: ${uncertainLabel}`;
+    const threadId = notice.latestUncertain?.threadId ?? notice.latestThreadId;
+    awaiting.push({
+      id: `chatter-hold:${chan}`,
+      group: "awaiting",
+      kind: "chatter_hold",
+      title: message,
+      detail: message,
+      requestText: message,
+      authorLabel: "hq2",
+      placeLabel,
+      createdAt: notice.updatedAt,
+      unread: true,
+      target,
+      ...(threadId ? { threadId } : {}),
+    });
+  }
+
   // 4. Open Board decisions/questions and mentions/review requests
   const vercelUser = snapshot.boardAuth?.vercelUser?.toLowerCase();
   const vercelUserId = snapshot.boardAuth?.vercelUserId?.trim();
@@ -1178,6 +1224,8 @@ export function formatDeliveryStatusToast(
         steeredSessionIds?: readonly string[];
         queuedSessionIds?: readonly string[];
         rejectedSessionIds?: readonly string[];
+        suppressedSessionIds?: readonly string[];
+        suppressedReason?: string;
         held?: boolean;
         undeliveredReason?: string;
       }
@@ -1192,8 +1240,15 @@ export function formatDeliveryStatusToast(
   const steered = (delivery.steeredSessionIds ?? []).map(nameFor);
   const queued = (delivery.queuedSessionIds ?? []).map(nameFor);
   const rejected = (delivery.rejectedSessionIds ?? []).map(nameFor);
-  // A rejection comes first: in a one-line toast the end is what gets cut off.
+  const suppressed = (delivery.suppressedSessionIds ?? []).map(nameFor);
+  // A rejection or suppression comes first: in a one-line toast the end is what gets cut off.
   const parts: string[] = [];
+  if (suppressed.length > 0) {
+    const who = suppressed.join(", ");
+    parts.push(
+      `${who} wakeup held until the chatter window clears (${delivery.suppressedReason ?? "chatter_limit"})`,
+    );
+  }
   if (rejected.length > 0) parts.push(busyDeliveryText(rejected, "rejected"));
   if (steered.length > 0) parts.push(busyDeliveryText(steered, "steered"));
   if (queued.length > 0) parts.push(busyDeliveryText(queued, "queued"));
