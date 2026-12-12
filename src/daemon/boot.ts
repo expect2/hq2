@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -1130,8 +1130,8 @@ export function removeHq2InstallerPathBlocks(options?: {
     const filePath = join(home, relName);
     if (!existsSync(filePath)) continue;
     try {
-      const st = lstatSync(filePath);
-      if (!st.isFile() || st.isSymbolicLink()) continue;
+      const st = statSync(filePath);
+      if (!st.isFile()) continue;
       const before = readFileSync(filePath, "utf8");
       const { content: after, changed } = stripHq2InstallerPathBlock(before, {
         binDir: options?.binDir,

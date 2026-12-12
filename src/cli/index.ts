@@ -5769,13 +5769,33 @@ export interface UninstallResult {
   keptHq2Home?: string;
 }
 
-export function formatUninstallKeptDataHint(keptHq2Home: string): string {
-  const appEntry = join(keptHq2Home, "app", "bin", "hq2.mjs");
-  const quotePath = (p: string) => (/\s/.test(p) ? `"${p}"` : p);
-  if (existsSync(appEntry)) {
-    return `Kept hq2 data & state at ${keptHq2Home} (to delete it completely, run \`${quotePath(appEntry)} uninstall --purge\` or \`rm -rf ${quotePath(keptHq2Home)}\`).`;
+function shellQuoteSingleArg(arg: string): string {
+  if (/^[A-Za-z0-9_./~:-]+$/.test(arg)) return arg;
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
+export function formatUninstallKeptDataHint(
+  keptHq2Home: string,
+  options?: { homeDir?: string; envHq2Home?: string },
+): string {
+  const homeDir = options?.homeDir ?? getEffectiveHomeDir();
+  const envHq2Home = options?.envHq2Home ?? process.env.HQ2_HOME;
+  try {
+    assertSafePurgeTarget(keptHq2Home, homeDir, envHq2Home);
+  } catch {
+    return `Kept hq2 data & state at ${keptHq2Home}.`;
   }
-  return `Kept hq2 data & state at ${keptHq2Home} (to delete it completely, run \`rm -rf ${quotePath(keptHq2Home)}\`).`;
+  const appEntry = join(keptHq2Home, "app", "bin", "hq2.mjs");
+  const defaultHome = resolve(join(homeDir, ".hq2"));
+  const resolvedKept = resolve(keptHq2Home);
+  if (existsSync(appEntry)) {
+    const purgeCmd =
+      resolvedKept !== defaultHome
+        ? `HQ2_HOME=${shellQuoteSingleArg(keptHq2Home)} ${shellQuoteSingleArg(appEntry)} uninstall --purge`
+        : `${shellQuoteSingleArg(appEntry)} uninstall --purge`;
+    return `Kept hq2 data & state at ${keptHq2Home} (to delete it completely, run \`${purgeCmd}\`).`;
+  }
+  return `Kept hq2 data & state at ${keptHq2Home} (to delete it completely, run \`rm -rf ${shellQuoteSingleArg(keptHq2Home)}\`).`;
 }
 
 export function assertSafePurgeTarget(
@@ -5971,7 +5991,12 @@ async function handleUninstall(args: string[]): Promise<void> {
   if (res.purgedHq2Home) {
     console.log(`Purged hq2 data directory: ${res.purgedHq2Home}`);
   } else if (res.keptHq2Home) {
-    console.log(formatUninstallKeptDataHint(res.keptHq2Home));
+    console.log(
+      formatUninstallKeptDataHint(res.keptHq2Home, {
+        homeDir,
+        envHq2Home: process.env.HQ2_HOME,
+      }),
+    );
   }
   console.log("hq2 uninstalled.");
 }

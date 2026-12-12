@@ -3159,25 +3159,43 @@ exit 69
     expect(stderr).toContain("source ~/.zprofile");
   });
 
-  it("M2: kept-data uninstall hint prints a working command instead of deleted `hq2 uninstall --purge`", () => {
+  it("M2: kept-data uninstall hint guards protected targets, quotes special paths, and prefers the guarded purge entry point", () => {
     const tmp = makeTempDir("hq2-batch-f-m2-");
-    const hq2Home = join(tmp, ".hq2");
+    const homeDir = join(tmp, "home");
+    mkdirSync(homeDir, { recursive: true });
+    const hq2Home = join(homeDir, ".hq2");
     mkdirSync(hq2Home, { recursive: true });
 
+    // Protected target (home directory itself) must NEVER suggest `rm -rf` or `--purge` (A103@1)
+    const hintProtected = formatUninstallKeptDataHint(homeDir, { homeDir });
+    expect(hintProtected).toBe(`Kept hq2 data & state at ${homeDir}.`);
+    expect(hintProtected).not.toContain("rm -rf");
+    expect(hintProtected).not.toContain("--purge");
+
     // Without ~/.hq2/app/bin/hq2.mjs (e.g. local checkout install)
-    const hintLocal = formatUninstallKeptDataHint(hq2Home);
+    const hintLocal = formatUninstallKeptDataHint(hq2Home, { homeDir });
     expect(hintLocal).toContain(`rm -rf ${hq2Home}`);
     expect(hintLocal).not.toContain("`hq2 uninstall --purge`");
 
-    // With ~/.hq2/app/bin/hq2.mjs present (standard installer layout)
+    // With ~/.hq2/app/bin/hq2.mjs present (standard installer layout): prefers guarded purge command
     const appEntry = join(hq2Home, "app", "bin", "hq2.mjs");
     mkdirSync(dirname(appEntry), { recursive: true });
     writeFileSync(appEntry, "#!/usr/bin/env bun\n", "utf8");
 
-    const hintApp = formatUninstallKeptDataHint(hq2Home);
+    const hintApp = formatUninstallKeptDataHint(hq2Home, { homeDir });
     expect(hintApp).toContain(`${appEntry} uninstall --purge`);
-    expect(hintApp).toContain(`rm -rf ${hq2Home}`);
+    expect(hintApp).not.toContain("rm -rf");
     expect(hintApp).not.toContain("`hq2 uninstall --purge`");
+
+    // Custom directory with spaces and apostrophe is single-quoted safely as one literal argument
+    const trickyHome = join(tmp, "Meir's Custom Dir", ".hq2");
+    const trickyApp = join(trickyHome, "app", "bin", "hq2.mjs");
+    mkdirSync(dirname(trickyApp), { recursive: true });
+    writeFileSync(trickyApp, "#!/usr/bin/env bun\n", "utf8");
+    const hintTricky = formatUninstallKeptDataHint(trickyHome, { homeDir, envHq2Home: trickyHome });
+    expect(hintTricky).toContain("Meir'\\''s Custom Dir");
+    expect(hintTricky).toContain("uninstall --purge");
+    expect(hintTricky).not.toContain("rm -rf");
   });
 
   it("R7: hq2 uninstall strips exact installer PATH blocks from shell profiles and removes empty skill dirs only", async () => {
@@ -3272,5 +3290,20 @@ exit 69
 
     // Running removeHq2InstallerPathBlocks a second time is a no-op
     expect(removeHq2InstallerPathBlocks({ homeDir, binDir }).cleanedPaths).toEqual([]);
+
+    // Symlinked dotfile profile (A103@1): cleans installer block in place while preserving symlink & user lines
+    const linkHome = makeTempDir("hq2-batch-f-r7-symlink-");
+    const backing = join(linkHome, "zprofile.dotfile");
+    const linkedProfile = join(linkHome, ".zprofile");
+    writeFileSync(
+      backing,
+      'export EDITOR=vi\n\n# Added by hq2 installer\nexport PATH="$HOME/.local/bin:$PATH"\n',
+      "utf8",
+    );
+    symlinkSync(backing, linkedProfile);
+    const linkRes = removeHq2InstallerPathBlocks({ homeDir: linkHome });
+    expect(linkRes.cleanedPaths).toEqual([linkedProfile]);
+    expect(readFileSync(linkedProfile, "utf8")).toBe("export EDITOR=vi\n");
+    expect(readFileSync(backing, "utf8")).toBe("export EDITOR=vi\n");
   });
 });

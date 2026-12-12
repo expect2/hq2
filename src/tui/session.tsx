@@ -87,11 +87,18 @@ const BENIGN_TERMINAL_CLOSE_RE =
 const BENIGN_TEARDOWN_LOG_RE =
   /Error disabling raw mode:|setRawMode failed|Native split output cancelled during close:/i;
 
+const TERMINAL_STREAM_ATTR_RE =
+  /\b(?:stdout|stderr|tty|raw mode|ot_session_|NativeSession)\b/i;
+
 /**
  * Returns true when an error is an expected terminal/stdout hangup or native output
  * teardown error (e.g. OpenTUI's `ot_session_post_stdout failed: OutputFailed` on clean exit).
+ * Never suppresses active application/filesystem errors (e.g. disk `EIO`/`EPIPE` with a file `path`).
  */
-export function isBenignTerminalCloseError(error: unknown): boolean {
+export function isBenignTerminalCloseError(
+  error: unknown,
+  options?: { tearingDown?: boolean },
+): boolean {
   if (error == null) return false;
   if (typeof error === "string") {
     return BENIGN_TERMINAL_CLOSE_RE.test(error);
@@ -102,6 +109,7 @@ export function isBenignTerminalCloseError(error: unknown): boolean {
       code?: unknown;
       status?: unknown;
       stack?: unknown;
+      path?: unknown;
     };
     const msg = typeof rec.message === "string" ? rec.message : "";
     const stack = typeof rec.stack === "string" ? rec.stack : "";
@@ -111,7 +119,12 @@ export function isBenignTerminalCloseError(error: unknown): boolean {
     if ((rec.status === -15 || rec.status === -12) && /ot_session_/i.test(msg)) {
       return true;
     }
-    if (rec.code === "EPIPE" || rec.code === "EIO") {
+    if (
+      options?.tearingDown === true &&
+      (rec.code === "EPIPE" || rec.code === "EIO") &&
+      rec.path === undefined &&
+      TERMINAL_STREAM_ATTR_RE.test(`${msg}\n${stack}`)
+    ) {
       return true;
     }
   }
@@ -124,7 +137,7 @@ export function isBenignTerminalCloseError(error: unknown): boolean {
  */
 export function isBenignTuiTeardownLog(args: unknown[], tearingDown: boolean): boolean {
   for (const arg of args) {
-    if (isBenignTerminalCloseError(arg)) return true;
+    if (isBenignTerminalCloseError(arg, { tearingDown })) return true;
   }
   const formatted = formatLogArgs(args);
   if (BENIGN_TERMINAL_CLOSE_RE.test(formatted)) return true;
@@ -251,7 +264,8 @@ export async function mount(
 
   const onCrash = (error: unknown) => {
     if (crashed) return;
-    if (isBenignTerminalCloseError(error)) {
+    const tearingDown = exiting || signalled !== undefined || renderer.isDestroyed;
+    if (isBenignTerminalCloseError(error, { tearingDown })) {
       exiting = true;
       try {
         takeDown();
@@ -324,7 +338,8 @@ export async function mount(
   const ended = renderer.closed.then(
     () => finishTeardown(false),
     (error) => {
-      const benignClose = isBenignTerminalCloseError(error);
+      const tearingDown = exiting || signalled !== undefined || renderer.isDestroyed;
+      const benignClose = isBenignTerminalCloseError(error, { tearingDown });
       const res = finishTeardown(benignClose);
       if (exiting || signalled !== undefined || benignClose) {
         return res;

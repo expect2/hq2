@@ -2756,6 +2756,14 @@ describe("Onboarding Batch F: M3 (local-only board CLI), M4 (immediate probe/ski
     expect(isBenignTerminalCloseError(new Error("TypeError: undefined is not a function"))).toBe(
       false,
     );
+    // Active filesystem EIO/EPIPE error must NEVER be suppressed (A103@1)
+    const fsEioErr = Object.assign(new Error("Could not save draft to the local filesystem"), {
+      code: "EIO",
+      syscall: "write",
+      path: "/tmp/draft.json",
+    });
+    expect(isBenignTerminalCloseError(fsEioErr)).toBe(false);
+    expect(isBenignTerminalCloseError(fsEioErr, { tearingDown: true })).toBe(false);
     expect(isBenignTuiTeardownLog([outputFailedErr], false)).toBe(true);
     expect(
       isBenignTuiTeardownLog(["Error disabling raw mode:", new Error("setRawMode failed with errno: 1")], true),
