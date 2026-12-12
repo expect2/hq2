@@ -49,6 +49,7 @@ export interface DaemonSupervisorHooks {
   uid?: number | null;
   env?: NodeJS.ProcessEnv;
   execFile?: SupervisorExecFile;
+  isSystemdBooted?: () => boolean;
   inspectSupervisor?: (endpoint: DaemonEndpoint) => Promise<EndpointSupervisorInspection>;
   nudgeSupervisor?: (
     inspection: Extract<EndpointSupervisorInspection, { kind: "managed" }>,
@@ -277,6 +278,7 @@ async function inspectSupervisorForClient(
     uid: hooks?.uid,
     env: hooks?.env,
     execFile: hooks?.execFile,
+    isSystemdBooted: hooks?.isSystemdBooted,
   });
 }
 
@@ -305,7 +307,17 @@ function shouldAllowOnDemandOnQueryFailure(
   if (marker?.mode === "on_demand") {
     return true;
   }
-  if (inspection.errorCode === "ENOENT" && marker?.mode !== "managed") {
+  if (marker?.mode === "managed") {
+    return false;
+  }
+  // Legacy pre-marker enabled Linux service (`default.target.wants/hq2d.service` symlink present):
+  // NEVER spawn a detached daemon even when the caller's restricted shell PATH lacks `systemctl` (A104@2 #2).
+  if (inspection.unitEnabledOnDisk === true) {
+    return false;
+  }
+  // No confirmed managed marker and no on-disk enablement link (e.g. legacy unactivated WSL/container unit):
+  // allow on-demand auto-start when manager binary is missing (`ENOENT`) or host is explicitly unbooted (`systemdBooted === false`).
+  if (inspection.errorCode === "ENOENT" || inspection.systemdBooted === false) {
     return true;
   }
   return false;

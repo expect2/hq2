@@ -15,6 +15,7 @@ import {
   LINUX_SYSTEMD_UNIT_NAME,
   MACOS_LAUNCH_AGENT_LABEL,
   readBootOwnershipMarker,
+  readPendingUpgradeNotice,
   renderLaunchdPlist,
   renderSystemdUnit,
   uninstallBootPersistence,
@@ -1307,5 +1308,319 @@ describe("R18 (Fable #177 + Astra #179 / Page seq 42): Supervisor deference & ve
     ).rejects.toThrow(/1 agent is working.*--force-restart/i);
     expect(busyChecks).toBe(1);
     expect(actions).toEqual([]);
+  });
+
+  it("Pass 3 (A104@2 #1a & #1b): macOS handleDaemonRestart fails closed on launchctl print timeout (0 signals, 0 actions) and repeat install retries preserve serviceConfigChanged: true on darwin & linux", async () => {
+    const pid = 41001;
+    const queryFailure = "service manager timed out";
+
+    // 1. macOS: changed plist -> first install timeout saves serviceConfigChanged: true ->
+    //    handleDaemonRestart during same timeout does 0 signals & 0 service actions ->
+    //    second install retry (plist now matches disk) STILL preserves serviceConfigChanged: true!
+    const macHome = makeTempDir("hq2-r18-p3-mac-timeout-");
+    const macHq2Home = join(macHome, ".hq2");
+    mkdirSync(macHq2Home, { recursive: true });
+    const plistPath = join(macHome, "Library", "LaunchAgents", `${MACOS_LAUNCH_AGENT_LABEL}.plist`);
+    mkdirSync(dirname(plistPath), { recursive: true });
+    writeFileSync(
+      plistPath,
+      renderLaunchdPlist({ hq2Bin: join(macHome, "old", "hq2"), hq2Home: macHq2Home, homeDir: macHome }),
+      "utf8",
+    );
+
+    const macSignals: string[] = [];
+    const macActions: string[] = [];
+    const runMacInstall = () =>
+      installBootPersistence({
+        homeDir: macHome,
+        hq2Home: macHq2Home,
+        hq2Bin: join(macHome, "new", "hq2"),
+        platform: "darwin",
+        uid: 501,
+        buildId: "build-p3",
+        detectRunningDaemon: () => ({ alive: true, pid }),
+        probeSocket: async () => ({ healthy: true, pid, sandboxBlocked: false }),
+        inspectRunningDaemon: async () => ({
+          alive: true,
+          pid,
+          buildId: "build-p3",
+          workingSessionsCount: 0,
+        }),
+        classifyPid: () => "hq2d",
+        signalPid: (_p, sig) => macSignals.push(sig),
+        isPidAlive: () => false,
+        execFile: async (_file, args) => {
+          if (args[0] === "print") {
+            throw Object.assign(new Error(queryFailure), { code: "ETIMEDOUT", stderr: queryFailure });
+          }
+          macActions.push(args.join(" "));
+          return { stdout: "", stderr: "" };
+        },
+      });
+
+    const firstMac = await runMacInstall();
+    expect(firstMac.activated).toBe(false);
+    expect(firstMac.skippedRestartReason).toBe("unverified_daemon");
+    expect(readPendingUpgradeNotice(macHq2Home)?.serviceConfigChanged).toBe(true);
+    expect(macSignals).toEqual([]);
+    expect(macActions).toEqual([]);
+
+    await expect(
+      handleDaemonRestart([], {
+        homeDir: macHome,
+        hq2Home: macHq2Home,
+        platform: "darwin",
+        getuid: () => 501,
+        readPid: () => ({ alive: true, pid, sandboxBlocked: false }),
+        classifyPid: () => "hq2d",
+        isPidHq2Daemon: () => true,
+        probeSocket: async () => ({ healthy: true, pid, sandboxBlocked: false }),
+        inspectRunningDaemon: async () => ({
+          alive: true,
+          pid,
+          buildId: "build-p3",
+          workingSessionsCount: 0,
+        }),
+        signalPid: (_p, sig) => macSignals.push(sig),
+        isPidAlive: () => false,
+        timeoutMs: 50,
+        pollIntervalMs: 5,
+        unmanagedExitTimeoutMs: 50,
+        runCmd: (_cmd, args) => {
+          if (args[0] === "print") return { status: 1, stdout: "", stderr: queryFailure };
+          macActions.push(args.join(" "));
+          return { status: 0, stdout: "", stderr: "" };
+        },
+      }),
+    ).rejects.toThrow(/could not check launchd service ownership.*service manager timed out/i);
+    expect(macSignals).toEqual([]);
+    expect(macActions).toEqual([]);
+
+    // Repeat install while plist already matches disk -> MUST retain serviceConfigChanged: true
+    await runMacInstall();
+    expect(readPendingUpgradeNotice(macHq2Home)?.serviceConfigChanged).toBe(true);
+    expect(macSignals).toEqual([]);
+    expect(macActions).toEqual([]);
+
+    // 2. Linux: repeat install during show-environment / is-active timeout ALSO preserves serviceConfigChanged: true
+    const linuxHome = makeTempDir("hq2-r18-p3-linux-timeout-");
+    const linuxHq2Home = join(linuxHome, ".hq2");
+    mkdirSync(linuxHq2Home, { recursive: true });
+    const unitPath = join(linuxHome, ".config", "systemd", "user", LINUX_SYSTEMD_UNIT_NAME);
+    mkdirSync(dirname(unitPath), { recursive: true });
+    writeFileSync(
+      unitPath,
+      renderSystemdUnit({ hq2Bin: join(linuxHome, "old", "hq2"), homeDir: linuxHome }),
+      "utf8",
+    );
+    const runLinuxInstall = () =>
+      installBootPersistence({
+        homeDir: linuxHome,
+        hq2Home: linuxHq2Home,
+        hq2Bin: join(linuxHome, "new", "hq2"),
+        platform: "linux",
+        username: "tester",
+        buildId: "build-p3",
+        detectRunningDaemon: () => ({ alive: true, pid }),
+        probeSocket: async () => ({ healthy: true, pid, sandboxBlocked: false }),
+        classifyPid: () => "hq2d",
+        execFile: async (_file, args) => {
+          if (args.includes("is-active")) {
+            throw Object.assign(new Error(queryFailure), { code: "ETIMEDOUT", stderr: queryFailure });
+          }
+          return { stdout: "", stderr: "" };
+        },
+      });
+    await runLinuxInstall();
+    expect(readPendingUpgradeNotice(linuxHq2Home)?.serviceConfigChanged).toBe(true);
+    await runLinuxInstall();
+    expect(readPendingUpgradeNotice(linuxHq2Home)?.serviceConfigChanged).toBe(true);
+  });
+
+  it("Pass 3 (A104@2 #2 & Fable #207): legacy enabled Linux unit on restricted PATH spawns 0 daemons (no doctor stale-unit hint), while unenabled WSL unit with isSystemdBooted=false spawns on demand and warns in doctor", async () => {
+    // 1. Legacy enabled Linux unit (`default.target.wants/hq2d.service`) on a restricted PATH lacking `systemctl`
+    const legacyHome = makeTempDir("hq2-r18-p3-legacy-enabled-");
+    const legacyHq2Home = join(legacyHome, ".hq2");
+    mkdirSync(legacyHq2Home, { recursive: true });
+    const legacyUnitPath = join(legacyHome, ".config", "systemd", "user", LINUX_SYSTEMD_UNIT_NAME);
+    const wantsDir = join(dirname(legacyUnitPath), "default.target.wants");
+    mkdirSync(wantsDir, { recursive: true });
+    writeFileSync(
+      legacyUnitPath,
+      renderSystemdUnit({ hq2Bin: join(legacyHome, "bin", "hq2"), homeDir: legacyHome }),
+      "utf8",
+    );
+    symlinkSync("../hq2d.service", join(wantsDir, LINUX_SYSTEMD_UNIT_NAME));
+
+    const emptyPathDir = makeTempDir("hq2-r18-p3-empty-path-");
+    const prevPath = process.env.PATH;
+    process.env.PATH = emptyPathDir;
+    try {
+      const legacyInspect = await inspectEndpointSupervisor({
+        hq2Home: legacyHq2Home,
+        socketPath: join(legacyHq2Home, "hq2d.sock"),
+        platform: "linux",
+        homeDir: legacyHome,
+        env: {},
+      });
+      expect(legacyInspect).toMatchObject({
+        kind: "manager_query_failed",
+        manager: "systemd",
+        errorCode: "ENOENT",
+        unitEnabledOnDisk: true,
+      });
+
+      // Doctor MUST NOT suggest deleting an enabled unit as a stale/unactivated unit!
+      const legacyDiag: Record<string, unknown> = { daemonPid: 3210, hostAlias: "local" };
+      enrichDiagnosticsWithServiceManager(legacyDiag, legacyInspect, { socketPid: 3210 });
+      expect(legacyDiag.serviceManagerState).toBe("query_failed");
+      expect(legacyDiag.serviceManagerMismatch).toBe(true);
+      expect(legacyDiag.serviceManagerStaleUnitWarning).toBeUndefined();
+
+      // BOTH Hq2Client.connect() AND connectOrStartDaemonSocket() MUST spawn 0 daemons!
+      const legacySpawnSpy = vi.fn();
+      const legacyHooks: DaemonSupervisorHooks = {
+        platform: "linux",
+        homeDir: legacyHome,
+        env: {},
+        managedWaitTimeoutMs: 60,
+        spawnDaemon: legacySpawnSpy,
+      };
+      const legacyClient = new Hq2Client({
+        hq2Home: legacyHq2Home,
+        autoStart: true,
+        connectTimeoutMs: 60,
+        supervisor: legacyHooks,
+      });
+      cleanups.push(() => legacyClient.close());
+      await expect(legacyClient.connect()).rejects.toThrow(/service manager \(systemd\) isn't reachable/i);
+      await expect(
+        connectOrStartDaemonSocket({
+          hq2Home: legacyHq2Home,
+          autoStart: true,
+          connectTimeoutMs: 60,
+          supervisor: legacyHooks,
+        }),
+      ).rejects.toThrow(/service manager \(systemd\) isn't reachable/i);
+      expect(legacySpawnSpy).not.toHaveBeenCalled();
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+    }
+
+    // 2. Legacy unenabled WSL unit (no `default.target.wants/hq2d.service`, no `boot.json`) with `isSystemdBooted: () => false`
+    const wslHome = makeTempDir("hq2-r18-p3-wsl-unbooted-");
+    const wslHq2Home = join(wslHome, ".hq2");
+    mkdirSync(wslHq2Home, { recursive: true });
+    const wslUnitPath = join(wslHome, ".config", "systemd", "user", LINUX_SYSTEMD_UNIT_NAME);
+    mkdirSync(dirname(wslUnitPath), { recursive: true });
+    writeFileSync(
+      wslUnitPath,
+      renderSystemdUnit({ hq2Bin: join(wslHome, "bin", "hq2"), homeDir: wslHome }),
+      "utf8",
+    );
+
+    const wslBusFailExec = async () => {
+      throw Object.assign(new Error("System has not been booted with systemd as init system (PID 1)."), {
+        stderr: "System has not been booted with systemd as init system (PID 1).",
+      });
+    };
+    const wslInspect = await inspectEndpointSupervisor({
+      hq2Home: wslHq2Home,
+      socketPath: join(wslHq2Home, "hq2d.sock"),
+      platform: "linux",
+      homeDir: wslHome,
+      env: {},
+      execFile: wslBusFailExec,
+      isSystemdBooted: () => false,
+    });
+    expect(wslInspect).toMatchObject({
+      kind: "manager_query_failed",
+      manager: "systemd",
+      unitEnabledOnDisk: false,
+      systemdBooted: false,
+    });
+
+    // Doctor warns about unactivated stale unit
+    const wslDiag: Record<string, unknown> = { daemonPid: 4321, hostAlias: "local" };
+    enrichDiagnosticsWithServiceManager(wslDiag, wslInspect, { socketPid: 4321 });
+    expect(wslDiag.serviceManagerState).toBe("stale_unit");
+    expect(String(wslDiag.serviceManagerStaleUnitWarning ?? "")).toContain(wslUnitPath);
+
+    // BOTH Hq2Client.connect() AND connectOrStartDaemonSocket() spawn on demand!
+    let wslClientSpawns = 0;
+    const wslClient = new Hq2Client({
+      hq2Home: wslHq2Home,
+      autoStart: true,
+      connectTimeoutMs: 2_000,
+      supervisor: {
+        platform: "linux",
+        homeDir: wslHome,
+        env: {},
+        execFile: wslBusFailExec,
+        isSystemdBooted: () => false,
+        spawnDaemon: ({ hq2Home: targetHome }) => {
+          wslClientSpawns += 1;
+          const d = new Hq2Daemon({
+            hq2Home: targetHome,
+            homeDir: wslHome,
+            tmux: makeFakeTmux(),
+            enableBoardPolling: false,
+            enablePlugins: false,
+            installGlobalHooks: false,
+            watchdogIntervalMs: 60_000,
+            harnessRefreshIntervalMs: 0,
+          });
+          cleanups.push(() => d.shutdown());
+          void d.start({ listenSocket: true });
+        },
+      },
+    });
+    cleanups.push(() => wslClient.close());
+    await wslClient.connect();
+    expect(wslClientSpawns).toBe(1);
+
+    // Separate unenabled WSL home for connectOrStartDaemonSocket()
+    const wslHome2 = makeTempDir("hq2-r18-p3-wsl-sock-");
+    const wslHq2Home2 = join(wslHome2, ".hq2");
+    mkdirSync(wslHq2Home2, { recursive: true });
+    const wslUnitPath2 = join(wslHome2, ".config", "systemd", "user", LINUX_SYSTEMD_UNIT_NAME);
+    mkdirSync(dirname(wslUnitPath2), { recursive: true });
+    writeFileSync(
+      wslUnitPath2,
+      renderSystemdUnit({ hq2Bin: join(wslHome2, "bin", "hq2"), homeDir: wslHome2 }),
+      "utf8",
+    );
+    let wslSockSpawns = 0;
+    const wslConn = await connectOrStartDaemonSocket({
+      hq2Home: wslHq2Home2,
+      autoStart: true,
+      connectTimeoutMs: 2_000,
+      supervisor: {
+        platform: "linux",
+        homeDir: wslHome2,
+        env: {},
+        execFile: wslBusFailExec,
+        isSystemdBooted: () => false,
+        spawnDaemon: ({ hq2Home: targetHome }) => {
+          wslSockSpawns += 1;
+          const d = new Hq2Daemon({
+            hq2Home: targetHome,
+            homeDir: wslHome2,
+            tmux: makeFakeTmux(),
+            enableBoardPolling: false,
+            enablePlugins: false,
+            installGlobalHooks: false,
+            watchdogIntervalMs: 60_000,
+            harnessRefreshIntervalMs: 0,
+          });
+          cleanups.push(() => d.shutdown());
+          void d.start({ listenSocket: true });
+        },
+      },
+    });
+    wslConn.socket.destroy();
+    wslConn.socket.unref?.();
+    expect(wslSockSpawns).toBe(1);
   });
 });

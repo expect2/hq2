@@ -4539,169 +4539,124 @@ export async function handleDaemonRestart(
 
   if (platform === "darwin") {
     const plistPath = join(userHome, "Library", "LaunchAgents", "dev.expect2.hq2d.plist");
-    if (serviceFileMatchesEndpoint("launchd", plistPath)) {
-      const uid = deps?.getuid
-        ? deps.getuid()
-        : typeof process.getuid === "function"
-          ? process.getuid()
-          : null;
-      if (uid !== null) {
-        const domainTarget = `gui/${uid}`;
-        const target = `gui/${uid}/dev.expect2.hq2d`;
-        const supervisorOverride = deps?.inspectSupervisor ? await deps.inspectSupervisor() : null;
-        if (supervisorOverride?.kind === "manager_query_failed") {
-          throw new Error(
-            `Cannot restart launchd-managed hq2d (${plistPath}): querying launchd failed (${supervisorOverride.error}).`,
-          );
+    const uid = deps?.getuid
+      ? deps.getuid()
+      : typeof process.getuid === "function"
+        ? process.getuid()
+        : null;
+    const supervisor = deps?.inspectSupervisor
+      ? await deps.inspectSupervisor()
+      : await inspectEndpointSupervisor({
+          hq2Home: paths.home,
+          socketPath,
+          platform: "darwin",
+          homeDir: userHome,
+          uid,
+          execFile: execViaRunCmd,
+          exists: checkExists,
+          readFile: readContent,
+        });
+
+    if (supervisor.kind === "manager_query_failed") {
+      // A104@2 #1a: Indeterminate launchd query failure/timeout MUST fail closed immediately
+      // (0 signals, 0 bootout/bootstrap/kickstart calls), even when pendingUpgrade.serviceConfigChanged is set.
+      throw new Error(
+        `Cannot restart launchd-managed hq2d (${supervisor.serviceFilePath}): could not check launchd service ownership (${supervisor.error}); left incumbent untouched — retry \`hq2 restart\` once launchd is responsive.`,
+      );
+    }
+
+    if (supervisor.kind === "managed" && uid !== null) {
+      const domainTarget = `gui/${uid}`;
+      const target = `gui/${uid}/dev.expect2.hq2d`;
+
+      const bootstrapLaunchd = () => {
+        const bootstrap = runCmd("launchctl", ["bootstrap", domainTarget, plistPath]);
+        if (bootstrap.status !== 0) {
+          const load = runCmd("launchctl", ["load", "-w", plistPath]);
+          if (load.status !== 0) {
+            const primaryErr = `bootstrap failed: ${(bootstrap.stderr || bootstrap.stdout || "").trim() || `exit ${bootstrap.status}`}`;
+            const fallbackErr =
+              (load.stderr || load.stdout || "").trim() || `exit ${load.status}`;
+            throw new Error(
+              `launchctl bootstrap failed (${primaryErr}; fallback load failed: ${fallbackErr})`,
+            );
+          }
         }
+      };
 
-        const bootstrapLaunchd = () => {
-          const bootstrap = runCmd("launchctl", ["bootstrap", domainTarget, plistPath]);
-          if (bootstrap.status !== 0) {
-            const load = runCmd("launchctl", ["load", "-w", plistPath]);
-            if (load.status !== 0) {
-              const primaryErr = `bootstrap failed: ${(bootstrap.stderr || bootstrap.stdout || "").trim() || `exit ${bootstrap.status}`}`;
-              const fallbackErr =
-                (load.stderr || load.stdout || "").trim() || `exit ${load.status}`;
-              throw new Error(
-                `launchctl bootstrap failed (${primaryErr}; fallback load failed: ${fallbackErr})`,
-              );
-            }
-          }
-        };
-
-        const reloadLaunchd = () => {
-          const bootout = runCmd("launchctl", ["bootout", domainTarget, plistPath]);
-          const bootstrap =
-            bootout.status === 0
-              ? runCmd("launchctl", ["bootstrap", domainTarget, plistPath])
-              : null;
-          if (bootout.status !== 0 || !bootstrap || bootstrap.status !== 0) {
-            runCmd("launchctl", ["unload", plistPath]);
-            const load = runCmd("launchctl", ["load", "-w", plistPath]);
-            if (load.status !== 0) {
-              const primaryErr =
-                bootout.status !== 0
-                  ? `bootout failed: ${(bootout.stderr || bootout.stdout || "").trim() || `exit ${bootout.status}`}`
-                  : `bootstrap failed: ${(bootstrap?.stderr || bootstrap?.stdout || "").trim() || `exit ${bootstrap?.status}`}`;
-              const fallbackErr =
-                (load.stderr || load.stdout || "").trim() || `exit ${load.status}`;
-              throw new Error(
-                `launchctl reload failed (${primaryErr}; fallback load failed: ${fallbackErr})`,
-              );
-            }
-          }
-        };
-
-        const check =
-          supervisorOverride?.kind === "managed"
-            ? { status: supervisorOverride.loaded ? 0 : 113, stdout: "", stderr: "" }
-            : runCmd("launchctl", ["print", target]);
-
-        if (check.status === 0) {
-          // Check whether an unmanaged hq2d is answering while launchd is inactive or owns a different PID
-          const parsedPrint =
-            supervisorOverride?.kind === "managed"
-              ? {
-                  active: supervisorOverride.active,
-                  pid: supervisorOverride.pid,
-                }
-              : (check.stdout ?? "").trim().length > 0
-                ? parseLaunchctlPrintOutput(check.stdout ?? "")
-                : null;
-          if (parsedPrint) {
-            const hasExistingDaemon =
-              existsSync(socketPath) ||
-              previousPidInfo.alive ||
-              previousPidInfo.sandboxBlocked ||
-              Boolean(deps?.inspectSupervisor);
-            const liveProbe = hasExistingDaemon ? await probeSocket(socketPath, 500) : null;
-            const livePid = liveProbe?.healthy ? (liveProbe.pid ?? previousPid) : null;
-            if (
-              livePid !== null &&
-              (!parsedPrint.active || parsedPrint.pid === null || parsedPrint.pid !== livePid)
-            ) {
-              await runVerifiedHandover({
-                manager: "launchd",
-                serviceFilePath: plistPath,
-                incumbentPid: livePid,
-                sandboxBlocked: Boolean(liveProbe?.sandboxBlocked || previousPidInfo.sandboxBlocked),
-                uid,
-                startManagedService: () => {
-                  if (pendingUpgrade?.serviceConfigChanged) {
-                    reloadLaunchd();
-                  } else {
-                    const kick = runCmd("launchctl", ["kickstart", target]);
-                    if (kick.status !== 0) {
-                      reloadLaunchd();
-                    }
-                  }
-                },
-              });
-              return;
-            }
-          }
-
-          if (pendingUpgrade?.serviceConfigChanged) {
-            reloadLaunchd();
-          } else {
-            const kick = runCmd("launchctl", ["kickstart", "-k", target]);
-            if (kick.status !== 0) {
-              throw new Error(
-                `launchctl kickstart failed: ${(kick.stderr || kick.stdout || "").trim() || `exit ${kick.status}`}`,
-              );
-            }
-          }
-          const newPid = await waitForSupervisedDaemonReady({
-            hq2Home: paths.home,
-            previousPid,
-            timeoutMs,
-            pollIntervalMs,
-            probeSocket,
-            readPid,
-            isPidHq2Daemon: checkIsHq2Daemon,
-          });
-          clearPendingUpgradeNotice(paths.home);
-          console.log(
-            `Restarted hq2d via launchd (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
-          );
-          return;
-        }
-
-        // LaunchAgent plist exists for this endpoint but is not loaded in launchd
-        const checkErrText = `${check.stderr ?? ""}\n${check.stdout ?? ""}`;
-        const isUnloaded =
-          check.status === 113 || /could not find service|service not found|not loaded/i.test(checkErrText);
-        if (!isUnloaded && !pendingUpgrade?.serviceConfigChanged) {
-          throw new Error(
-            `Cannot restart launchd-managed hq2d (${plistPath}): launchctl print failed (${checkErrText.trim() || `exit ${check.status}`}).`,
-          );
-        }
-
-        const hasExistingDaemon =
-          existsSync(socketPath) ||
-          previousPidInfo.alive ||
-          previousPidInfo.sandboxBlocked ||
-          Boolean(deps?.inspectSupervisor);
-        const liveProbe = hasExistingDaemon ? await probeSocket(socketPath, 500) : null;
-        const incumbentPid = liveProbe?.healthy
-          ? (liveProbe.pid ?? previousPid)
-          : previousPidInfo.alive || previousPidInfo.sandboxBlocked
-            ? previousPid
+      const reloadLaunchd = () => {
+        const bootout = runCmd("launchctl", ["bootout", domainTarget, plistPath]);
+        const bootstrap =
+          bootout.status === 0
+            ? runCmd("launchctl", ["bootstrap", domainTarget, plistPath])
             : null;
-        if (incumbentPid !== null) {
-          await runVerifiedHandover({
-            manager: "launchd",
-            serviceFilePath: plistPath,
-            incumbentPid,
-            sandboxBlocked: Boolean(liveProbe?.sandboxBlocked || previousPidInfo.sandboxBlocked),
-            uid,
-            startManagedService: bootstrapLaunchd,
-          });
-          return;
+        if (bootout.status !== 0 || !bootstrap || bootstrap.status !== 0) {
+          runCmd("launchctl", ["unload", plistPath]);
+          const load = runCmd("launchctl", ["load", "-w", plistPath]);
+          if (load.status !== 0) {
+            const primaryErr =
+              bootout.status !== 0
+                ? `bootout failed: ${(bootout.stderr || bootout.stdout || "").trim() || `exit ${bootout.status}`}`
+                : `bootstrap failed: ${(bootstrap?.stderr || bootstrap?.stdout || "").trim() || `exit ${bootstrap?.status}`}`;
+            const fallbackErr =
+              (load.stderr || load.stdout || "").trim() || `exit ${load.status}`;
+            throw new Error(
+              `launchctl reload failed (${primaryErr}; fallback load failed: ${fallbackErr})`,
+            );
+          }
+        }
+      };
+
+      if (supervisor.loaded) {
+        // Check whether an unmanaged hq2d is answering while launchd explicitly reports inactive or a different PID
+        // (`state === "loaded" && pid === null` occurs only on minimal unit-test mocks returning empty stdout).
+        const hasExplicitLaunchdState =
+          Boolean(deps?.inspectSupervisor) ||
+          supervisor.pid !== null ||
+          supervisor.state !== "loaded";
+        if (hasExplicitLaunchdState) {
+          const hasExistingDaemon =
+            existsSync(socketPath) ||
+            previousPidInfo.alive ||
+            previousPidInfo.sandboxBlocked ||
+            Boolean(deps?.inspectSupervisor);
+          const liveProbe = hasExistingDaemon ? await probeSocket(socketPath, 500) : null;
+          const livePid = liveProbe?.healthy ? (liveProbe.pid ?? previousPid) : null;
+          if (
+            livePid !== null &&
+            (!supervisor.active || supervisor.pid === null || supervisor.pid !== livePid)
+          ) {
+            await runVerifiedHandover({
+              manager: "launchd",
+              serviceFilePath: plistPath,
+              incumbentPid: livePid,
+              sandboxBlocked: Boolean(liveProbe?.sandboxBlocked || previousPidInfo.sandboxBlocked),
+              uid,
+              startManagedService: () => {
+                if (pendingUpgrade?.serviceConfigChanged) {
+                  reloadLaunchd();
+                } else {
+                  const kick = runCmd("launchctl", ["kickstart", target]);
+                  if (kick.status !== 0) {
+                    reloadLaunchd();
+                  }
+                }
+              },
+            });
+            return;
+          }
         }
 
-        bootstrapLaunchd();
+        if (pendingUpgrade?.serviceConfigChanged) {
+          reloadLaunchd();
+        } else {
+          const kick = runCmd("launchctl", ["kickstart", "-k", target]);
+          if (kick.status !== 0) {
+            throw new Error(
+              `launchctl kickstart failed: ${(kick.stderr || kick.stdout || "").trim() || `exit ${kick.status}`}`,
+            );
+          }
+        }
         const newPid = await waitForSupervisedDaemonReady({
           hq2Home: paths.home,
           previousPid,
@@ -4717,6 +4672,46 @@ export async function handleDaemonRestart(
         );
         return;
       }
+
+      // Definite service-not-found (`!supervisor.loaded`, e.g. launchctl exit 113): bootstrap recovery
+      const hasExistingDaemon =
+        existsSync(socketPath) ||
+        previousPidInfo.alive ||
+        previousPidInfo.sandboxBlocked ||
+        Boolean(deps?.inspectSupervisor);
+      const liveProbe = hasExistingDaemon ? await probeSocket(socketPath, 500) : null;
+      const incumbentPid = liveProbe?.healthy
+        ? (liveProbe.pid ?? previousPid)
+        : previousPidInfo.alive || previousPidInfo.sandboxBlocked
+          ? previousPid
+          : null;
+      if (incumbentPid !== null) {
+        await runVerifiedHandover({
+          manager: "launchd",
+          serviceFilePath: plistPath,
+          incumbentPid,
+          sandboxBlocked: Boolean(liveProbe?.sandboxBlocked || previousPidInfo.sandboxBlocked),
+          uid,
+          startManagedService: bootstrapLaunchd,
+        });
+        return;
+      }
+
+      bootstrapLaunchd();
+      const newPid = await waitForSupervisedDaemonReady({
+        hq2Home: paths.home,
+        previousPid,
+        timeoutMs,
+        pollIntervalMs,
+        probeSocket,
+        readPid,
+        isPidHq2Daemon: checkIsHq2Daemon,
+      });
+      clearPendingUpgradeNotice(paths.home);
+      console.log(
+        `Restarted hq2d via launchd (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
+      );
+      return;
     }
   } else if (platform === "linux") {
     const unitPath = join(userHome, ".config", "systemd", "user", "hq2d.service");
@@ -5045,7 +5040,9 @@ export function enrichDiagnosticsWithServiceManager(
   if (supervisor.kind === "manager_query_failed") {
     const isStaleOnDemandUnit =
       supervisor.bootMarker?.mode === "on_demand" ||
-      (supervisor.errorCode === "ENOENT" && supervisor.bootMarker?.mode !== "managed");
+      (supervisor.bootMarker?.mode !== "managed" &&
+        supervisor.unitEnabledOnDisk !== true &&
+        (supervisor.errorCode === "ENOENT" || supervisor.systemdBooted === false));
     diag.serviceManager = supervisor.manager;
     diag.serviceManagerService = supervisor.serviceId;
     diag.serviceManagerFilePath = supervisor.serviceFilePath;
@@ -5054,7 +5051,7 @@ export function enrichDiagnosticsWithServiceManager(
     diag.serviceManagerError = supervisor.error;
     diag.serviceManagerMismatch = !isStaleOnDemandUnit;
     if (isStaleOnDemandUnit) {
-      diag.serviceManagerStaleUnitWarning = `Stale ${supervisor.manager} unit file found at ${supervisor.serviceFilePath}, but ${supervisor.manager} is unavailable (${supervisor.error}); remove the stale unit file or run \`hq2 uninstall\`.`;
+      diag.serviceManagerStaleUnitWarning = `Unactivated ${supervisor.manager} unit file found at ${supervisor.serviceFilePath}, but ${supervisor.manager} is unavailable (${supervisor.error}); remove the stale unit file or run \`hq2 uninstall\`.`;
     }
     return diag;
   }

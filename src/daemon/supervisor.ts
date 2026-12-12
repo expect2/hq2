@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -164,6 +165,8 @@ export type EndpointSupervisorInspection =
       error: string;
       errorCode?: string;
       bootMarker?: BootOwnershipRecord | null;
+      unitEnabledOnDisk?: boolean;
+      systemdBooted?: boolean;
     };
 
 export interface InspectEndpointSupervisorOptions {
@@ -176,6 +179,8 @@ export interface InspectEndpointSupervisorOptions {
   execFile?: SupervisorExecFile;
   exists?: (p: string) => boolean;
   readFile?: (p: string) => string;
+  /** Optional host systemd boot detector (defaults on real Linux hosts to `existsSync("/run/systemd/system")`). */
+  isSystemdBooted?: () => boolean;
   timeoutMs?: number;
 }
 
@@ -442,6 +447,27 @@ export function isSystemdInactiveError(err: unknown): boolean {
  * manager: missing `systemctl` binary, D-Bus unavailable, not booted with systemd, or missing
  * `XDG_RUNTIME_DIR` causing bus failure). Never returns true on transient `ETIMEDOUT`.
  */
+/**
+ * Detects whether the systemd user unit has an on-disk enablement symlink in
+ * `default.target.wants/hq2d.service` (as created by `systemctl --user enable hq2d.service`).
+ * Uses `lstatSync` by default so symlinks (including relative or dangling links) are detected.
+ */
+export function hasSystemdUserEnablementLink(
+  serviceFilePath: string,
+  checkExists?: (p: string) => boolean,
+): boolean {
+  const wantsLink = join(dirname(serviceFilePath), "default.target.wants", LINUX_SYSTEMD_UNIT_NAME);
+  if (checkExists) {
+    return checkExists(wantsLink);
+  }
+  try {
+    lstatSync(wantsLink);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function isSystemdUserManagerUnavailableError(err: unknown): boolean {
   const e = err as { code?: string | number; stderr?: string; stdout?: string; message?: string };
   if (e?.code === "ETIMEDOUT") return false;
@@ -639,6 +665,12 @@ export async function inspectEndpointSupervisor(
       bootMarker,
     };
   } catch (err) {
+    const unitEnabledOnDisk = hasSystemdUserEnablementLink(serviceFilePath, options.exists);
+    const systemdBooted = options.isSystemdBooted
+      ? options.isSystemdBooted()
+      : process.platform === "linux"
+        ? existsSync("/run/systemd/system")
+        : undefined;
     return {
       kind: "manager_query_failed",
       manager,
@@ -647,6 +679,8 @@ export async function inspectEndpointSupervisor(
       error: formatSupervisorQueryError(err),
       errorCode: extractSupervisorErrorCode(err),
       bootMarker,
+      unitEnabledOnDisk,
+      ...(systemdBooted !== undefined ? { systemdBooted } : {}),
     };
   }
 }

@@ -1195,6 +1195,9 @@ export async function installBootPersistence(
     const uid = params.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
     const serviceTarget = uid !== undefined ? `gui/${uid}/${MACOS_LAUNCH_AGENT_LABEL}` : undefined;
     const expectedBuildId = params.buildId ?? (HQ2_BUILD_ID !== "dev" ? HQ2_BUILD_ID : undefined);
+    const existingPendingOnEntry = readPendingUpgradeNotice(paths.home);
+    const effectiveServiceConfigChanged =
+      unitChanged || existingPendingOnEntry?.serviceConfigChanged === true;
 
     let managedByLaunchd = false;
     let launchdPrintStdout = "";
@@ -1214,16 +1217,18 @@ export async function installBootPersistence(
     }
 
     if (launchdQueryError !== null) {
-      // A104@1 #1: Indeterminate manager ownership query (e.g. ETIMEDOUT) MUST NEVER signal an
-      // incumbent daemon or attempt bootstrap/handover.
+      // A104@1 #1 + A104@2 #1b: Indeterminate manager ownership query (e.g. ETIMEDOUT) MUST NEVER
+      // signal an incumbent daemon or attempt bootstrap/handover, AND must preserve any prior
+      // `serviceConfigChanged: true` flag across repeat retries while launchd stays unresponsive.
       const existing = await detectDaemon();
-      if (unitChanged || existing.alive) {
+      const deferredPid = existing.pid ?? existingPendingOnEntry?.deferredForPid;
+      if (effectiveServiceConfigChanged || existing.alive) {
         writePendingUpgradeNotice(paths.home, {
-          buildId: expectedBuildId || "newer build",
+          buildId: expectedBuildId || existingPendingOnEntry?.buildId || "newer build",
           installedAt: new Date().toISOString(),
           reason: "unverified_daemon",
-          ...(unitChanged ? { serviceConfigChanged: true } : {}),
-          ...(existing.pid ? { deferredForPid: existing.pid } : {}),
+          ...(effectiveServiceConfigChanged ? { serviceConfigChanged: true } : {}),
+          ...(deferredPid ? { deferredForPid: deferredPid } : {}),
         });
       }
       const incumbentNote = existing.alive
@@ -1516,6 +1521,8 @@ export async function installBootPersistence(
 
     const expectedBuildId = params.buildId ?? (HQ2_BUILD_ID !== "dev" ? HQ2_BUILD_ID : undefined);
     const hadUnitBefore = existsSync(unitPath);
+    const existingPendingOnEntry = readPendingUpgradeNotice(paths.home);
+    const priorServiceConfigChanged = existingPendingOnEntry?.serviceConfigChanged === true;
 
     // Fable #200/#203: Probe systemd user manager BEFORE writing hq2d.service so fresh Linux
     // hosts without a systemd user manager stay cleanly in on-demand mode with zero orphan unit file.
@@ -1537,9 +1544,19 @@ export async function installBootPersistence(
           };
         }
         // An existing unit file is already on disk — do not delete or overwrite ownership silently;
-        // surface indeterminate status without touching any running incumbent.
+        // surface indeterminate status without touching any running incumbent, preserving prior pending flags.
         const existing = await detectDaemon();
         const errMsg = formatSupervisorQueryError(err);
+        if (priorServiceConfigChanged || existing.alive) {
+          const deferredPid = existing.pid ?? existingPendingOnEntry?.deferredForPid;
+          writePendingUpgradeNotice(paths.home, {
+            buildId: expectedBuildId || existingPendingOnEntry?.buildId || "newer build",
+            installedAt: new Date().toISOString(),
+            reason: "unverified_daemon",
+            ...(priorServiceConfigChanged ? { serviceConfigChanged: true } : {}),
+            ...(deferredPid ? { deferredForPid: deferredPid } : {}),
+          });
+        }
         return {
           method: "systemd",
           filePath: unitPath,
@@ -1553,9 +1570,19 @@ export async function installBootPersistence(
           } — retry from a systemd login session or run \`hq2 restart\`.`,
         };
       }
-      // Transient query failure / timeout (e.g. ETIMEDOUT): NEVER touch incumbent or write on_demand
+      // Transient query failure / timeout (e.g. ETIMEDOUT): NEVER touch incumbent or drop pending serviceConfigChanged
       const existing = await detectDaemon();
       const errMsg = formatSupervisorQueryError(err);
+      if (priorServiceConfigChanged || existing.alive) {
+        const deferredPid = existing.pid ?? existingPendingOnEntry?.deferredForPid;
+        writePendingUpgradeNotice(paths.home, {
+          buildId: expectedBuildId || existingPendingOnEntry?.buildId || "newer build",
+          installedAt: new Date().toISOString(),
+          reason: "unverified_daemon",
+          ...(priorServiceConfigChanged ? { serviceConfigChanged: true } : {}),
+          ...(deferredPid ? { deferredForPid: deferredPid } : {}),
+        });
+      }
       return {
         method: "systemd",
         filePath: unitPath,
@@ -1576,9 +1603,7 @@ export async function installBootPersistence(
       mkdirSync(dirname(unitPath), { recursive: true });
       writeFileSync(unitPath, unit, "utf8");
     }
-    const existingPendingOnEntry = readPendingUpgradeNotice(paths.home);
-    let pendingServiceConfigChanged =
-      unitChanged || Boolean(existingPendingOnEntry?.serviceConfigChanged);
+    let pendingServiceConfigChanged = unitChanged || priorServiceConfigChanged;
     let pendingDeferredForPid: number | null = existingPendingOnEntry?.deferredForPid ?? null;
     try {
       await exec("systemctl", ["--user", "daemon-reload"]);
