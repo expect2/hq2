@@ -241,6 +241,7 @@ import {
   type ResolvedPointPerson,
   type SavedPaneSlot,
 } from "../shared/workspace.js";
+import { isHq2DaemonCommand } from "./boot.js";
 import { loadHq2Config, readGlobalConfigStrict, readJsonFile, saveGlobalHq2Config, writeJsonAtomic } from "./config.js";
 import { readClaudeLiveSessionStates } from "./harnesses/claude.js";
 import { ensureGlobalHarnessHooks, mergeAgyHooksFile } from "./harnesses/hooks-install.js";
@@ -356,6 +357,8 @@ export interface Hq2DaemonOptions {
   harnessRefreshIntervalMs?: number;
   /** Optional injectable PID ownership verifier (for testing stale/unrelated PID handling). */
   isPidHq2Daemon?: (pid: number) => boolean;
+  /** Optional injectable tri-state PID classifier (for testing failed-ps / EPERM handling). */
+  classifyPid?: (pid: number) => PidDaemonClassification;
   /** Optional injectable PID file probe (for testing EPERM/stale PID handling). */
   inspectExistingPid?: (pidPath: string) => {
     pid: number | null;
@@ -364,38 +367,88 @@ export interface Hq2DaemonOptions {
   };
 }
 
+export type PidDaemonClassification = "hq2d" | "not_hq2d" | "dead" | "unknown";
+
 /**
- * Positively verifies that `pid` is actually a running `hq2d` process (by inspecting its command
- * line via `ps`) so a stale `hq2d.pid` recycled by an unrelated process or other user after a
- * crash/reboot never wedges startup and never receives `SIGTERM`.
+ * Classifies whether a PID belongs to a running `hq2d` process using the single
+ * strict `HQ2_DAEMON_COMMAND_RE` (`isHq2DaemonCommand`) classifier from `boot.ts`.
+ *
+ * Conservative on `ps` failures (sandbox, EPERM, timeout, missing binary, or non-zero exit
+ * while the PID is still alive/EPERM): returns `"unknown"` instead of `"not_hq2d"`, so
+ * callers NEVER unlink a live `hq2d.pid` and NEVER send `SIGTERM` to an unverified PID.
+ */
+export function classifyPidAsHq2Daemon(
+  pid: number,
+  options?: {
+    readCommandLine?: (pid: number) => string | null;
+    execPs?: (pid: number) => { status: number | null; stdout?: string; stderr?: string; error?: Error };
+    probePidAlive?: (pid: number) => "alive" | "dead" | "eperm";
+  },
+): PidDaemonClassification {
+  if (!Number.isInteger(pid) || pid <= 0) return "not_hq2d";
+
+  if (options?.readCommandLine) {
+    const cmdLine = options.readCommandLine(pid);
+    if (cmdLine === null) return "unknown";
+    const trimmed = cmdLine.trim();
+    if (!trimmed) return "dead";
+    return isHq2DaemonCommand(trimmed) ? "hq2d" : "not_hq2d";
+  }
+
+  if (process.platform === "win32" && !options?.execPs) {
+    return "unknown";
+  }
+
+  let res: { status: number | null; stdout?: string; stderr?: string; error?: Error };
+  try {
+    res = options?.execPs
+      ? options.execPs(pid)
+      : spawnSync("ps", ["-p", String(pid), "-o", "command="], {
+          encoding: "utf8",
+          timeout: 1_500,
+        });
+  } catch {
+    return "unknown";
+  }
+
+  if (res.error) {
+    return "unknown";
+  }
+
+  if (res.status === 0) {
+    const cmd = typeof res.stdout === "string" ? res.stdout.trim() : "";
+    if (!cmd) return "dead";
+    return isHq2DaemonCommand(cmd) ? "hq2d" : "not_hq2d";
+  }
+
+  // Non-zero exit from `ps`: distinguish genuinely exited PID (`ESRCH` -> `"dead"`)
+  // from a live/EPERM PID that `ps` failed to inspect (sandbox, permissions -> `"unknown"`).
+  const aliveCheck = options?.probePidAlive
+    ? options.probePidAlive(pid)
+    : (() => {
+        try {
+          process.kill(pid, 0);
+          return "alive" as const;
+        } catch (err) {
+          return (err as NodeJS.ErrnoException).code === "EPERM"
+            ? ("eperm" as const)
+            : ("dead" as const);
+        }
+      })();
+  return aliveCheck === "dead" ? "dead" : "unknown";
+}
+
+/**
+ * Positively verifies that `pid` is actually a running `hq2d` process using the
+ * unified strict `HQ2_DAEMON_COMMAND_RE` classifier. Returns `true` ONLY when positively
+ * confirmed (returns `false` on unrelated processes, dead PIDs, or failed `ps`).
  */
 export function isPidHq2Daemon(
   pid: number,
   readCommandLine?: (pid: number) => string | null,
 ): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  let cmdLine: string | null = null;
-  if (readCommandLine) {
-    cmdLine = readCommandLine(pid);
-  } else if (process.platform !== "win32") {
-    try {
-      const res = spawnSync("ps", ["-p", String(pid), "-o", "command="], {
-        encoding: "utf8",
-        timeout: 1_500,
-      });
-      if (res.status === 0 && typeof res.stdout === "string") {
-        cmdLine = res.stdout.trim();
-      }
-    } catch {
-      return false;
-    }
-  }
-  if (!cmdLine) return false;
-  const lower = cmdLine.toLowerCase();
   return (
-    /\bhq2d\b/.test(lower) ||
-    /\bhq2(?:\.mjs)?\b[^\n]*\bdaemon\b/.test(lower) ||
-    /daemon[/\\]entry(?:-cli)?\.(?:ts|js|mjs)\b/.test(lower)
+    classifyPidAsHq2Daemon(pid, readCommandLine ? { readCommandLine } : undefined) === "hq2d"
   );
 }
 
@@ -441,6 +494,7 @@ export class Hq2Daemon {
   private readonly harnessRefreshIntervalMs: number;
   private readonly hasCustomProtocolSpawner: boolean;
   private readonly checkPidIsHq2Daemon: (pid: number) => boolean;
+  private readonly classifyExistingPid: (pid: number) => PidDaemonClassification;
   private readonly inspectPidOverride?: (pidPath: string) => {
     pid: number | null;
     alive: boolean;
@@ -611,6 +665,11 @@ export class Hq2Daemon {
     this.harnessRefreshIntervalMs = options?.harnessRefreshIntervalMs ?? 300_000;
     this.hasCustomProtocolSpawner = Boolean(options?.spawnProtocolProcess);
     this.checkPidIsHq2Daemon = options?.isPidHq2Daemon ?? isPidHq2Daemon;
+    this.classifyExistingPid =
+      options?.classifyPid ??
+      (options?.isPidHq2Daemon
+        ? (pid) => (options.isPidHq2Daemon!(pid) ? "hq2d" : "not_hq2d")
+        : (pid) => classifyPidAsHq2Daemon(pid));
     this.inspectPidOverride = options?.inspectExistingPid;
     this.enableBoardPolling = options?.enableBoardPolling ?? true;
     this.enablePlugins = options?.enablePlugins ?? true;
@@ -2649,7 +2708,7 @@ export class Hq2Daemon {
           );
         }
         // Only send SIGTERM when the target PID is positively confirmed to be hq2d.
-        if (livePid && livePid !== process.pid && this.checkPidIsHq2Daemon(livePid)) {
+        if (livePid && livePid !== process.pid && this.classifyExistingPid(livePid) === "hq2d") {
           replacedExistingDaemon = true;
           try {
             process.kill(livePid, "SIGTERM");
@@ -2668,16 +2727,28 @@ export class Hq2Daemon {
         }
       } else if (pidStatus.pid && (pidStatus.alive || pidStatus.sandboxBlocked)) {
         // 2. Socket is dead or absent while hq2d.pid points to a live/EPERM PID:
-        //    verify whether that PID actually belongs to hq2d before treating it as running!
-        const confirmedHq2d = this.checkPidIsHq2Daemon(pidStatus.pid);
-        if (!confirmedHq2d) {
-          // Stale recycled PID or unrelated process (including EPERM from another user):
+        //    classify conservatively! Only unlink when positively verified NOT hq2d (or dead).
+        const kind = this.classifyExistingPid(pidStatus.pid);
+        if (kind === "not_hq2d" || kind === "dead") {
+          // Stale recycled PID or verified unrelated process:
           // unlink stale PID file and start cleanly WITHOUT signalling the unrelated process.
           try {
             if (existsSync(paths.pidPath)) unlinkSync(paths.pidPath);
           } catch {
             // ignore
           }
+        } else if (kind === "unknown") {
+          // Conservative failed-ps handling: NEVER unlink hq2d.pid and NEVER SIGTERM an unverified PID!
+          if (pidStatus.sandboxBlocked) {
+            throw new Error(
+              `Refusing to start sandboxed hq2d over live unsandboxed hq2d (pid ${pidStatus.pid}).`,
+            );
+          }
+          throw new Error(
+            options?.replace
+              ? `Refusing to replace unverified pid ${pidStatus.pid} (unable to inspect process via ps); hq2d.pid preserved.`
+              : `hq2d may already be running (pid ${pidStatus.pid}, unable to verify via ps); hq2d.pid preserved.`,
+          );
         } else if (pidStatus.sandboxBlocked) {
           throw new Error(
             `Refusing to start sandboxed hq2d over live unsandboxed hq2d (pid ${pidStatus.pid}).`,

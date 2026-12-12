@@ -23,7 +23,13 @@ import {
 } from "../src/cli/index.js";
 import { BoardRouter } from "../src/daemon/board-router.js";
 import { Hq2Client } from "../src/daemon/client.js";
-import { isPidHq2Daemon, parseDaemonCliArgs, runDaemonCli } from "../src/daemon/entry.js";
+import {
+  classifyPidAsHq2Daemon,
+  isHq2DaemonCommand,
+  isPidHq2Daemon,
+  parseDaemonCliArgs,
+  runDaemonCli,
+} from "../src/daemon/entry.js";
 import {
   clearHarnessProbeCache,
   formatMissingHarnessError,
@@ -428,6 +434,13 @@ describe("N1 — Safe `hq2 daemon` CLI flags & never kill a healthy running daem
     expect(isPidHq2Daemon(123, () => "/usr/local/bin/bun /repo/dist/hq2d.mjs")).toBe(true);
     expect(isPidHq2Daemon(123, () => "bun bin/hq2.mjs daemon --replace")).toBe(true);
     expect(isPidHq2Daemon(123, () => "bun src/daemon/entry.ts --stdio")).toBe(true);
+    expect(isPidHq2Daemon(123, () => "bun /Users/meir/.local/bin/hq2 daemon")).toBe(true);
+    expect(isHq2DaemonCommand("bun /Users/meir/.local/bin/hq2 daemon")).toBe(true);
+    // Strict negative fixtures (Fable #42 + Astra #43): never misclassify log tailers, editors, unrelated entry.ts, or dist/cli.mjs
+    expect(isPidHq2Daemon(123, () => "tail -f /var/log/hq2d.log")).toBe(false);
+    expect(isPidHq2Daemon(123, () => "vim hq2-daemon-notes.md")).toBe(false);
+    expect(isPidHq2Daemon(123, () => "bun /opt/example-service/src/entry.ts")).toBe(false);
+    expect(isPidHq2Daemon(123, () => "bun dist/cli.mjs daemon")).toBe(false);
     expect(isPidHq2Daemon(123, () => "sleep 30")).toBe(false);
     expect(isPidHq2Daemon(123, () => "/sbin/launchd")).toBe(false);
 
@@ -477,6 +490,86 @@ describe("N1 — Safe `hq2 daemon` CLI flags & never kill a healthy running daem
     cleanups.push(() => daemon2.shutdown());
     await daemon2.start({ listenSocket: true });
     expect(readFileSync(join(home2, "hq2d.pid"), "utf8").trim()).toBe(String(process.pid));
+
+    // 3. Conservative failed-ps handling: ps error returns "unknown", preserves hq2d.pid, and NEVER sends SIGTERM!
+    expect(
+      classifyPidAsHq2Daemon(4242, {
+        execPs: () => ({ status: null, error: new Error("EPERM: ps blocked by sandbox") }),
+      }),
+    ).toBe("unknown");
+    expect(
+      classifyPidAsHq2Daemon(4242, {
+        execPs: () => ({ status: 1, stdout: "", stderr: "Operation not permitted" }),
+        probePidAlive: () => "alive",
+      }),
+    ).toBe("unknown");
+    expect(
+      classifyPidAsHq2Daemon(4242, {
+        execPs: () => ({ status: 1, stdout: "", stderr: "" }),
+        probePidAlive: () => "dead",
+      }),
+    ).toBe("dead");
+
+    const homePsFail = makeTempDir("hq2-ps-fail-");
+    const psFailSleeper = spawn("sleep", ["30"], { stdio: "ignore" });
+    expect(psFailSleeper.pid).toBeDefined();
+    cleanups.push(() => {
+      try {
+        psFailSleeper.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    });
+    const psFailPidPath = join(homePsFail, "hq2d.pid");
+    writeFileSync(psFailPidPath, `${psFailSleeper.pid}\n`, "utf8");
+
+    // 3a. runDaemonCli preserves hq2d.pid when ps fails (errs on side of alive)
+    const outPs = captureStream();
+    const errPs = captureStream();
+    const cliPsRes = await runDaemonCli([], {
+      hq2Home: homePsFail,
+      stdout: outPs.stream,
+      stderr: errPs.stream,
+      setProcessExitCode: false,
+      classifyPid: () => "unknown",
+    });
+    expect(cliPsRes.exitCode).toBe(0);
+    expect(outPs.read()).toContain("preserving hq2d.pid");
+    expect(existsSync(psFailPidPath)).toBe(true);
+    expect(readFileSync(psFailPidPath, "utf8").trim()).toBe(String(psFailSleeper.pid));
+
+    // 3b. Hq2Daemon.start({ replace: true }) refuses to unlink or SIGTERM unverified PID when ps fails
+    const daemonPsFail = new Hq2Daemon({
+      hq2Home: homePsFail,
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+      classifyPid: () => "unknown",
+    });
+    await expect(daemonPsFail.start({ listenSocket: true, replace: true })).rejects.toThrow(
+      /Refusing to replace unverified pid/,
+    );
+    expect(existsSync(psFailPidPath)).toBe(true);
+    expect(() => process.kill(psFailSleeper.pid!, 0)).not.toThrow();
+
+    // 3c. Unmanaged handleDaemonRestart preserves hq2d.pid and refuses to SIGTERM when ps fails
+    const waitUnmanagedNever = vi.fn(async () => 8888);
+    await expect(
+      handleDaemonRestart([], {
+        platform: "linux",
+        homeDir: homePsFail,
+        hq2Home: homePsFail,
+        exists: () => false,
+        classifyPid: () => "unknown",
+        waitForUnmanagedReady: waitUnmanagedNever,
+      }),
+    ).rejects.toThrow(/Refusing to signal unverified pid/);
+    expect(waitUnmanagedNever).not.toHaveBeenCalled();
+    expect(existsSync(psFailPidPath)).toBe(true);
+    expect(() => process.kill(psFailSleeper.pid!, 0)).not.toThrow();
   });
 
   it("blocks `hq2 daemon --replace` inside managed agent and ephemeral work sessions", async () => {

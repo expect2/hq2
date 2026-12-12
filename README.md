@@ -105,6 +105,8 @@ irm https://raw.githubusercontent.com/expect2/hq2/main/install.ps1 | iex
 
 *(From a local clone, run `./install.sh` or `.\install.ps1`.)*
 
+**Uninstall:** Run `hq2 uninstall` to stop `hq2d` and remove the boot service, `~/.local/bin/hq2` symlink, and agent skill links while keeping `~/.hq2` data (add `--purge` to delete `~/.hq2` as well).
+
 ---
 
 ## Quick Start

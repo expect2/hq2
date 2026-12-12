@@ -3,13 +3,19 @@ import { createConnection } from "node:net";
 import type { Readable, Writable } from "node:stream";
 import { ensureStandardUserPath, getHq2Paths } from "../shared/paths.js";
 import { HQ2_DAEMON_HANDSHAKE_PREFIX } from "../shared/rpc-stdio.js";
+import { isHq2DaemonCommand } from "./boot.js";
 import {
   connectOrStartDaemonSocket,
   inspectExistingDaemonPid,
 } from "./client.js";
-import { Hq2Daemon, isPidHq2Daemon } from "./index.js";
+import {
+  classifyPidAsHq2Daemon,
+  Hq2Daemon,
+  isPidHq2Daemon,
+  type PidDaemonClassification,
+} from "./index.js";
 
-export { isPidHq2Daemon };
+export { classifyPidAsHq2Daemon, isHq2DaemonCommand, isPidHq2Daemon, type PidDaemonClassification };
 
 export const DAEMON_CLI_USAGE = [
   "hq2 daemon — run the hq2d background supervisor daemon",
@@ -287,6 +293,8 @@ export interface RunDaemonCliOptions {
   setProcessExitCode?: boolean;
   /** Optional injectable PID ownership verifier (for tests). */
   isPidHq2Daemon?: (pid: number) => boolean;
+  /** Optional injectable tri-state PID classifier (for tests). */
+  classifyPid?: (pid: number) => PidDaemonClassification;
   /** Optional injectable PID inspector (for tests). */
   inspectExistingPid?: (pidPath: string) => {
     pid: number | null;
@@ -339,7 +347,11 @@ export async function runDaemonCli(
     }
   }
 
-  const checkIsHq2Daemon = options?.isPidHq2Daemon ?? isPidHq2Daemon;
+  const classifyPid: (pid: number) => PidDaemonClassification =
+    options?.classifyPid ??
+    (options?.isPidHq2Daemon
+      ? (pid) => (options.isPidHq2Daemon!(pid) ? "hq2d" : "not_hq2d")
+      : (pid) => classifyPidAsHq2Daemon(pid));
   const inspectPid = options?.inspectExistingPid ?? inspectExistingDaemonPid;
 
   if (!isStdio && !parsed.replace) {
@@ -358,14 +370,22 @@ export async function runDaemonCli(
     }
 
     if (pidInfo.pid && (pidInfo.alive || pidInfo.sandboxBlocked)) {
-      // 2. Socket is dead/absent: only treat the PID as running if positively confirmed to be hq2d.
-      if (checkIsHq2Daemon(pidInfo.pid)) {
+      // 2. Socket is dead/absent: classify conservatively! Only unlink on verified non-hq2d / dead.
+      const kind = classifyPid(pidInfo.pid);
+      if (kind === "hq2d") {
         stdout.write(
           `hq2d is already running (pid ${pidInfo.pid}); pass --replace to take over or run hq2 restart\n`,
         );
         return { exitCode: 0 };
       }
-      // Stale recycled PID or unrelated EPERM process: unlink stale PID file and start cleanly!
+      if (kind === "unknown") {
+        // Conservative on failed ps: preserve hq2d.pid and err on the side of alive!
+        stdout.write(
+          `hq2d may already be running (pid ${pidInfo.pid}; unable to verify via ps, preserving hq2d.pid)\n`,
+        );
+        return { exitCode: 0 };
+      }
+      // Verified unrelated recycled PID or dead process: unlink stale PID file and start cleanly!
       try {
         if (existsSync(paths.pidPath)) unlinkSync(paths.pidPath);
       } catch {
@@ -394,6 +414,7 @@ export async function runDaemonCli(
     hostAlias,
     ide2Bin,
     isPidHq2Daemon: options?.isPidHq2Daemon,
+    classifyPid: options?.classifyPid,
     inspectExistingPid: options?.inspectExistingPid,
   });
 

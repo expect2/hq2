@@ -1,11 +1,27 @@
 import { findSessionTarget } from "../shared/session-target.js";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { createElement } from "react";
 import { normalizeChannel, parseBoardMessagesJson } from "../daemon/board-router.js";
-import { installBootPersistence } from "../daemon/boot.js";
+import {
+  type BootExecFile,
+  checkLinuxLingerStatus,
+  formatLinuxLingerWarning,
+  installBootPersistence,
+  uninstallBootPersistence,
+} from "../daemon/boot.js";
 import {
   connectOrStartDaemonSocket,
   Hq2Client,
@@ -20,7 +36,9 @@ import {
   readAnalyticsEvents,
 } from "../shared/analytics.js";
 import {
+  classifyPidAsHq2Daemon,
   isPidHq2Daemon,
+  type PidDaemonClassification,
   probeHealthyDaemonSocket,
   runDaemonCli,
 } from "../daemon/entry-cli.js";
@@ -56,11 +74,11 @@ import {
   formatQuotaResetClock,
   resolveEffectiveQuotaForSession,
 } from "../daemon/quota.js";
-import { ensureHq2AgentSkills } from "../daemon/skill-install.js";
+import { ensureHq2AgentSkills, uninstallHq2Skill } from "../daemon/skill-install.js";
 import { TmuxController } from "../daemon/tmux.js";
 import { findWorkspaceRoot, inspectGitRepo } from "../daemon/worktree.js";
 import { appendLog, getDaemonLogPath, getTuiLogPath, readRecentLogLines } from "../shared/logger.js";
-import { getHq2Paths, isPreviewHq2Home } from "../shared/paths.js";
+import { getEffectiveHomeDir, getHq2Home, getHq2Paths, isPreviewHq2Home } from "../shared/paths.js";
 import {
   isReadOnlyApprovalPluginCliArgs,
   OPERATOR_ONLY_PLUGIN_CLI_ERROR,
@@ -222,9 +240,19 @@ export async function runCli(argv: string[]): Promise<void> {
     for (const linked of res.linkedPaths) {
       console.log(`Linked skill at ${linked}`);
     }
+    if (res.skippedHarnessRoots.length > 0) {
+      console.log(
+        `Skipped harness skill links (directory not present yet): ${res.skippedHarnessRoots.join(", ")} (re-run \`hq2 install-skill\` after installing those CLIs)`,
+      );
+    }
     for (const plugSkill of res.pluginSkillPaths) {
       console.log(`Installed plugin skill at ${plugSkill}`);
     }
+    return;
+  }
+
+  if (cmd === "uninstall") {
+    await handleUninstall(rest);
     return;
   }
 
@@ -326,6 +354,9 @@ export async function runCli(argv: string[]): Promise<void> {
       case "diag": {
         const flags = parseFlags(rest);
         const diag = await client.call<Record<string, unknown>>("daemon.diag");
+        if (process.platform === "linux" && diag.linuxLinger === undefined) {
+          diag.linuxLinger = await checkLinuxLingerStatus();
+        }
         if (flags.has("json")) {
           console.log(JSON.stringify(diag, null, 2));
         } else {
@@ -2858,11 +2889,17 @@ async function handleInternal(args: string[]): Promise<void> {
         "Refused to modify the live background service from Preview mode (HQ2_PREVIEW=1 or non-default HQ2_HOME). Leave Preview to update the live service.",
       );
     }
-    const binDir = process.env.HQ2_BIN_DIR?.trim() || join(homedir(), ".local", "bin");
+    const binDir = process.env.HQ2_BIN_DIR?.trim() || join(getEffectiveHomeDir(), ".local", "bin");
     const installedBin = join(binDir, "hq2");
     const hq2Bin = existsSync(installedBin) ? installedBin : resolve(process.argv[1] ?? installedBin);
     const res = await installBootPersistence({ hq2Bin });
     console.log(res.message);
+    if (res.unmanagedDaemonWarning) {
+      console.warn(`Warning: ${res.unmanagedDaemonWarning}`);
+    }
+    if (res.lingerWarning) {
+      console.warn(`Warning: ${res.lingerWarning}`);
+    }
     return;
   }
 
@@ -2897,6 +2934,7 @@ const ALWAYS_BLOCKED_IN_ANY_SESSION = new Set([
   "tui",
   "attach",
   "down",
+  "uninstall",
   "teleport",
   "analytics on",
   "analytics off",
@@ -4112,6 +4150,7 @@ export interface DaemonRestartDeps {
   probeSocket?: WaitForSupervisedDaemonOptions["probeSocket"];
   readPid?: WaitForSupervisedDaemonOptions["readPid"];
   isPidHq2Daemon?: (pid: number) => boolean;
+  classifyPid?: (pid: number) => PidDaemonClassification;
   waitForUnmanagedReady?: (hq2Home: string, timeoutMs?: number) => Promise<number | null>;
   timeoutMs?: number;
   pollIntervalMs?: number;
@@ -4155,6 +4194,11 @@ export async function handleDaemonRestart(
     ((cmd: string, cmdArgs: string[]) => spawnSync(cmd, cmdArgs, { encoding: "utf8" }));
   const readPid = deps?.readPid ?? inspectExistingDaemonPid;
   const checkIsHq2Daemon = deps?.isPidHq2Daemon ?? isPidHq2Daemon;
+  const classifyPid: (pid: number) => PidDaemonClassification =
+    deps?.classifyPid ??
+    (deps?.isPidHq2Daemon
+      ? (pid) => (deps.isPidHq2Daemon!(pid) ? "hq2d" : "not_hq2d")
+      : (pid) => classifyPidAsHq2Daemon(pid));
   const probeSocket = deps?.probeSocket ?? probeHealthyDaemonSocket;
   const waitUnmanaged = deps?.waitForUnmanagedReady ?? waitForDaemonReadyPid;
   const timeoutMs = deps?.timeoutMs ?? 10_000;
@@ -4221,6 +4265,7 @@ export async function handleDaemonRestart(
           pollIntervalMs,
           probeSocket,
           readPid,
+          isPidHq2Daemon: checkIsHq2Daemon,
         });
         console.log(
           `Restarted hq2d via systemd (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
@@ -4232,14 +4277,19 @@ export async function handleDaemonRestart(
 
   const existing = readPid(paths.pidPath);
   if (existing.pid && (existing.alive || existing.sandboxBlocked)) {
-    const confirmedHq2d = checkIsHq2Daemon(existing.pid);
-    if (!confirmedHq2d) {
+    const kind = classifyPid(existing.pid);
+    if (kind === "not_hq2d" || kind === "dead") {
       // Stale PID recycled by an unrelated process: unlink stale PID file, NEVER signal it!
       try {
         if (existsSync(paths.pidPath)) unlinkSync(paths.pidPath);
       } catch {
         // ignore
       }
+    } else if (kind === "unknown") {
+      // Conservative failed-ps handling: NEVER unlink hq2d.pid and NEVER signal an unverified PID!
+      throw new Error(
+        `Refusing to signal unverified pid ${existing.pid} from ${paths.pidPath} (process inspection via ps failed); hq2d.pid preserved.`,
+      );
     } else if (existing.sandboxBlocked) {
       throw new Error(
         `Refusing to restart live unsandboxed hq2d (pid ${existing.pid}) from inside a sandbox.`,
@@ -4268,7 +4318,7 @@ export async function handleDaemonRestart(
   );
 }
 
-function printDiagnosticsSummary(diag: Record<string, unknown>): void {
+export function printDiagnosticsSummary(diag: Record<string, unknown>): void {
   const logs = (diag.logs ?? {}) as Record<string, string>;
   const board = (diag.board ?? {}) as { configured?: boolean; target?: string };
   const harnesses = (diag.harnesses ?? []) as Array<{ id: string; available: boolean; version?: string | null }>;
@@ -4278,6 +4328,9 @@ function printDiagnosticsSummary(diag: Record<string, unknown>): void {
     status: string;
     runtimeMode: string;
   }>;
+  const linuxLinger = diag.linuxLinger as
+    | { username?: string; enabled?: boolean; source?: string }
+    | undefined;
   const daemonErrs = (diag.recentDaemonErrors ?? []) as string[];
   const tuiErrs = (diag.recentTuiErrors ?? []) as string[];
 
@@ -4296,6 +4349,14 @@ function printDiagnosticsSummary(diag: Record<string, unknown>): void {
   console.log(
     `  harnesses:   ${harnesses.map((h) => `${h.id}:${h.available ? h.version || "ok" : "missing"}`).join(" · ")}`,
   );
+  if (linuxLinger && typeof linuxLinger.enabled === "boolean") {
+    const user = linuxLinger.username || "current-user";
+    console.log(
+      linuxLinger.enabled
+        ? `  linger:      enabled (${user})`
+        : `  linger:      disabled (${user}) — ${formatLinuxLingerWarning(user)}`,
+    );
+  }
   console.log(`  fleet:       ${String(diag.teamsCount ?? 0)} teams · ${sessions.length} sessions`);
   for (const s of sessions) {
     console.log(`    - ${s.name} (${s.harness}/${s.runtimeMode}) — ${s.status}`);
@@ -4359,7 +4420,8 @@ Usage:
   hq2 logs [--tui | --stream <id>] [--grep <p>] [-n N] Show or filter hq2d, TUI, or session stream logs
   hq2 daemon [--replace] [--stdio] [--ide2-bin <path>] Run the hq2d supervisor daemon
   hq2 restart                                          Restart hq2d safely while preserving tmux sessions
-  hq2 down                                             Stop local sessions and shut down hq2d`);
+  hq2 down                                             Stop local sessions and shut down hq2d
+  hq2 uninstall [--purge] [--yes]                      Stop hq2d, remove boot service, symlink & skills (keeps ~/.hq2 unless --purge)`);
 }
 
 async function handleConfig(args: string[]): Promise<void> {
@@ -5407,6 +5469,221 @@ async function handleTeleport(client: Hq2Client, args: string[]): Promise<void> 
   if (!result.ok) {
     process.exitCode = 1;
   }
+}
+
+export interface UninstallOptions {
+  purge?: boolean;
+  homeDir?: string;
+  hq2Home?: string;
+  rawEnvHq2Home?: string;
+  binDir?: string;
+  platform?: NodeJS.Platform;
+  execFile?: BootExecFile;
+  stopDaemon?: () => Promise<boolean>;
+}
+
+export interface UninstallResult {
+  daemonStopped: boolean;
+  removedBootPaths: string[];
+  removedBinPath?: string;
+  keptBinPath?: string;
+  removedSkillPaths: string[];
+  purgedHq2Home?: string;
+  keptHq2Home?: string;
+}
+
+export function assertSafePurgeTarget(
+  hq2Home: string,
+  homeDir: string = getEffectiveHomeDir(),
+  rawEnvHq2Home?: string,
+): string {
+  if (rawEnvHq2Home !== undefined && rawEnvHq2Home.trim() === "") {
+    throw new Error("Refused to purge: HQ2_HOME is empty.");
+  }
+  const trimmed = hq2Home.trim();
+  if (!trimmed) {
+    throw new Error("Refused to purge: HQ2_HOME is empty.");
+  }
+  const resolvedTarget = resolve(trimmed);
+  const resolvedHome = resolve(homeDir);
+  if (resolvedTarget === resolvedHome) {
+    throw new Error(
+      `Refused to purge: HQ2_HOME (${resolvedTarget}) resolves to your home directory (${resolvedHome}).`,
+    );
+  }
+  if (resolvedTarget === dirname(resolvedTarget)) {
+    throw new Error(
+      `Refused to purge: HQ2_HOME (${resolvedTarget}) resolves to the filesystem root.`,
+    );
+  }
+  return resolvedTarget;
+}
+
+function isHq2BinSymlink(binPath: string): boolean {
+  try {
+    const st = lstatSync(binPath);
+    if (!st.isSymbolicLink()) return false;
+    const rawTarget = readlinkSync(binPath);
+    const resolvedTarget = resolve(dirname(binPath), rawTarget);
+    return (
+      basename(resolvedTarget) === "hq2.mjs" ||
+      /[/\\]bin[/\\]hq2\.mjs$/i.test(rawTarget)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function performUninstall(options?: UninstallOptions): Promise<UninstallResult> {
+  const homeDir = options?.homeDir ?? getEffectiveHomeDir();
+  const hq2Home = options?.hq2Home ?? getHq2Home();
+  const rawEnvHq2Home = options && "rawEnvHq2Home" in options ? options.rawEnvHq2Home : process.env.HQ2_HOME;
+  const binDir = options?.binDir ?? (process.env.HQ2_BIN_DIR?.trim() || join(homeDir, ".local", "bin"));
+  const purge = Boolean(options?.purge);
+
+  if (purge) {
+    assertSafePurgeTarget(hq2Home, homeDir, rawEnvHq2Home);
+  }
+
+  // Unload/disable boot persistence BEFORE stopping hq2d to avoid launchd KeepAlive
+  // or systemd respawn races while tearing down the daemon.
+  const bootRes = await uninstallBootPersistence({
+    platform: options?.platform,
+    homeDir,
+    execFile: options?.execFile,
+  });
+
+  let daemonStopped = false;
+  if (options?.stopDaemon) {
+    daemonStopped = await options.stopDaemon();
+  } else {
+    const paths = getHq2Paths(hq2Home);
+    if (existsSync(paths.socketPath)) {
+      const client = new Hq2Client({ hq2Home, autoStart: false, connectTimeoutMs: 2_000 });
+      try {
+        await client.call("daemon.down", undefined, 5_000);
+        daemonStopped = true;
+      } catch {
+        daemonStopped = false;
+      } finally {
+        client.close();
+      }
+    }
+  }
+
+  const binPath = join(binDir, "hq2");
+  let removedBinPath: string | undefined;
+  let keptBinPath: string | undefined;
+  try {
+    lstatSync(binPath);
+    if (isHq2BinSymlink(binPath)) {
+      unlinkSync(binPath);
+      removedBinPath = binPath;
+    } else {
+      keptBinPath = binPath;
+    }
+  } catch {
+    // binPath does not exist
+  }
+
+  const skillRes = uninstallHq2Skill({ homeDir, hq2Home });
+
+  let purgedHq2Home: string | undefined;
+  let keptHq2Home: string | undefined;
+  if (purge) {
+    const safeTarget = assertSafePurgeTarget(hq2Home, homeDir, rawEnvHq2Home);
+    if (existsSync(safeTarget)) {
+      rmSync(safeTarget, { recursive: true, force: true });
+      purgedHq2Home = safeTarget;
+    }
+  } else {
+    keptHq2Home = hq2Home;
+  }
+
+  return {
+    daemonStopped,
+    removedBootPaths: bootRes.removedPaths,
+    removedBinPath,
+    keptBinPath,
+    removedSkillPaths: skillRes.removedPaths,
+    purgedHq2Home,
+    keptHq2Home,
+  };
+}
+
+async function promptConfirm(question: string): Promise<boolean> {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = await new Promise<string>((resolveAnswer) => {
+      rl.question(question, (ans) => resolveAnswer(ans));
+    });
+    return /^y(es)?$/i.test(answer.trim());
+  } finally {
+    rl.close();
+  }
+}
+
+async function handleUninstall(args: string[]): Promise<void> {
+  assertNotBlockedInAgentSession("uninstall");
+  const flags = parseFlags(args);
+  if (flags.has("help") || args.includes("-h")) {
+    console.log(
+      [
+        "hq2 uninstall — stop hq2d and remove hq2 boot service, binary symlink, and agent skills",
+        "",
+        "Usage:",
+        "  hq2 uninstall                Remove service, symlink, and skills (keeps ~/.hq2 data)",
+        "  hq2 uninstall --purge        Also delete ~/.hq2 data & state completely",
+        "  hq2 uninstall --purge --yes  Non-interactive purge without confirmation prompt",
+      ].join("\n"),
+    );
+    return;
+  }
+
+  const purge = flags.has("purge");
+  const yes = flags.has("yes") || flags.has("y");
+  const homeDir = getEffectiveHomeDir();
+  const hq2Home = getHq2Home();
+
+  if (purge) {
+    assertSafePurgeTarget(hq2Home, homeDir, process.env.HQ2_HOME);
+    if (!yes) {
+      if (!process.stdin.isTTY) {
+        throw new Error(
+          `Refused to purge ${hq2Home} in non-interactive mode without --yes.`,
+        );
+      }
+      const ok = await promptConfirm(`Remove all hq2 data & state at ${hq2Home}? [y/N] `);
+      if (!ok) {
+        console.log("Aborted.");
+        return;
+      }
+    }
+  }
+
+  const res = await performUninstall({ purge, homeDir, hq2Home });
+  if (res.daemonStopped) {
+    console.log("Stopped running hq2d daemon.");
+  }
+  for (const p of res.removedBootPaths) {
+    console.log(`Removed boot service: ${p}`);
+  }
+  if (res.removedBinPath) {
+    console.log(`Removed symlink: ${res.removedBinPath}`);
+  } else if (res.keptBinPath) {
+    console.log(`Kept ${res.keptBinPath} (not an hq2 symlink).`);
+  }
+  for (const p of res.removedSkillPaths) {
+    console.log(`Removed skill: ${p}`);
+  }
+  if (res.purgedHq2Home) {
+    console.log(`Purged hq2 data directory: ${res.purgedHq2Home}`);
+  } else if (res.keptHq2Home) {
+    console.log(
+      `Kept hq2 data & state at ${res.keptHq2Home} (re-run with \`hq2 uninstall --purge\` to delete it completely).`,
+    );
+  }
+  console.log("hq2 uninstalled.");
 }
 
 if (import.meta.main) {
