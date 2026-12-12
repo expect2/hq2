@@ -81,6 +81,70 @@ const caughtByFault = (info: unknown): boolean =>
   info !== null &&
   (info as { errorBoundary?: unknown }).errorBoundary instanceof Fault;
 
+const BENIGN_TERMINAL_CLOSE_RE =
+  /ot_session_(?:post|drain)_stdout failed:\s*(?:OutputFailed|SessionClosed)|NativeSession sink (?:closed|finished) before graceful close|NativeSession graceful close/i;
+
+const BENIGN_TEARDOWN_LOG_RE =
+  /Error disabling raw mode:|setRawMode failed|Native split output cancelled during close:/i;
+
+const TERMINAL_STREAM_ATTR_RE =
+  /\b(?:stdout|stderr|tty|raw mode|ot_session_|NativeSession)\b/i;
+
+/**
+ * Returns true when an error is an expected terminal/stdout hangup or native output
+ * teardown error (e.g. OpenTUI's `ot_session_post_stdout failed: OutputFailed` on clean exit).
+ * Never suppresses active application/filesystem errors (e.g. disk `EIO`/`EPIPE` with a file `path`).
+ */
+export function isBenignTerminalCloseError(
+  error: unknown,
+  options?: { tearingDown?: boolean },
+): boolean {
+  if (error == null) return false;
+  if (typeof error === "string") {
+    return BENIGN_TERMINAL_CLOSE_RE.test(error);
+  }
+  if (typeof error === "object") {
+    const rec = error as {
+      message?: unknown;
+      code?: unknown;
+      status?: unknown;
+      stack?: unknown;
+      path?: unknown;
+    };
+    const msg = typeof rec.message === "string" ? rec.message : "";
+    const stack = typeof rec.stack === "string" ? rec.stack : "";
+    if (BENIGN_TERMINAL_CLOSE_RE.test(msg) || BENIGN_TERMINAL_CLOSE_RE.test(stack)) {
+      return true;
+    }
+    if ((rec.status === -15 || rec.status === -12) && /ot_session_/i.test(msg)) {
+      return true;
+    }
+    if (
+      options?.tearingDown === true &&
+      (rec.code === "EPIPE" || rec.code === "EIO") &&
+      rec.path === undefined &&
+      TERMINAL_STREAM_ATTR_RE.test(`${msg}\n${stack}`)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true when a `console.error` call during TUI teardown/exit is spurious
+ * OpenTUI/TTY shutdown noise rather than a real TUI bug.
+ */
+export function isBenignTuiTeardownLog(args: unknown[], tearingDown: boolean): boolean {
+  for (const arg of args) {
+    if (isBenignTerminalCloseError(arg, { tearingDown })) return true;
+  }
+  const formatted = formatLogArgs(args);
+  if (BENIGN_TERMINAL_CLOSE_RE.test(formatted)) return true;
+  if (tearingDown && BENIGN_TEARDOWN_LOG_RE.test(formatted)) return true;
+  return false;
+}
+
 export async function mount(
   node: ReactNode,
   o: {
@@ -130,8 +194,14 @@ export async function mount(
 
   const isRealTty = o.renderer === undefined && process.stdout.isTTY === true;
   const setTabTitle = (title: string) => {
-    if (!isRealTty) return;
-    process.stdout.write(`\x1b]0;${title}\x07\x1b]1;${title}\x07`);
+    if (!isRealTty || process.stdout.destroyed || !process.stdout.writable) return;
+    try {
+      process.stdout.write(`\x1b]0;${title}\x07\x1b]1;${title}\x07`, () => {
+        // Ignore async EPIPE/EIO if stdout already closed during terminal teardown
+      });
+    } catch {
+      // Ignore sync EPIPE/EIO if stdout already closed during terminal teardown
+    }
   };
   setTabTitle("hq2");
 
@@ -142,27 +212,46 @@ export async function mount(
   };
 
   let unmounted = false;
+  let exiting = false;
   const takeDown = () => {
+    exiting = true;
     if (!unmounted) {
       unmounted = true;
-      root.unmount();
+      try {
+        root.unmount();
+      } catch {
+        // ignore unmount errors during teardown
+      }
     }
-    if (!renderer.isDestroyed) renderer.destroy();
+    if (!renderer.isDestroyed) {
+      try {
+        renderer.destroy();
+      } catch (err) {
+        if (!isBenignTerminalCloseError(err)) throw err;
+      }
+    }
   };
 
-  const exit = () => queueMicrotask(() => void renderer.idle().then(takeDown));
+  const exit = () => {
+    exiting = true;
+    queueMicrotask(() => {
+      void renderer.idle().then(takeDown, takeDown);
+    });
+  };
 
   let interrupted = false;
   let crashed = false;
+  let signalled: NodeJS.Signals | undefined;
   const tuiLog = getTuiLogPath();
   const origError = console.error;
   const origWarn = console.warn;
   const formatArgs = formatLogArgs;
 
   console.error = (...args: unknown[]) => {
-    if (!caughtByFault(args[1])) {
-      appendLog(tuiLog, "error", "tui", formatArgs(args));
-    }
+    if (caughtByFault(args[1])) return;
+    const tearingDown = exiting || signalled !== undefined || renderer.isDestroyed;
+    if (isBenignTuiTeardownLog(args, tearingDown)) return;
+    appendLog(tuiLog, "error", "tui", formatArgs(args));
   };
   console.warn = (...args: unknown[]) => {
     appendLog(tuiLog, "warn", "tui", formatArgs(args));
@@ -175,6 +264,16 @@ export async function mount(
 
   const onCrash = (error: unknown) => {
     if (crashed) return;
+    const tearingDown = exiting || signalled !== undefined || renderer.isDestroyed;
+    if (isBenignTerminalCloseError(error, { tearingDown })) {
+      exiting = true;
+      try {
+        takeDown();
+      } catch {
+        // ignore
+      }
+      return;
+    }
     crashed = true;
     interrupted = true;
     appendLog(
@@ -188,7 +287,7 @@ export async function mount(
     } catch {
       // ignore
     }
-    void renderer.closed.finally(() => {
+    void renderer.closed.catch(() => {}).finally(() => {
       restoreConsole();
       crash.write(`${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
       crash.exit(1);
@@ -202,7 +301,6 @@ export async function mount(
   process.on("uncaughtException", onCrash);
   process.on("unhandledRejection", onCrash);
 
-  let signalled: NodeJS.Signals | undefined;
   const onSignal = (signal: NodeJS.Signals) => {
     if (signalled !== undefined) return;
     signalled = signal;
@@ -215,12 +313,18 @@ export async function mount(
   };
   for (const signal of ENDING) process.on(signal, onSignal);
 
-  const ended = renderer.closed.then(() => {
+  const finishTeardown = (stdoutUnavailable = false) => {
     if (!unmounted) {
       unmounted = true;
-      root.unmount();
+      try {
+        root.unmount();
+      } catch {
+        // ignore
+      }
     }
-    setTabTitle("");
+    if (!stdoutUnavailable) {
+      setTabTitle("");
+    }
     restoreConsole();
     process.off("uncaughtException", onCrash);
     process.off("unhandledRejection", onCrash);
@@ -229,7 +333,20 @@ export async function mount(
       process.kill(process.pid, signalled);
       return new Promise<void>(() => {});
     }
-  });
+  };
+
+  const ended = renderer.closed.then(
+    () => finishTeardown(false),
+    (error) => {
+      const tearingDown = exiting || signalled !== undefined || renderer.isDestroyed;
+      const benignClose = isBenignTerminalCloseError(error, { tearingDown });
+      const res = finishTeardown(benignClose);
+      if (exiting || signalled !== undefined || benignClose) {
+        return res;
+      }
+      throw error;
+    },
+  );
 
   const app: AppSession = {
     exit,

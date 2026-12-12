@@ -5,6 +5,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  rmdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -40,6 +41,7 @@ export interface EnsureHarnessSkillLinksResult {
 
 export interface UninstallHq2SkillResult {
   removedPaths: string[];
+  removedEmptyDirs: string[];
 }
 
 export function buildHq2SkillMarkdown(pluginCliCommands: PluginCliContribution[] = []): string {
@@ -537,12 +539,26 @@ function isHq2OwnedHarnessSkillPath(
   return false;
 }
 
+function tryRemoveEmptyDir(dirPath: string): boolean {
+  try {
+    if (!existsSync(dirPath)) return false;
+    const st = lstatSync(dirPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    if (readdirSync(dirPath).length !== 0) return false;
+    rmdirSync(dirPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Removes the installed `hq2` skill directory (`~/.agents/skills/hq2`),
  * hq2-managed plugin skill copies (`~/.agents/skills/hq2-*` with `.hq2-managed-skill`
  * marker or matching an installed plugin in `plugins/lock.json`), and their
  * harness skill symlinks (`~/.claude/skills`, `~/.codex/skills`, `~/.grok/skills`).
  * Independently authored user skills (e.g. `~/.agents/skills/hq2-team-notes`) are preserved.
+ * Empty parent `skills` directories are removed ONLY when empty after removing hq2's own entry.
  */
 export function uninstallHq2Skill(options?: {
   homeDir?: string;
@@ -553,6 +569,7 @@ export function uninstallHq2Skill(options?: {
   const agentsSkillsRoot = join(home, ".agents", "skills");
   const lockedPluginSkillSources = getLockedPluginSkillSources(effectiveHq2Home);
   const removedPaths: string[] = [];
+  const removedEmptyDirs: string[] = [];
 
   const ownedPluginSkillNames = new Set<string>();
   if (existsSync(agentsSkillsRoot)) {
@@ -587,20 +604,27 @@ export function uninstallHq2Skill(options?: {
     } catch {
       continue;
     }
+    let removedFromHarnessSkills = false;
     for (const name of entries) {
       if (name !== "hq2" && !ownedPluginSkillNames.has(name)) continue;
       const candidate = join(skillsDir, name);
       if (isHq2OwnedHarnessSkillPath(candidate, name, agentsSkillsRoot, ownedAgentSkillNames)) {
         rmSync(candidate, { recursive: true, force: true });
         removedPaths.push(candidate);
+        removedFromHarnessSkills = true;
       }
+    }
+    if (removedFromHarnessSkills && tryRemoveEmptyDir(skillsDir)) {
+      removedEmptyDirs.push(skillsDir);
     }
   }
 
+  let removedFromAgentsSkills = false;
   const primaryDir = join(agentsSkillsRoot, "hq2");
   if (existsSync(primaryDir)) {
     rmSync(primaryDir, { recursive: true, force: true });
     removedPaths.push(primaryDir);
+    removedFromAgentsSkills = true;
   }
 
   if (existsSync(agentsSkillsRoot)) {
@@ -611,6 +635,7 @@ export function uninstallHq2Skill(options?: {
         if (isManagedPluginSkillDir(candidate, name, lockedPluginSkillSources)) {
           rmSync(candidate, { recursive: true, force: true });
           removedPaths.push(candidate);
+          removedFromAgentsSkills = true;
         }
       }
     } catch {
@@ -618,5 +643,13 @@ export function uninstallHq2Skill(options?: {
     }
   }
 
-  return { removedPaths };
+  if (removedFromAgentsSkills && tryRemoveEmptyDir(agentsSkillsRoot)) {
+    removedEmptyDirs.push(agentsSkillsRoot);
+    const agentsParent = dirname(agentsSkillsRoot);
+    if (tryRemoveEmptyDir(agentsParent)) {
+      removedEmptyDirs.push(agentsParent);
+    }
+  }
+
+  return { removedPaths, removedEmptyDirs };
 }

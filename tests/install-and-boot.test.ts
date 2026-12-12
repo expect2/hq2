@@ -16,6 +16,7 @@ import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertSafePurgeTarget,
+  formatUninstallKeptDataHint,
   handleDaemonRestart,
   performUninstall,
   printDiagnosticsSummary,
@@ -31,8 +32,10 @@ import {
   installBootPersistence,
   MACOS_LAUNCH_AGENT_LABEL,
   readPendingUpgradeNotice,
+  removeHq2InstallerPathBlocks,
   renderLaunchdPlist,
   renderSystemdUnit,
+  stripHq2InstallerPathBlock,
   uninstallBootPersistence,
   UNVERIFIED_DAEMON_SKIP_RESTART_MESSAGE,
 } from "../src/daemon/boot.js";
@@ -3042,5 +3045,286 @@ exit 0
       "hq2-override",
       "origin",
     ]);
+  });
+});
+
+describe("Onboarding Batch F: M1, M8, M9 (macOS bare-machine installer prereqs) & M2, R7 (uninstall polish)", () => {
+  function setupBareMacInstallerEnv(prefix: string) {
+    const tmp = makeTempDir(prefix);
+    const stubBin = join(tmp, "stub-bin");
+    const home = join(tmp, "home");
+    mkdirSync(stubBin, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    writeExecutable(join(stubBin, "uname"), "#!/bin/sh\necho Darwin\n");
+    for (const tool of ["grep", "mkdir", "chmod", "ln", "rm", "tr", "sed", "dirname", "cat"]) {
+      const found = spawnSync("which", [tool], { encoding: "utf8" }).stdout.trim();
+      if (found && !existsSync(join(stubBin, tool))) symlinkSync(found, join(stubBin, tool));
+    }
+    const standaloneScript = join(tmp, "install.sh");
+    copyFileSync(INSTALL_SH, standaloneScript);
+    return { tmp, stubBin, home, standaloneScript };
+  }
+
+  it("M9 + M8 + M1: detects executable git CLT shim (exit 69), missing brew, and missing tmux/bun on bare macOS before any clone", () => {
+    const { stubBin, home, standaloneScript } = setupBareMacInstallerEnv("hq2-batch-f-bare-mac-");
+    const gitCallsLog = join(home, "git-calls.log");
+    writeExecutable(
+      join(stubBin, "git"),
+      `#!/bin/sh
+printf '%s\\n' "$*" >> "${gitCallsLog}"
+echo "xcode-select: note: No developer tools were found" >&2
+exit 69
+`,
+    );
+
+    const res = spawnSync("/bin/bash", [standaloneScript], {
+      encoding: "utf8",
+      env: { HOME: home, PATH: stubBin },
+    });
+    expect(res.status).toBe(1);
+    const stderr = res.stderr.replace(/\x1b\[[0-9;]*m/g, "");
+    expect(stderr).toContain("Missing required prerequisite(s): git tmux bun");
+    // M9: CLT message printed and NO git clone/fetch ever attempted
+    expect(stderr).toContain(
+      "macOS needs Apple's Command Line Tools: run xcode-select --install, then re-run this installer",
+    );
+    const gitCalls = readFileSync(gitCallsLog, "utf8").trim().split("\n");
+    expect(gitCalls).toEqual(["--version"]);
+    expect(existsSync(join(home, ".hq2", "app"))).toBe(false);
+
+    // M8: brew is absent -> print Homebrew install one-liner BEFORE brew install tmux, never bare brew install git/bun
+    const brewInstallCmd =
+      '/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"';
+    expect(stderr).toContain(brewInstallCmd);
+    expect(stderr.indexOf(brewInstallCmd)).toBeLessThan(stderr.indexOf("brew install tmux"));
+    expect(stderr).not.toContain("brew install git");
+    expect(stderr).not.toContain("brew install oven-sh/bun/bun");
+
+    // M1: bun missing without brew -> curl installer + ~/.zprofile export line + source ~/.zprofile
+    expect(stderr).toContain("curl -fsSL https://bun.sh/install | bash");
+    expect(stderr).toContain("~/.zprofile");
+    expect(stderr).toContain('export PATH="$HOME/.bun/bin:$PATH"');
+    expect(stderr).toContain("source ~/.zprofile");
+  });
+
+  it("M9: fails at prerequisite check when git stub exits 69 even when tmux and bun are present", () => {
+    const { stubBin, home, standaloneScript } = setupBareMacInstallerEnv("hq2-batch-f-git69-only-");
+    const gitCallsLog = join(home, "git-calls.log");
+    writeExecutable(
+      join(stubBin, "git"),
+      `#!/bin/sh
+printf '%s\\n' "$*" >> "${gitCallsLog}"
+exit 69
+`,
+    );
+    writeExecutable(join(stubBin, "tmux"), "#!/bin/sh\necho 'tmux 3.4'\n");
+    writeExecutable(
+      join(stubBin, "bun"),
+      '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "1.4.4"; fi\nexit 0\n',
+    );
+
+    const res = spawnSync("/bin/bash", [standaloneScript], {
+      encoding: "utf8",
+      env: { HOME: home, PATH: stubBin },
+    });
+    expect(res.status).toBe(1);
+    const stderr = res.stderr.replace(/\x1b\[[0-9;]*m/g, "");
+    expect(stderr).toContain("Missing required prerequisite(s): git");
+    expect(stderr).toContain(
+      "macOS needs Apple's Command Line Tools: run xcode-select --install, then re-run this installer",
+    );
+    expect(readFileSync(gitCallsLog, "utf8").trim().split("\n")).toEqual(["--version"]);
+    expect(existsSync(join(home, ".hq2", "app"))).toBe(false);
+  });
+
+  it("M1: on macOS with brew installed and bun missing, recommends brew install oven-sh/bun/bun first plus curl fallback with ~/.zprofile PATH", () => {
+    const { stubBin, home, standaloneScript } = setupBareMacInstallerEnv("hq2-batch-f-mac-brew-");
+    writeExecutable(join(stubBin, "git"), "#!/bin/sh\necho 'git version 2.45.0'\n");
+    writeExecutable(join(stubBin, "tmux"), "#!/bin/sh\necho 'tmux 3.4'\n");
+    writeExecutable(join(stubBin, "brew"), "#!/bin/sh\necho 'Homebrew 4.3.0'\n");
+
+    const res = spawnSync("/bin/bash", [standaloneScript], {
+      encoding: "utf8",
+      env: { HOME: home, PATH: stubBin },
+    });
+    expect(res.status).toBe(1);
+    const stderr = res.stderr.replace(/\x1b\[[0-9;]*m/g, "");
+    expect(stderr).toContain("Missing required prerequisite(s): bun");
+    const brewBunIdx = stderr.indexOf("brew install oven-sh/bun/bun");
+    const curlBunIdx = stderr.indexOf("curl -fsSL https://bun.sh/install | bash");
+    expect(brewBunIdx).toBeGreaterThan(-1);
+    expect(curlBunIdx).toBeGreaterThan(brewBunIdx);
+    expect(stderr).toContain("~/.zprofile");
+    expect(stderr).toContain('export PATH="$HOME/.bun/bin:$PATH"');
+    expect(stderr).toContain("source ~/.zprofile");
+  });
+
+  it("M2: kept-data uninstall hint guards protected targets, quotes special paths, and prefers the guarded purge entry point", () => {
+    const tmp = makeTempDir("hq2-batch-f-m2-");
+    const homeDir = join(tmp, "home");
+    mkdirSync(homeDir, { recursive: true });
+    const hq2Home = join(homeDir, ".hq2");
+    mkdirSync(hq2Home, { recursive: true });
+
+    // Protected target (home directory itself) must NEVER suggest `rm -rf` or `--purge` (A103@1)
+    const hintProtected = formatUninstallKeptDataHint(homeDir, { homeDir });
+    expect(hintProtected).toBe(`Kept hq2 data & state at ${homeDir}.`);
+    expect(hintProtected).not.toContain("rm -rf");
+    expect(hintProtected).not.toContain("--purge");
+
+    // Symlink alias to the same home inode must also be refused by purge guard and hint (A103@2)
+    const loginHomeAlias = join(tmp, "login-home");
+    symlinkSync(homeDir, loginHomeAlias);
+    expect(() => assertSafePurgeTarget(homeDir, loginHomeAlias, homeDir)).toThrow(/home directory/i);
+    const hintAlias = formatUninstallKeptDataHint(homeDir, {
+      homeDir: loginHomeAlias,
+      envHq2Home: homeDir,
+    });
+    expect(hintAlias).toBe(`Kept hq2 data & state at ${homeDir}.`);
+    expect(hintAlias).not.toContain("rm -rf");
+    expect(hintAlias).not.toContain("--purge");
+
+    // Unrecognized custom directory (e.g. Documents with personal notes) prints only kept-data notice (A103@2)
+    const docsDir = join(homeDir, "Documents");
+    mkdirSync(docsDir, { recursive: true });
+    writeFileSync(join(docsDir, "notes.txt"), "Personal notes", "utf8");
+    const hintDocs = formatUninstallKeptDataHint(docsDir, { homeDir, envHq2Home: docsDir });
+    expect(hintDocs).toBe(`Kept hq2 data & state at ${docsDir}.`);
+    expect(hintDocs).not.toContain("rm -rf");
+    expect(hintDocs).not.toContain("--purge");
+
+    // Without ~/.hq2/app/bin/hq2.mjs (e.g. local checkout install)
+    const hintLocal = formatUninstallKeptDataHint(hq2Home, { homeDir });
+    expect(hintLocal).toContain(`rm -rf ${hq2Home}`);
+    expect(hintLocal).not.toContain("`hq2 uninstall --purge`");
+
+    // With ~/.hq2/app/bin/hq2.mjs present (standard installer layout): prefers guarded purge command
+    const appEntry = join(hq2Home, "app", "bin", "hq2.mjs");
+    mkdirSync(dirname(appEntry), { recursive: true });
+    writeFileSync(appEntry, "#!/usr/bin/env bun\n", "utf8");
+
+    const hintApp = formatUninstallKeptDataHint(hq2Home, { homeDir });
+    expect(hintApp).toContain(`${appEntry} uninstall --purge`);
+    expect(hintApp).not.toContain("rm -rf");
+    expect(hintApp).not.toContain("`hq2 uninstall --purge`");
+
+    // Custom directory with spaces and apostrophe is single-quoted safely as one literal argument
+    const trickyHome = join(tmp, "Meir's Custom Dir", ".hq2");
+    const trickyApp = join(trickyHome, "app", "bin", "hq2.mjs");
+    mkdirSync(dirname(trickyApp), { recursive: true });
+    writeFileSync(trickyApp, "#!/usr/bin/env bun\n", "utf8");
+    const hintTricky = formatUninstallKeptDataHint(trickyHome, { homeDir, envHq2Home: trickyHome });
+    expect(hintTricky).toContain("Meir'\\''s Custom Dir");
+    expect(hintTricky).toContain("uninstall --purge");
+    expect(hintTricky).not.toContain("rm -rf");
+  });
+
+  it("R7: hq2 uninstall strips exact installer PATH blocks from shell profiles and removes empty skill dirs only", async () => {
+    const tmp = makeTempDir("hq2-batch-f-r7-");
+    const homeDir = join(tmp, "home");
+    const hq2Home = join(homeDir, ".hq2");
+    const binDir = join(homeDir, ".local", "bin");
+    const appBin = join(hq2Home, "app", "bin", "hq2.mjs");
+    mkdirSync(dirname(appBin), { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(join(homeDir, ".claude"), { recursive: true });
+    mkdirSync(join(homeDir, ".codex"), { recursive: true });
+    // Pre-existing empty ~/.grok/skills without hq2 installed -> must NOT be removed
+    mkdirSync(join(homeDir, ".grok", "skills"), { recursive: true });
+    writeFileSync(appBin, "#!/usr/bin/env bun\n", "utf8");
+    symlinkSync(appBin, join(binDir, "hq2"));
+
+    // Install skills for claude & codex (NOT grok — simulate grok having no hq2 entry)
+    ensureHq2AgentSkills({ homeDir, hq2Home });
+    // Remove grok link so grok/skills is pre-existing empty with no hq2 entry
+    rmSync(join(homeDir, ".grok", "skills", "hq2"), { recursive: true, force: true });
+
+    // Add a user skill inside ~/.claude/skills so ~/.claude/skills is NON-EMPTY and MUST be kept
+    const userSkill = join(homeDir, ".claude", "skills", "my-custom-skill");
+    mkdirSync(userSkill, { recursive: true });
+    writeFileSync(join(userSkill, "SKILL.md"), "# custom\n", "utf8");
+
+    // Seed shell profiles:
+    // 1. ~/.zprofile has user lines before & after the exact installer block
+    const zprofilePath = join(homeDir, ".zprofile");
+    writeFileSync(
+      zprofilePath,
+      [
+        'export EDITOR="vim"',
+        "",
+        "# Added by hq2 installer",
+        'export PATH="$HOME/.local/bin:$PATH"',
+        'export FOO="bar"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    // 2. ~/.profile has ONLY the installer block (as written by install.sh on fresh machine)
+    const profilePath = join(homeDir, ".profile");
+    writeFileSync(
+      profilePath,
+      '\n# Added by hq2 installer\nexport PATH="$HOME/.local/bin:$PATH"\n',
+      "utf8",
+    );
+
+    // 3. ~/.bash_profile has an un-marked user PATH export -> MUST remain untouched
+    const bashProfilePath = join(homeDir, ".bash_profile");
+    const bashProfileOriginal = 'export PATH="$HOME/.local/bin:$PATH"\nexport USER_KEEP=1\n';
+    writeFileSync(bashProfilePath, bashProfileOriginal, "utf8");
+
+    // Verify stripHq2InstallerPathBlock ignores mismatched export line even under marker
+    const customUnderMarker = '# Added by hq2 installer\nexport PATH="/custom/user/only:$PATH"\n';
+    expect(stripHq2InstallerPathBlock(customUnderMarker)).toEqual({
+      content: customUnderMarker,
+      changed: false,
+    });
+
+    const res = await performUninstall({
+      purge: false,
+      homeDir,
+      hq2Home,
+      binDir,
+      platform: "darwin",
+      stopDaemon: async () => false,
+      execFile: async () => ({ stdout: "", stderr: "" }),
+    });
+
+    // Shell profile cleanup
+    expect(res.cleanedProfilePaths).toEqual([zprofilePath, profilePath]);
+    expect(readFileSync(zprofilePath, "utf8")).toBe('export EDITOR="vim"\nexport FOO="bar"\n');
+    expect(readFileSync(profilePath, "utf8")).toBe("");
+    expect(readFileSync(bashProfilePath, "utf8")).toBe(bashProfileOriginal);
+
+    // Empty skill dirs cleanup:
+    // - ~/.agents/skills & ~/.agents became empty after removing hq2 -> removed
+    expect(existsSync(join(homeDir, ".agents", "skills"))).toBe(false);
+    expect(existsSync(join(homeDir, ".agents"))).toBe(false);
+    // - ~/.codex/skills became empty after removing hq2 -> removed, while ~/.codex itself stays
+    expect(existsSync(join(homeDir, ".codex", "skills"))).toBe(false);
+    expect(existsSync(join(homeDir, ".codex"))).toBe(true);
+    // - ~/.claude/skills has my-custom-skill -> kept untouched
+    expect(existsSync(join(homeDir, ".claude", "skills"))).toBe(true);
+    expect(existsSync(join(userSkill, "SKILL.md"))).toBe(true);
+    // - ~/.grok/skills had no hq2 entry -> NOT removed
+    expect(existsSync(join(homeDir, ".grok", "skills"))).toBe(true);
+
+    // Running removeHq2InstallerPathBlocks a second time is a no-op
+    expect(removeHq2InstallerPathBlocks({ homeDir, binDir }).cleanedPaths).toEqual([]);
+
+    // Symlinked dotfile profile (A103@1): cleans installer block in place while preserving symlink & user lines
+    const linkHome = makeTempDir("hq2-batch-f-r7-symlink-");
+    const backing = join(linkHome, "zprofile.dotfile");
+    const linkedProfile = join(linkHome, ".zprofile");
+    writeFileSync(
+      backing,
+      'export EDITOR=vi\n\n# Added by hq2 installer\nexport PATH="$HOME/.local/bin:$PATH"\n',
+      "utf8",
+    );
+    symlinkSync(backing, linkedProfile);
+    const linkRes = removeHq2InstallerPathBlocks({ homeDir: linkHome });
+    expect(linkRes.cleanedPaths).toEqual([linkedProfile]);
+    expect(readFileSync(linkedProfile, "utf8")).toBe("export EDITOR=vi\n");
+    expect(readFileSync(backing, "utf8")).toBe("export EDITOR=vi\n");
   });
 });

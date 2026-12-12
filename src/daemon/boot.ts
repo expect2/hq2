@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -1054,6 +1054,98 @@ export async function uninstallBootPersistence(
   }
 
   return { removedPaths };
+}
+
+export const HQ2_INSTALLER_PATH_MARKER = "# Added by hq2 installer";
+export const HQ2_SHELL_PROFILE_FILES = [".zprofile", ".bash_profile", ".profile"] as const;
+
+/**
+ * Strips the exact `# Added by hq2 installer` + `export PATH="$HOME/.local/bin:$PATH"`
+ * (or custom `binDir`) block written by `install.sh` from a shell profile string,
+ * strictly preserving all other user content and line endings.
+ */
+export function stripHq2InstallerPathBlock(
+  content: string,
+  options?: { binDir?: string },
+): { content: string; changed: boolean } {
+  const allowedExports = new Set<string>(['export PATH="$HOME/.local/bin:$PATH"']);
+  const customBinDir = options?.binDir?.trim();
+  if (customBinDir) {
+    allowedExports.add(`export PATH="${customBinDir}:$PATH"`);
+  }
+
+  const lineEnding = content.includes("\r\n") ? "\r\n" : "\n";
+  const hadTrailingNewline = content.endsWith("\n");
+  const rawLines = content.split(/\r?\n/);
+  if (hadTrailingNewline) {
+    rawLines.pop();
+  }
+
+  const out: string[] = [];
+  let changed = false;
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i]!;
+    const next = i + 1 < rawLines.length ? rawLines[i + 1]! : undefined;
+    if (
+      line.trim() === HQ2_INSTALLER_PATH_MARKER &&
+      next !== undefined &&
+      allowedExports.has(next.trim())
+    ) {
+      // Remove the single separator blank line written by `printf '\n# Added by hq2 installer\n'`
+      // immediately preceding the marker, if present.
+      if (out.length > 0 && out[out.length - 1] === "") {
+        out.pop();
+      }
+      i += 1; // also consume the export line
+      changed = true;
+      continue;
+    }
+    out.push(line);
+  }
+
+  if (!changed) {
+    return { content, changed: false };
+  }
+  if (out.length === 0) {
+    return { content: "", changed: true };
+  }
+  return {
+    content: out.join(lineEnding) + (hadTrailingNewline ? lineEnding : ""),
+    changed: true,
+  };
+}
+
+/**
+ * Removes the exact `# Added by hq2 installer` PATH block from `~/.zprofile`,
+ * `~/.bash_profile`, and `~/.profile` while strictly preserving all other content.
+ */
+export function removeHq2InstallerPathBlocks(options?: {
+  homeDir?: string;
+  binDir?: string;
+}): { cleanedPaths: string[] } {
+  const home = options?.homeDir ?? getEffectiveHomeDir();
+  const cleanedPaths: string[] = [];
+
+  for (const relName of HQ2_SHELL_PROFILE_FILES) {
+    const filePath = join(home, relName);
+    if (!existsSync(filePath)) continue;
+    try {
+      const st = statSync(filePath);
+      if (!st.isFile()) continue;
+      const before = readFileSync(filePath, "utf8");
+      const { content: after, changed } = stripHq2InstallerPathBlock(before, {
+        binDir: options?.binDir,
+      });
+      if (changed) {
+        writeFileSync(filePath, after, "utf8");
+        cleanedPaths.push(filePath);
+      }
+    } catch {
+      // Never fail uninstall on unwritable or unreadable profile files
+    }
+  }
+
+  return { cleanedPaths };
 }
 
 function escapeXml(text: string): string {
