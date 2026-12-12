@@ -37,6 +37,10 @@ export function requestKindWord(kind: ActivityItem["kind"]): string {
       return "request";
     case "work_cleanup":
       return "cleanup";
+    case "session_error":
+      return "error";
+    case "undelivered_message":
+      return "undelivered";
     case "review":
       return "review asked";
     case "slack_assignment":
@@ -161,7 +165,16 @@ export const ActivityPane = memo(function ActivityPane({
         {isSel ? (
           <box height={1} paddingLeft={2}>
             <text fg={T.muted} wrapMode="none">
-              {truncateToWidth(item.kind === "native_prompt" ? "Enter opens the agent's terminal to answer." : LIT_HELP, lineW)}
+              {truncateToWidth(
+                item.kind === "native_prompt"
+                  ? "Enter opens the agent's terminal to answer."
+                  : item.kind === "session_error"
+                    ? "Enter opens the agent; install the CLI and hq2 will detect it."
+                    : item.kind === "undelivered_message"
+                      ? "No agent received this message; restart or add an agent."
+                      : LIT_HELP,
+                lineW,
+              )}
             </text>
           </box>
         ) : null}

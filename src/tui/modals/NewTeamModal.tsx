@@ -7,6 +7,7 @@ import type {
   CreateSessionParams,
   CreateTeamParams,
   HarnessId,
+  HarnessProbeResult,
   HostRuntimeState,
   PermissionMode,
   Team,
@@ -38,6 +39,10 @@ export interface NewTeamModalProps {
   teams?: Team[];
   hosts: HostRuntimeState[];
   availableHarnesses: HarnessId[];
+  /** Full probe results (installed + missing) so the modal can distinguish installed vs uninstalled CLIs. */
+  harnesses?: HarnessProbeResult[];
+  /** Preferred default harness when installed. */
+  defaultHarness?: HarnessId;
   onCreateTeam(params: CreateTeamParams): Promise<void>;
   onCreateSession(params: CreateSessionParams): Promise<void>;
   onEditTemplate?(name: string): Promise<void>;
@@ -86,7 +91,6 @@ function expandUserPath(raw: string): string {
 export function NewTeamModal(props: NewTeamModalProps) {
   const app = useApp();
   const { columns } = useWindowSize();
-  const harnesses = props.availableHarnesses.length > 0 ? props.availableHarnesses : ["claude", "agy", "grok", "codex"];
   const teamsWithContext = (props.teams ?? []).filter((t) => Boolean(t.context?.trim()));
   const startChoices: TeamStartChoice[] = [
     { kind: "none" },
@@ -118,6 +122,42 @@ export function NewTeamModal(props: NewTeamModalProps) {
   const taskInputRef = useRef<InputRenderable | null>(null);
   const contextInputRef = useRef<InputRenderable | null>(null);
 
+  const selectedHost = hostAliases[hostIdx % Math.max(hostAliases.length, 1)] ?? "local";
+  const selectedHostState = props.hosts.find((h) => h.alias === selectedHost);
+  const isRemoteSoloHost = mode === "solo" && selectedHost !== "local";
+  const effectiveProbes: HarnessProbeResult[] | undefined = isRemoteSoloHost
+    ? selectedHostState?.harnesses
+    : props.harnesses && props.harnesses.length > 0
+      ? props.harnesses
+      : selectedHostState?.harnesses;
+  const hasProbeInfo = Array.isArray(effectiveProbes) && effectiveProbes.length > 0;
+  const probeById = new Map((effectiveProbes ?? []).map((p) => [p.id, p]));
+  const rawInstalled: HarnessId[] = hasProbeInfo
+    ? effectiveProbes!.filter((h) => h.available).map((h) => h.id)
+    : isRemoteSoloHost
+      ? []
+      : props.availableHarnesses;
+  const installedHarnesses: HarnessId[] =
+    props.defaultHarness && rawInstalled.includes(props.defaultHarness)
+      ? [props.defaultHarness, ...rawInstalled.filter((id) => id !== props.defaultHarness)]
+      : rawInstalled;
+  const installedSet = new Set<HarnessId>(installedHarnesses);
+  const missingHarnesses: HarnessId[] = hasProbeInfo
+    ? effectiveProbes!.filter((h) => !h.available).map((h) => h.id)
+    : [];
+  const harnesses: HarnessId[] =
+    installedHarnesses.length > 0 || missingHarnesses.length > 0
+      ? [...installedHarnesses, ...missingHarnesses]
+      : ["claude", "agy", "grok", "codex"];
+  const noInstalledHarnesses = installedHarnesses.length === 0;
+  const formatMissingCliErr = (id: HarnessId): string => {
+    const p = probeById.get(id);
+    const name = p?.name ?? id;
+    const hint = p?.installHint ?? `install "${p?.binary ?? id}" and add it to PATH`;
+    const hostSuffix = isRemoteSoloHost ? ` on host "${selectedHost}"` : "";
+    return `${name} isn’t installed${hostSuffix} — install with: ${hint}`;
+  };
+
   const getLiveTeamName = () =>
     teamNameInputRef.current && !teamNameInputRef.current.isDestroyed && teamNameInputRef.current.focused
       ? teamNameInputRef.current.value
@@ -138,13 +178,14 @@ export function NewTeamModal(props: NewTeamModalProps) {
   const selectedChoice = startChoices[sourceIdx % startChoices.length] ?? { kind: "none" as const };
   const selectedTemplate = selectedChoice.kind === "template" ? selectedChoice.template : null;
   const selectedHarness = harnesses[harnessIdx % harnesses.length] ?? "claude";
-  const selectedHost = hostAliases[hostIdx % Math.max(hostAliases.length, 1)] ?? "local";
   const selectedPerm = PERM_CYCLE[permIdx % PERM_CYCLE.length] ?? "auto";
 
   const hasTemplate = selectedTemplate !== null;
   // Team fields: name, [agents, agent kind], cooperation, directory, [task], context.
   const withAgents = Boolean(props.withAgents);
-  const agentKinds: Array<HarnessId | "mixed"> = harnesses.length > 1 ? [...harnesses, "mixed"] : [...harnesses];
+  const mixPool = installedHarnesses.length > 1 ? installedHarnesses : [];
+  const agentKinds: Array<HarnessId | "mixed"> =
+    mixPool.length > 1 ? [...harnesses, "mixed"] : [...harnesses];
   const selectedAgentKind = agentKinds[agentKindIdx % agentKinds.length] ?? "claude";
   const fieldShift = withAgents ? 2 : 0;
   const agentsFieldIdx = withAgents ? 1 : -1;
@@ -191,6 +232,10 @@ export function NewTeamModal(props: NewTeamModalProps) {
         setError(`Template "${selectedTemplate.name}" requires a task prompt.`);
         return;
       }
+      if (withAgents && agentCount > 0 && selectedAgentKind !== "mixed" && !installedSet.has(selectedAgentKind) && (hasProbeInfo || noInstalledHarnesses)) {
+        setError(formatMissingCliErr(selectedAgentKind));
+        return;
+      }
       submittingRef.current = true;
       setSubmitting(true);
       try {
@@ -205,7 +250,12 @@ export function NewTeamModal(props: NewTeamModalProps) {
           context: finalContext,
           cwd: effectiveCwd,
           slots: withAgents
-            ? buildNewTeamSlots(agentCount, selectedAgentKind, harnesses, selectedTemplate?.suggestedRoles ?? [])
+            ? buildNewTeamSlots(
+                agentCount,
+                selectedAgentKind,
+                mixPool.length > 0 ? mixPool : harnesses,
+                selectedTemplate?.suggestedRoles ?? [],
+              )
             : [],
         });
         props.onClose();
@@ -216,6 +266,10 @@ export function NewTeamModal(props: NewTeamModalProps) {
         setSubmitting(false);
       }
     } else {
+      if (!installedSet.has(selectedHarness) && (hasProbeInfo || noInstalledHarnesses)) {
+        setError(formatMissingCliErr(selectedHarness));
+        return;
+      }
       submittingRef.current = true;
       setSubmitting(true);
       try {
@@ -417,8 +471,16 @@ export function NewTeamModal(props: NewTeamModalProps) {
         if (key.name === "left") setHarnessIdx((i) => (i - 1 + harnesses.length) % harnesses.length);
         if (key.name === "right" || key.name === "space") setHarnessIdx((i) => (i + 1) % harnesses.length);
       } else if (focusedField === 1) {
-        if (key.name === "left") setHostIdx((i) => (i - 1 + Math.max(hostAliases.length, 1)) % Math.max(hostAliases.length, 1));
-        if (key.name === "right" || key.name === "space") setHostIdx((i) => (i + 1) % Math.max(hostAliases.length, 1));
+        if (key.name === "left") {
+          setHostIdx((i) => (i - 1 + Math.max(hostAliases.length, 1)) % Math.max(hostAliases.length, 1));
+          setHarnessIdx(0);
+          setError(null);
+        }
+        if (key.name === "right" || key.name === "space") {
+          setHostIdx((i) => (i + 1) % Math.max(hostAliases.length, 1));
+          setHarnessIdx(0);
+          setError(null);
+        }
       } else if (focusedField === 2) {
         if (key.name === "left") setPermIdx((i) => (i - 1 + PERM_CYCLE.length) % PERM_CYCLE.length);
         if (key.name === "right" || key.name === "space") setPermIdx((i) => (i + 1) % PERM_CYCLE.length);
@@ -523,11 +585,32 @@ export function NewTeamModal(props: NewTeamModalProps) {
               </FieldRow>
               <FieldRow focused={focusedField === agentKindFieldIdx} label="Agent kind" labelWidth={labelW}>
                 <CycleValue
-                  value={selectedAgentKind === "mixed" ? `mixed (${harnesses.join(", ")})` : selectedAgentKind}
+                  value={
+                    selectedAgentKind === "mixed"
+                      ? `mixed (${mixPool.join(", ")})`
+                      : selectedAgentKind
+                  }
+                  note={
+                    selectedAgentKind === "mixed"
+                      ? "(installed)"
+                      : installedSet.has(selectedAgentKind)
+                        ? "(installed)"
+                        : "(not installed)"
+                  }
                   focused={focusedField === agentKindFieldIdx}
                   width={valueW}
                 />
               </FieldRow>
+              {noInstalledHarnesses ? (
+                <box marginBottom={1} flexShrink={0}>
+                  <text fg={T.warn}>
+                    {truncateToWidth(
+                      "No coding CLIs detected on PATH — install claude, codex, agy, or grok first.",
+                      innerW,
+                    )}
+                  </text>
+                </box>
+              ) : null}
             </>
           ) : null}
           <FieldRow focused={focusedField === coopFieldIdx} label="Cooperation" labelWidth={labelW}>
@@ -603,8 +686,25 @@ export function NewTeamModal(props: NewTeamModalProps) {
       ) : (
         <box flexDirection="column" flexShrink={0}>
           <FieldRow focused={focusedField === 0} label="Harness" labelWidth={labelW}>
-            <CycleValue value={selectedHarness} focused={focusedField === 0} width={valueW} />
+            <CycleValue
+              value={selectedHarness}
+              note={installedSet.has(selectedHarness) ? "(installed)" : "(not installed)"}
+              focused={focusedField === 0}
+              width={valueW}
+            />
           </FieldRow>
+          {noInstalledHarnesses ? (
+            <box marginBottom={1} flexShrink={0}>
+              <text fg={T.warn}>
+                {truncateToWidth(
+                  isRemoteSoloHost
+                    ? `No coding CLIs detected on host "${selectedHost}" — install claude, codex, agy, or grok there first.`
+                    : "No coding CLIs detected on PATH — install claude, codex, agy, or grok first.",
+                  innerW,
+                )}
+              </text>
+            </box>
+          ) : null}
           <FieldRow focused={focusedField === 1} label="Host" labelWidth={labelW}>
             <CycleValue value={selectedHost} focused={focusedField === 1} width={valueW} />
           </FieldRow>

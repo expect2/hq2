@@ -262,8 +262,8 @@ export class AgyHarnessAdapter implements HarnessAdapter {
     private readonly listConversations?: () => Promise<string>,
   ) {}
 
-  probe(): Promise<HarnessProbeResult> {
-    return probeBinary({ id: this.id, name: this.name, binary: this.binary });
+  probe(options?: { force?: boolean }): Promise<HarnessProbeResult> {
+    return probeBinary({ id: this.id, name: this.name, binary: this.binary, force: options?.force });
   }
 
   buildStartCommand(ctx: HarnessBuildContext): BuiltHarnessCommand {

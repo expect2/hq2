@@ -9,7 +9,8 @@ export type SessionRuntimeStatus =
   | "quota_limited"
   | "completed"
   | "stopped"
-  | "crashed";
+  | "crashed"
+  | "error";
 
 export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
 export const EFFORT_LEVELS: readonly EffortLevel[] = [
@@ -532,6 +533,7 @@ export interface HarnessProbeResult {
   available: boolean;
   binary: string;
   version?: string;
+  installHint?: string;
   source: "builtin" | "plugin";
   pluginId?: string;
 }
@@ -631,6 +633,8 @@ export interface AssistantBugReportRequest {
 
 export interface AssistantStateSnapshot {
   config: AssistantConfig;
+  /** High-level assistant lifecycle state: unconfigured (no harness yet), disabled (explicitly off), or ready. */
+  state?: "unconfigured" | "disabled" | "ready";
   session?: AgentSession;
   sourceRepoPath?: string;
   bugReportRepo: string;
@@ -993,6 +997,10 @@ export interface MessageDeliveryStatus {
   steeredSessionIds: string[];
   queuedSessionIds: string[];
   rejectedSessionIds?: string[];
+  /** True when the message is held in unassignedRoleQueue because no eligible point person could receive it. */
+  held?: boolean;
+  /** Human-readable reason when a role message is held/undelivered (e.g. all teammates unavailable/crashed). */
+  undeliveredReason?: string;
 }
 
 export interface SendInputResult {
@@ -1069,6 +1077,8 @@ export interface Hq2DaemonState {
   deferredQuotaContext?: Record<string, DeferredQuotaContext>;
   /** Pending human decisions for dirty or unmerged ephemeral worktree cleanups. */
   pendingWorkCleanups?: PendingWorkCleanupRequest[];
+  /** Role-addressed messages currently held because no eligible agent was available to receive them. */
+  heldRoleMessages?: HeldRoleMessage[];
   /** Durable teleport move records keyed by sessionId for crash-safe owner/generation reconciliation. */
   teleportMoves?: Record<string, TeleportMoveRecord>;
   /** Durable per-session delivered outbox & Board message IDs (capped to 500 per session) for cross-host dedupe. */
@@ -1134,6 +1144,8 @@ export interface DaemonSnapshot {
   pendingNotificationAuthRequests?: PendingNotificationAuthRequest[];
   /** Pending human decisions for dirty or unmerged ephemeral worktree cleanups. */
   pendingWorkCleanups?: PendingWorkCleanupRequest[];
+  /** Role-addressed messages currently held because no eligible agent was available to receive them. */
+  heldRoleMessages?: HeldRoleMessage[];
   pluginViews: PluginViewRegistration[];
   plugins: InstalledPluginStatus[];
   /** Additive redesign workspace state (groups, point person, layouts; bulk local messages fetched via RPC). */

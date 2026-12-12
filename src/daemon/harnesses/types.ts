@@ -210,7 +210,7 @@ export interface HarnessAdapter {
   readonly source: "builtin" | "plugin";
   readonly pluginId?: string;
 
-  probe(): Promise<HarnessProbeResult>;
+  probe(options?: { force?: boolean }): Promise<HarnessProbeResult>;
   buildStartCommand(ctx: HarnessBuildContext): BuiltHarnessCommand;
   buildResumeCommand(ctx: HarnessResumeContext): BuiltHarnessCommand;
   buildImportCommand(ctx: HarnessImportContext): BuiltHarnessCommand;

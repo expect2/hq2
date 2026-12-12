@@ -265,7 +265,10 @@ function agentsHints(ctx: FooterHintContext, a: FooterAgentsContext): KeyHint[] 
     return out;
   }
   if (a.selected === "agent") {
-    const stopped = a.sessionStatus === "stopped" || a.sessionStatus === "crashed";
+    const stopped =
+      a.sessionStatus === "stopped" ||
+      a.sessionStatus === "crashed" ||
+      a.sessionStatus === "error";
     const out: KeyHint[] = [h("→", "message", 9), h("enter", "full view", 8)];
     if (stopped) out.push(h("r", "resume", 7));
     out.push(h("t", "tmux", 6), h("n", "new", 5));

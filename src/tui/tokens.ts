@@ -98,6 +98,8 @@ export function statusGlyph(
       return { glyph: QUOTA_GLYPH, color: T.warn, label: "quota limited" };
     case "crashed":
       return { glyph: "✕", color: T.danger, label: "crashed" };
+    case "error":
+      return { glyph: "✕", color: T.danger, label: "error" };
     case "stopped":
     default:
       return { glyph: "·", color: T.muted, label: "stopped" };
@@ -150,6 +152,7 @@ export function statusSortRank(status: SessionRuntimeStatus): number {
     case "quota_limited":
       return 3;
     case "crashed":
+    case "error":
       return 4;
     case "stopped":
     default:

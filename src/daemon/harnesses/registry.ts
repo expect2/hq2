@@ -3,7 +3,40 @@ import { AgyHarnessAdapter } from "./agy.js";
 import { ClaudeHarnessAdapter } from "./claude.js";
 import { CodexHarnessAdapter } from "./codex.js";
 import { GrokHarnessAdapter } from "./grok.js";
+import {
+  BUILTIN_HARNESS_INSTALL_HINTS,
+  clearHarnessProbeCache,
+  formatMissingHarnessError,
+  getHarnessInstallHint,
+  resolveHarnessBinary,
+} from "./probe.js";
 import type { HarnessAdapter } from "./types.js";
+
+export {
+  BUILTIN_HARNESS_INSTALL_HINTS,
+  clearHarnessProbeCache,
+  formatMissingHarnessError,
+  getHarnessInstallHint,
+  resolveHarnessBinary,
+};
+
+export function detectInstalledHarnesses(
+  registry: HarnessRegistry,
+  pathEnv: string | undefined = process.env.PATH,
+): HarnessProbeResult[] {
+  return registry.list().map((adapter) => {
+    const resolved = resolveHarnessBinary(adapter.binary, pathEnv);
+    return {
+      id: adapter.id,
+      name: adapter.name,
+      available: Boolean(resolved),
+      binary: adapter.binary,
+      installHint: getHarnessInstallHint(adapter.id, adapter.binary),
+      source: adapter.source,
+      pluginId: adapter.pluginId,
+    };
+  });
+}
 
 export class HarnessRegistry {
   private readonly adapters = new Map<HarnessId, HarnessAdapter>();
@@ -45,7 +78,17 @@ export class HarnessRegistry {
     return [...this.adapters.values()];
   }
 
-  async probeAll(): Promise<HarnessProbeResult[]> {
-    return Promise.all(this.list().map((adapter) => adapter.probe()));
+  resolveBinary(id: HarnessId, pathEnv: string | undefined = process.env.PATH): string | null {
+    const adapter = this.adapters.get(id);
+    if (!adapter) return null;
+    return resolveHarnessBinary(adapter.binary, pathEnv);
+  }
+
+  async probeAll(options?: { force?: boolean }): Promise<HarnessProbeResult[]> {
+    const results = await Promise.all(this.list().map((adapter) => adapter.probe(options)));
+    return results.map((res) => ({
+      ...res,
+      installHint: res.installHint ?? getHarnessInstallHint(res.id, res.binary),
+    }));
   }
 }

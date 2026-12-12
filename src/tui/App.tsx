@@ -153,6 +153,7 @@ const TOAST_TOP_OFFSET = 3;
 
 export interface Hq2TuiBackend {
   getSnapshot(): Promise<DaemonSnapshot>;
+  refreshHarnesses?(): Promise<import("../shared/protocol.js").HarnessProbeResult[]>;
   subscribe(listener: (event: DaemonEvent) => void): () => void;
   capturePane(sessionId: string, lines?: number): Promise<string>;
   getTranscript?(sessionId: string, maxItems?: number): Promise<SessionTranscriptSnapshot>;
@@ -4902,7 +4903,8 @@ export function Hq2App(props: Hq2AppProps) {
       if (
         key.sequence === "R" &&
         (activeConvReaderSession.status === "stopped" ||
-          activeConvReaderSession.status === "crashed")
+          activeConvReaderSession.status === "crashed" ||
+          activeConvReaderSession.status === "error")
       ) {
         updateConvCountPrefix("");
         void props.backend.startSession(activeConvReaderSession.id).catch(() => {});
@@ -5835,7 +5837,7 @@ export function Hq2App(props: Hq2AppProps) {
       {activeTab === "agents" && sessionViewProps ? (
         <SessionView {...sessionViewProps} />
       ) : activeTab === "agents" && showAgentsWelcome ? (
-        <WelcomePane columns={columns} rows={rows} />
+        <WelcomePane columns={columns} rows={rows} harnesses={snapshot.harnesses} />
       ) : activeTab === "agents" ? (
         <box flexDirection="row" flexGrow={1} height={agentsBodyRows} backgroundColor={T.paper}>
           {/* Left Pane: Teams & Agents (narrow terminals: only while the list has focus) */}

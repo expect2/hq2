@@ -222,6 +222,7 @@ export interface SettingsModalProps {
   plugins: InstalledPluginStatus[];
   hosts: HostRuntimeState[];
   onUpdateConfig(params: UpdateHq2ConfigParams): Promise<void>;
+  onRefreshHarnesses?(): Promise<HarnessProbeResult[] | void>;
   loadBoardStatus(): Promise<BoardAuthStatus>;
   onRunVercelLogin(): Promise<void>;
   onConfigureBoard(params: ConfigureBoardParams): Promise<BoardAuthStatus>;
@@ -451,8 +452,33 @@ export function SettingsModal(props: SettingsModalProps) {
   const [assistantField, setAssistantField] = useState(0);
   const assistantFieldRef = useRef(0);
   const [saving, setSaving] = useState(false);
+  const [refreshingHarnesses, setRefreshingHarnesses] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const refreshDetectedHarnesses = () => {
+    if (!props.onRefreshHarnesses || refreshingHarnesses) return;
+    setRefreshingHarnesses(true);
+    setError(null);
+    setStatusMsg("Scanning PATH for coding CLIs…");
+    void props
+      .onRefreshHarnesses()
+      .then((res) => {
+        const list = Array.isArray(res) ? res : props.harnesses;
+        const count = list.filter((h) => h.available).length;
+        setStatusMsg(
+          count > 0
+            ? `Refreshed CLIs (${count} installed: ${list.filter((h) => h.available).map((h) => h.id).join(", ")})`
+            : "Refreshed CLIs — none detected on PATH yet.",
+        );
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        setRefreshingHarnesses(false);
+      });
+  };
 
   const ASSISTANT_FIELD_COUNT = 9;
   const activeSection = sections[sectionIdx]?.id ?? "assistant";
@@ -1989,6 +2015,24 @@ export function SettingsModal(props: SettingsModalProps) {
       saveAssistantSettings();
       return;
     }
+    if (key.ctrl && key.name === "r") {
+      key.preventDefault();
+      refreshDetectedHarnesses();
+      return;
+    }
+    if (
+      !key.ctrl &&
+      !key.meta &&
+      key.sequence === "r" &&
+      assistantFieldRef.current !== 1 &&
+      assistantFieldRef.current !== 4 &&
+      assistantFieldRef.current !== 5 &&
+      assistantFieldRef.current !== 8
+    ) {
+      key.preventDefault();
+      refreshDetectedHarnesses();
+      return;
+    }
     if (key.ctrl && key.name === "v") {
       key.preventDefault();
       const clip = app.pasteText();
@@ -2276,6 +2320,14 @@ export function SettingsModal(props: SettingsModalProps) {
               <box marginTop={1} flexDirection="column" flexShrink={0}>
                 <Note
                   width={contentW}
+                  text={
+                    installedHarnesses.length > 0
+                      ? `Detected CLIs: ${installedHarnesses.map((h) => h.id).join(", ")} (Ctrl+R to rescan PATH).`
+                      : "No coding CLIs detected on PATH (supported: claude, codex, agy, grok). Press Ctrl+R to rescan."
+                  }
+                />
+                <Note
+                  width={contentW}
                   text="Board replies, posts, messages and artifacts by Antigravity & Grok. Everything else still asks."
                 />
                 <Note width={contentW} text="Leave Custom Callsigns blank to use the built-in 73-name pool." />
@@ -2287,12 +2339,15 @@ export function SettingsModal(props: SettingsModalProps) {
               <box flexGrow={1} />
               <DialogFooter
                 width={contentW}
-                busy={saving}
-                busyLabel="Saving…"
+                busy={saving || refreshingHarnesses}
+                busyLabel={refreshingHarnesses ? "Scanning CLIs…" : "Saving…"}
                 hints={[
                   { key: "↑↓", label: "field", priority: 3 },
                   { key: "←→", label: "cycle", priority: 2 },
                   { key: "↵", label: "save", priority: 4 },
+                  ...(props.onRefreshHarnesses
+                    ? [{ key: "Ctrl+R", label: "refresh CLIs", priority: 2 }]
+                    : []),
                   { key: "Ctrl+S", label: "save", priority: 0 },
                   { key: "esc", label: "sections", priority: 1 },
                 ]}

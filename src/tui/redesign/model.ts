@@ -371,6 +371,8 @@ export type ActivityItemKind =
   | "assistant_request"
   | "notify_auth"
   | "work_cleanup"
+  | "session_error"
+  | "undelivered_message"
   | "review"
   | "mention"
   /** A thread with unread replies that are for the human. */
@@ -774,6 +776,67 @@ export function buildActivityItems(options: {
     });
   }
 
+  // 3b. Actionable session start / missing-CLI error items (N2)
+  for (const session of sessionsWithAssistant(snapshot.sessions, snapshot.assistant?.session)) {
+    if (session.status !== "error") continue;
+    const team = session.teamId ? teamsById.get(session.teamId) : undefined;
+    const target: WorkspaceNavTarget =
+      session.kind === "assistant"
+        ? { kind: "assistant" }
+        : team
+          ? { kind: "team", teamId: team.id }
+          : { kind: "standalone", sessionId: session.id };
+    const placeLabel = team ? `#${team.name}` : session.kind === "assistant" ? "hq2" : session.name;
+    const detail =
+      session.statusDetail?.trim() ||
+      `${session.harness} isn’t installed — install the CLI and start ${session.name} again.`;
+    awaiting.push({
+      id: `session-error:${session.id}`,
+      group: "awaiting",
+      kind: "session_error",
+      title: `${session.name} failed to start (${session.harness})`,
+      detail,
+      requestText: detail,
+      authorLabel: session.name,
+      placeLabel,
+      createdAt: session.lastActivityAt,
+      unread: true,
+      target,
+      sessionId: session.id,
+    });
+  }
+
+  // 3c. Undelivered role-addressed messages when no agent is available in a conversation (N3b)
+  for (const held of snapshot.heldRoleMessages ?? []) {
+    const convId = held.conversationId;
+    const team = convId.startsWith("team:")
+      ? teamsById.get(convId.slice("team:".length))
+      : undefined;
+    const group = convId.startsWith("group:")
+      ? ws.groups.find((g) => g.id === convId.slice("group:".length))
+      : undefined;
+    const target: WorkspaceNavTarget = team
+      ? { kind: "team", teamId: team.id }
+      : group
+        ? { kind: "group", groupId: group.id }
+        : { kind: "assistant" };
+    const placeLabel = team ? `#${team.name}` : group ? `#${group.name}` : held.channel;
+    awaiting.push({
+      id: `undelivered:${held.sourceMessageId}`,
+      group: "awaiting",
+      kind: "undelivered_message",
+      title: `Undelivered in ${placeLabel} — no available agent`,
+      detail: held.summary || held.text,
+      requestText: held.text,
+      authorLabel: held.author || "you",
+      placeLabel,
+      createdAt: held.createdAt,
+      unread: true,
+      target,
+      threadId: held.threadId,
+    });
+  }
+
   // 4. Open Board decisions/questions and mentions/review requests
   const vercelUser = snapshot.boardAuth?.vercelUser?.toLowerCase();
   const vercelUserId = snapshot.boardAuth?.vercelUserId?.trim();
@@ -1115,11 +1178,16 @@ export function formatDeliveryStatusToast(
         steeredSessionIds?: readonly string[];
         queuedSessionIds?: readonly string[];
         rejectedSessionIds?: readonly string[];
+        held?: boolean;
+        undeliveredReason?: string;
       }
     | undefined,
   sessions: readonly AgentSession[],
 ): string | null {
   if (!delivery) return null;
+  if (delivery.held || delivery.undeliveredReason) {
+    return delivery.undeliveredReason ?? "Undelivered — no available agent; message saved";
+  }
   const nameFor = (id: string) => sessions.find((s) => s.id === id)?.name ?? id;
   const steered = (delivery.steeredSessionIds ?? []).map(nameFor);
   const queued = (delivery.queuedSessionIds ?? []).map(nameFor);

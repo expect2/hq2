@@ -17,6 +17,17 @@ export const LINUX_SYSTEMD_UNIT_NAME = "hq2d.service";
 export const HQ2_DAEMON_COMMAND_RE =
   /^(?:[^\s]*\/)?hq2d(?:\s|$)|^(?:[^\s]*\/)?(?:bun|node)\s+(?:run\s+)?(?:[^\s]*\/)?hq2d\.mjs(?:\s|$)|^(?:[^\s]*\/)?hq2d\.mjs(?:\s|$)|^(?:(?:[^\s]*\/)?(?:bun|node)\s+(?:run\s+)?)?(?:[^\s]*\/)?hq2(?:\.mjs)?\s+daemon(?:\s|$)|^(?:[^\s]*\/)?(?:bun|node)\s+(?:run\s+)?(?:[^\s]*\/)?src\/daemon\/entry\.ts(?:\s|$)/;
 
+/**
+ * Single authoritative classifier confirming whether a `ps -o command=` line
+ * belongs to an `hq2d` supervisor process (rejects log tailers, editors, unrelated
+ * `entry.ts`, and `dist/cli.mjs daemon`).
+ */
+export function isHq2DaemonCommand(cmdLine: string): boolean {
+  const trimmed = cmdLine.trim();
+  if (!trimmed) return false;
+  return HQ2_DAEMON_COMMAND_RE.test(trimmed);
+}
+
 export type BootExecFile = (
   file: string,
   args: string[],
@@ -253,7 +264,7 @@ export async function detectVerifiedRunningDaemon(options: {
       tryUnlinkStalePid(paths.pidPath);
       return { pid: null, alive: false };
     }
-    if (HQ2_DAEMON_COMMAND_RE.test(cmd)) {
+    if (isHq2DaemonCommand(cmd)) {
       return { pid: pidInfo.pid, alive: true };
     }
     // Live PID belongs to an unrelated recycled process -> treat hq2d.pid as stale

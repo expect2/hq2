@@ -1,5 +1,5 @@
 import { findSessionTarget } from "../shared/session-target.js";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
@@ -11,7 +11,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createServer, type Server, type Socket } from "node:net";
+import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,7 +26,13 @@ import {
 } from "../shared/analytics.js";
 import { allocateCallsign, sanitizeAgentName, sanitizeSlug } from "../shared/callsigns.js";
 import { appendLog, getDaemonLogPath, getTuiLogPath, readRecentLogLines } from "../shared/logger.js";
-import { getEffectiveHomeDir, getHq2Paths, isPreviewHq2Home } from "../shared/paths.js";
+import {
+  buildUserPathEnv,
+  ensureStandardUserPath,
+  getEffectiveHomeDir,
+  getHq2Paths,
+  isPreviewHq2Home,
+} from "../shared/paths.js";
 import type {
   AgentBroadcastParams,
   AgentBroadcastResult,
@@ -42,6 +48,7 @@ import type {
   AssistantBugReportRequest,
   AssistantCodeEditGrant,
   AssistantCodeEditRequest,
+  AssistantConfig,
   AssistantStateSnapshot,
   BoardAuthStatus,
   BoardMessage,
@@ -115,7 +122,7 @@ import type {
   WorkStatus,
   WorkStopParams,
 } from "../shared/protocol.js";
-import { NdjsonRpcPeer } from "../shared/rpc-stdio.js";
+import { HQ2_DAEMON_HANDSHAKE_PREFIX, NdjsonRpcPeer } from "../shared/rpc-stdio.js";
 import {
   DEFAULT_AGENT_SYSTEM_PROMPT_BODY,
   loadAllSystemPrompts,
@@ -234,10 +241,16 @@ import {
   type ResolvedPointPerson,
   type SavedPaneSlot,
 } from "../shared/workspace.js";
+import { isHq2DaemonCommand } from "./boot.js";
 import { loadHq2Config, readGlobalConfigStrict, readJsonFile, saveGlobalHq2Config, writeJsonAtomic } from "./config.js";
 import { readClaudeLiveSessionStates } from "./harnesses/claude.js";
 import { ensureGlobalHarnessHooks, mergeAgyHooksFile } from "./harnesses/hooks-install.js";
-import { HarnessRegistry } from "./harnesses/registry.js";
+import {
+  BUILTIN_HARNESS_INSTALL_HINTS,
+  formatMissingHarnessError,
+  HarnessRegistry,
+  resolveHarnessBinary,
+} from "./harnesses/registry.js";
 import type { BuiltHarnessCommand, BuiltProtocolCommand } from "./harnesses/types.js";
 import {
   applyHookEventToSession,
@@ -340,6 +353,105 @@ export interface Hq2DaemonOptions {
   macosNotify?: MacosNotifyFn;
   /** Optional injected Living Pages authority store (defaults to `<hq2Home>/pages`). */
   pageStore?: PageAuthorityStore;
+  /** Interval for periodic live re-detection of installed coding CLIs (ms; default 5 min). */
+  harnessRefreshIntervalMs?: number;
+  /** Optional injectable PID ownership verifier (for testing stale/unrelated PID handling). */
+  isPidHq2Daemon?: (pid: number) => boolean;
+  /** Optional injectable tri-state PID classifier (for testing failed-ps / EPERM handling). */
+  classifyPid?: (pid: number) => PidDaemonClassification;
+  /** Optional injectable PID file probe (for testing EPERM/stale PID handling). */
+  inspectExistingPid?: (pidPath: string) => {
+    pid: number | null;
+    alive: boolean;
+    sandboxBlocked: boolean;
+  };
+  /** Max time (ms) to wait for an incumbent hq2d to exit on `--replace` (default 3000ms). */
+  replaceExitTimeoutMs?: number;
+}
+
+export type PidDaemonClassification = "hq2d" | "not_hq2d" | "dead" | "unknown";
+
+/**
+ * Classifies whether a PID belongs to a running `hq2d` process using the single
+ * strict `HQ2_DAEMON_COMMAND_RE` (`isHq2DaemonCommand`) classifier from `boot.ts`.
+ *
+ * Conservative on `ps` failures (sandbox, EPERM, timeout, missing binary, or non-zero exit
+ * while the PID is still alive/EPERM): returns `"unknown"` instead of `"not_hq2d"`, so
+ * callers NEVER unlink a live `hq2d.pid` and NEVER send `SIGTERM` to an unverified PID.
+ */
+export function classifyPidAsHq2Daemon(
+  pid: number,
+  options?: {
+    readCommandLine?: (pid: number) => string | null;
+    execPs?: (pid: number) => { status: number | null; stdout?: string; stderr?: string; error?: Error };
+    probePidAlive?: (pid: number) => "alive" | "dead" | "eperm";
+  },
+): PidDaemonClassification {
+  if (!Number.isInteger(pid) || pid <= 0) return "not_hq2d";
+
+  if (options?.readCommandLine) {
+    const cmdLine = options.readCommandLine(pid);
+    if (cmdLine === null) return "unknown";
+    const trimmed = cmdLine.trim();
+    if (!trimmed) return "dead";
+    return isHq2DaemonCommand(trimmed) ? "hq2d" : "not_hq2d";
+  }
+
+  if (process.platform === "win32" && !options?.execPs) {
+    return "unknown";
+  }
+
+  let res: { status: number | null; stdout?: string; stderr?: string; error?: Error };
+  try {
+    res = options?.execPs
+      ? options.execPs(pid)
+      : spawnSync("ps", ["-p", String(pid), "-o", "command="], {
+          encoding: "utf8",
+          timeout: 1_500,
+        });
+  } catch {
+    return "unknown";
+  }
+
+  if (res.error) {
+    return "unknown";
+  }
+
+  if (res.status === 0) {
+    const cmd = typeof res.stdout === "string" ? res.stdout.trim() : "";
+    if (!cmd) return "dead";
+    return isHq2DaemonCommand(cmd) ? "hq2d" : "not_hq2d";
+  }
+
+  // Non-zero exit from `ps`: distinguish genuinely exited PID (`ESRCH` -> `"dead"`)
+  // from a live/EPERM PID that `ps` failed to inspect (sandbox, permissions -> `"unknown"`).
+  const aliveCheck = options?.probePidAlive
+    ? options.probePidAlive(pid)
+    : (() => {
+        try {
+          process.kill(pid, 0);
+          return "alive" as const;
+        } catch (err) {
+          return (err as NodeJS.ErrnoException).code === "EPERM"
+            ? ("eperm" as const)
+            : ("dead" as const);
+        }
+      })();
+  return aliveCheck === "dead" ? "dead" : "unknown";
+}
+
+/**
+ * Positively verifies that `pid` is actually a running `hq2d` process using the
+ * unified strict `HQ2_DAEMON_COMMAND_RE` classifier. Returns `true` ONLY when positively
+ * confirmed (returns `false` on unrelated processes, dead PIDs, or failed `ps`).
+ */
+export function isPidHq2Daemon(
+  pid: number,
+  readCommandLine?: (pid: number) => string | null,
+): boolean {
+  return (
+    classifyPidAsHq2Daemon(pid, readCommandLine ? { readCommandLine } : undefined) === "hq2d"
+  );
 }
 
 /**
@@ -381,6 +493,16 @@ export class Hq2Daemon {
   private readonly preferenceIde2Bin?: string;
   private readonly watchdogIntervalMs: number;
   private readonly wakeupFlushDelayMs: number;
+  private readonly harnessRefreshIntervalMs: number;
+  private readonly hasCustomProtocolSpawner: boolean;
+  private readonly checkPidIsHq2Daemon: (pid: number) => boolean;
+  private readonly classifyExistingPid: (pid: number) => PidDaemonClassification;
+  private readonly inspectPidOverride?: (pidPath: string) => {
+    pid: number | null;
+    alive: boolean;
+    sandboxBlocked: boolean;
+  };
+  private readonly replaceExitTimeoutMs: number;
   private readonly enableBoardPolling: boolean;
   private readonly enablePlugins: boolean;
   private readonly installGlobalHooks: boolean;
@@ -495,6 +617,9 @@ export class Hq2Daemon {
   private cachedProbes: HarnessProbeResult[] = [];
   private cachedBoardAuth?: BoardAuthStatus;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private harnessRefreshTimer: ReturnType<typeof setInterval> | null = null;
+  private harnessRefreshInFlight: Promise<HarnessProbeResult[]> | null = null;
+  private readonly linkedSkillHarnessDirs = new Set<string>();
   private readonly inFlightFirstDraftNotices = new Set<string>();
   private started = false;
   private shuttingDown = false;
@@ -540,6 +665,16 @@ export class Hq2Daemon {
     }
     this.watchdogIntervalMs = options?.watchdogIntervalMs ?? 2_000;
     this.wakeupFlushDelayMs = options?.wakeupFlushDelayMs ?? WAKEUP_FLUSH_DELAY_MS;
+    this.harnessRefreshIntervalMs = options?.harnessRefreshIntervalMs ?? 300_000;
+    this.hasCustomProtocolSpawner = Boolean(options?.spawnProtocolProcess);
+    this.checkPidIsHq2Daemon = options?.isPidHq2Daemon ?? isPidHq2Daemon;
+    this.classifyExistingPid =
+      options?.classifyPid ??
+      (options?.isPidHq2Daemon
+        ? (pid) => (options.isPidHq2Daemon!(pid) ? "hq2d" : "not_hq2d")
+        : (pid) => classifyPidAsHq2Daemon(pid));
+    this.inspectPidOverride = options?.inspectExistingPid;
+    this.replaceExitTimeoutMs = options?.replaceExitTimeoutMs ?? 3_000;
     this.enableBoardPolling = options?.enableBoardPolling ?? true;
     this.enablePlugins = options?.enablePlugins ?? true;
     this.previewMode = isPreviewHq2Home(this.hq2Home);
@@ -1069,6 +1204,14 @@ export class Hq2Daemon {
           }
           let built: BuiltProtocolCommand;
           try {
+            if (!this.hasCustomProtocolSpawner) {
+              const missingMsg = this.getMissingHarnessBinaryError(session.harness);
+              if (missingMsg) {
+                const err = new Error(missingMsg) as Error & { code?: string };
+                err.code = "HQ2_MISSING_HARNESS_BINARY";
+                throw err;
+              }
+            }
             built = adapter.buildProtocolCommand({
               session,
               prompt,
@@ -1171,12 +1314,21 @@ export class Hq2Daemon {
           if (s.kind === "assistant" || s.kind === "work") {
             this.broadcastSnapshot();
           }
-          if (s.kind !== "assistant" && s.kind !== "work" && (status === "crashed" || status === "completed")) {
+          if (
+            s.kind !== "assistant" &&
+            s.kind !== "work" &&
+            (status === "crashed" || status === "error" || status === "completed")
+          ) {
             void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
           }
-          if (status === "crashed") {
+          if (status === "crashed" || status === "error") {
             void this.pageAskBridge
-              .onSessionUnavailable(sessionId, `Agent session "${s.name}" crashed.`)
+              .onSessionUnavailable(
+                sessionId,
+                status === "error"
+                  ? detail || `Agent session "${s.name}" failed to start.`
+                  : `Agent session "${s.name}" crashed.`,
+              )
               .catch(() => {});
           } else if (status === "completed" && s.runtimeMode !== "protocol") {
             // For protocol sessions, let `onTurnCompleted` settle `onSessionTurnEnded` + flush
@@ -2445,38 +2597,210 @@ export class Hq2Daemon {
     return getHq2Paths(this.hq2Home).socketPath;
   }
 
-  async start(options?: { listenSocket?: boolean }): Promise<void> {
+  private async probeExistingSocket(
+    socketPath: string,
+    timeoutMs = 600,
+  ): Promise<{ healthy: boolean; pid: number | null; sandboxBlocked: boolean }> {
+    if (!existsSync(socketPath)) {
+      return { healthy: false, pid: null, sandboxBlocked: false };
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      let buffer = "";
+      const finish = (result: { healthy: boolean; pid: number | null; sandboxBlocked: boolean }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          sock.destroy();
+        } catch {
+          // ignore
+        }
+        resolve(result);
+      };
+      const sock = createConnection(socketPath);
+      const timer = setTimeout(() => {
+        finish({ healthy: false, pid: null, sandboxBlocked: false });
+      }, timeoutMs);
+      timer.unref?.();
+      sock.once("error", (err) => {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "EPERM" || code === "EACCES") {
+          finish({ healthy: true, pid: null, sandboxBlocked: true });
+          return;
+        }
+        finish({ healthy: false, pid: null, sandboxBlocked: false });
+      });
+      sock.on("data", (chunk: Buffer | string) => {
+        buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        const nl = buffer.indexOf("\n");
+        if (nl === -1) return;
+        const line = buffer.slice(0, nl).trim();
+        const jsonPart = line.startsWith(HQ2_DAEMON_HANDSHAKE_PREFIX)
+          ? line.slice(HQ2_DAEMON_HANDSHAKE_PREFIX.length)
+          : line;
+        try {
+          const msg = JSON.parse(jsonPart) as { pid?: number; meta?: { pid?: number } };
+          const pid =
+            typeof msg.pid === "number"
+              ? msg.pid
+              : typeof msg.meta?.pid === "number"
+                ? msg.meta.pid
+                : null;
+          finish({ healthy: true, pid, sandboxBlocked: false });
+          return;
+        } catch {
+          // ignore
+        }
+        finish({ healthy: true, pid: null, sandboxBlocked: false });
+      });
+    });
+  }
+
+  private readExistingPidStatus(pidPath: string): {
+    pid: number | null;
+    alive: boolean;
+    sandboxBlocked: boolean;
+  } {
+    if (this.inspectPidOverride) {
+      return this.inspectPidOverride(pidPath);
+    }
+    if (!existsSync(pidPath)) {
+      return { pid: null, alive: false, sandboxBlocked: false };
+    }
+    try {
+      const parsedPid = Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10);
+      if (!Number.isFinite(parsedPid) || parsedPid <= 0 || parsedPid === process.pid) {
+        return { pid: null, alive: false, sandboxBlocked: false };
+      }
+      try {
+        process.kill(parsedPid, 0);
+        return { pid: parsedPid, alive: true, sandboxBlocked: false };
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EPERM") {
+          return { pid: parsedPid, alive: true, sandboxBlocked: true };
+        }
+        return { pid: parsedPid, alive: false, sandboxBlocked: false };
+      }
+    } catch {
+      return { pid: null, alive: false, sandboxBlocked: false };
+    }
+  }
+
+  private async terminateAndConfirmIncumbentExit(pid: number): Promise<void> {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ESRCH") {
+        return;
+      }
+      throw new Error(
+        `Unable to signal incumbent hq2d (pid ${pid}: ${code ?? "error"}); incumbent remains in control (hq2d.pid and hq2d.sock preserved).`,
+      );
+    }
+
+    const deadline = Date.now() + this.replaceExitTimeoutMs;
+    let exited = false;
+    while (true) {
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+          exited = true;
+        }
+        break;
+      }
+      if (Date.now() >= deadline) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, Math.min(25, Math.max(1, deadline - Date.now()))));
+    }
+
+    if (!exited) {
+      throw new Error(
+        `Incumbent hq2d (pid ${pid}) did not exit within ${this.replaceExitTimeoutMs}ms; incumbent remains in control (hq2d.pid and hq2d.sock preserved).`,
+      );
+    }
+  }
+
+  async start(options?: { listenSocket?: boolean; replace?: boolean }): Promise<void> {
     if (this.started) return;
     const bootStartedAt = Date.now();
     let replacedExistingDaemon = false;
     const paths = getHq2Paths(this.hq2Home);
-    if (options?.listenSocket !== false && existsSync(paths.pidPath)) {
-      try {
-        const existingPid = Number.parseInt(readFileSync(paths.pidPath, "utf8").trim(), 10);
-        if (Number.isFinite(existingPid) && existingPid > 0 && existingPid !== process.pid) {
-          let alive = false;
-          try {
-            process.kill(existingPid, 0);
-            alive = true;
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EPERM") {
-              throw new Error(
-                `Refusing to start sandboxed hq2d over live unsandboxed hq2d (pid ${existingPid}).`,
-              );
-            }
-          }
-          if (alive) {
-            replacedExistingDaemon = true;
-            try {
-              process.kill(existingPid, "SIGTERM");
-            } catch {
-              // ignore
-            }
-          }
+    if (options?.listenSocket !== false) {
+      // 1. Decide "already running" from the live socket handshake FIRST.
+      const socketProbe = await this.probeExistingSocket(paths.socketPath);
+      const pidStatus = this.readExistingPidStatus(paths.pidPath);
+
+      if (socketProbe.sandboxBlocked) {
+        throw new Error(
+          `Refusing to start sandboxed hq2d over live unsandboxed hq2d (${pidStatus.pid ? `pid ${pidStatus.pid}` : "active socket"}).`,
+        );
+      }
+
+      if (socketProbe.healthy) {
+        const livePid = socketProbe.pid ?? (pidStatus.alive ? pidStatus.pid : null);
+        if (!options?.replace) {
+          const pidLabel = livePid ? `pid ${livePid}` : "active socket";
+          throw new Error(
+            `hq2d is already running (${pidLabel}); pass --replace to take over or run hq2 restart`,
+          );
         }
-      } catch (err) {
-        if (err instanceof Error && err.message.startsWith("Refusing to start sandboxed hq2d")) {
-          throw err;
+        if (!livePid) {
+          throw new Error(
+            "Refusing to replace healthy hq2d: unable to identify incumbent PID; incumbent remains in control (hq2d.pid and hq2d.sock preserved).",
+          );
+        }
+        if (livePid === process.pid) {
+          throw new Error(
+            `Refusing to replace healthy hq2d already running in current process (pid ${livePid}); incumbent remains in control.`,
+          );
+        }
+        const kind = this.classifyExistingPid(livePid);
+        if (kind !== "hq2d") {
+          throw new Error(
+            `Refusing to replace unverified incumbent pid ${livePid} (classification=${kind}); incumbent remains in control (hq2d.pid and hq2d.sock preserved).`,
+          );
+        }
+        replacedExistingDaemon = true;
+        await this.terminateAndConfirmIncumbentExit(livePid);
+      } else if (pidStatus.pid && (pidStatus.alive || pidStatus.sandboxBlocked)) {
+        // 2. Socket is dead or absent while hq2d.pid points to a live/EPERM PID:
+        //    classify conservatively! Only unlink when positively verified NOT hq2d (or dead).
+        const kind = this.classifyExistingPid(pidStatus.pid);
+        if (kind === "not_hq2d" || kind === "dead") {
+          // Stale recycled PID or verified unrelated process:
+          // unlink stale PID file and start cleanly WITHOUT signalling the unrelated process.
+          try {
+            if (existsSync(paths.pidPath)) unlinkSync(paths.pidPath);
+          } catch {
+            // ignore
+          }
+        } else if (kind === "unknown") {
+          // Conservative failed-ps handling: NEVER unlink hq2d.pid and NEVER SIGTERM an unverified PID!
+          if (pidStatus.sandboxBlocked) {
+            throw new Error(
+              `Refusing to start sandboxed hq2d over live unsandboxed hq2d (pid ${pidStatus.pid}).`,
+            );
+          }
+          throw new Error(
+            options?.replace
+              ? `Refusing to replace unverified pid ${pidStatus.pid} (unable to inspect process via ps); hq2d.pid preserved.`
+              : `hq2d may already be running (pid ${pidStatus.pid}, unable to verify via ps); hq2d.pid preserved.`,
+          );
+        } else if (pidStatus.sandboxBlocked) {
+          throw new Error(
+            `Refusing to start sandboxed hq2d over live unsandboxed hq2d (pid ${pidStatus.pid}).`,
+          );
+        } else if (!options?.replace) {
+          throw new Error(
+            `hq2d is already running (pid ${pidStatus.pid}); pass --replace to take over or run hq2 restart`,
+          );
+        } else {
+          replacedExistingDaemon = true;
+          await this.terminateAndConfirmIncumbentExit(pidStatus.pid);
         }
       }
     }
@@ -2491,7 +2815,8 @@ export class Hq2Daemon {
     if (this.installGlobalHooks) {
       ensureGlobalHarnessHooks(this.hq2Bin);
       try {
-        ensureHq2AgentSkills({ hq2Home: this.hq2Home });
+        ensureHq2AgentSkills({ hq2Home: this.hq2Home, homeDir: this.homeDirOverride });
+        this.recordLinkedSkillHarnessDirs();
       } catch (err) {
         this.log(
           "warn",
@@ -2569,8 +2894,19 @@ export class Hq2Daemon {
       void this.reconcileTmuxAndRecover({ isBoot: false });
       void this.deliverPendingFirstDraftNotices().catch(() => {});
       void this.connectExternalPageEventStream().catch(() => {});
+      if (this.hasPendingRoleReconcileWork()) {
+        void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
+      }
     }, this.watchdogIntervalMs);
     this.watchdogTimer.unref?.();
+
+    // Periodic live re-detection of installed coding CLIs (N4 & N5)
+    if (this.harnessRefreshIntervalMs > 0) {
+      this.harnessRefreshTimer = setInterval(() => {
+        void this.refreshHarnesses({ reason: "timer" }).catch(() => {});
+      }, this.harnessRefreshIntervalMs);
+      this.harnessRefreshTimer.unref?.();
+    }
 
     // Start Board poller
     if (this.enableBoardPolling) {
@@ -2646,6 +2982,10 @@ export class Hq2Daemon {
     if (this.watchdogTimer) {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;
+    }
+    if (this.harnessRefreshTimer) {
+      clearInterval(this.harnessRefreshTimer);
+      this.harnessRefreshTimer = null;
     }
     for (const t of this.flushTimers.values()) clearTimeout(t);
     this.flushTimers.clear();
@@ -2812,6 +3152,9 @@ export class Hq2Daemon {
       boardAuth: this.cachedBoardAuth,
       pendingNotificationAuthRequests: [...this.pendingNotificationAuth.values()],
       pendingWorkCleanups: this.getMergedPendingWorkCleanups(),
+      ...(this.getAllHeldRoleMessages().length > 0
+        ? { heldRoleMessages: this.getAllHeldRoleMessages() }
+        : {}),
       pluginViews: this.pluginHost.getPluginViews(),
       plugins: this.pluginHost.listStatuses(),
       harnessQuotas: this.getMergedHarnessQuotas(),
@@ -3039,6 +3382,9 @@ export class Hq2Daemon {
       },
       onWaitingRoleMessage: (item) => {
         this.enqueueHeldRoleMessage(item);
+        const noticeText = this.buildUndeliveredRoleNotice(item.conversationId);
+        this.broadcast({ type: "notice", level: "warn", text: noticeText });
+        this.broadcastSnapshot();
       },
     };
   }
@@ -4486,138 +4832,176 @@ export class Hq2Daemon {
           // (`removeHeldRoleMessageById`), never via a pre-await array alias (A50@6).
           const snapshot = [...liveInitial];
           for (const item of snapshot) {
-            const currentQueue = this.state.unassignedRoleQueue?.[convId];
-            if (!currentQueue || !currentQueue.some((h) => h.sourceMessageId === item.sourceMessageId)) {
-              continue;
-            }
-
-            // Re-check target eligibility before each item in case it changed mid-drain
-            const liveDetails = this.resolvePointPersonForConversation(convId);
-            const liveTarget = liveDetails.effective;
-            if (!liveTarget) break;
-
-            const key = this.roleAssignmentKey(convId, item.sourceMessageId);
-            if (this.inFlightHeldMessageKeys.has(key)) {
-              continue;
-            }
-            const existing = this.state.roleMessageAssignments?.[key];
-            if (this.isTerminalRoleAssignmentStatus(existing?.status)) {
-              if (this.removeHeldRoleMessageById(convId, item.sourceMessageId)) {
-                stateChanged = true;
+            const triedTargets = new Set<string>();
+            while (true) {
+              const currentQueue = this.state.unassignedRoleQueue?.[convId];
+              if (!currentQueue || !currentQueue.some((h) => h.sourceMessageId === item.sourceMessageId)) {
+                break;
               }
-              continue;
-            }
-            if (existing?.status === "submitting") {
-              if (!this.isSubmittingAssignmentLiveInFlight(key, existing)) {
-                if (this.promoteInterruptedSubmittingAssignments()) {
+
+              // Re-check target eligibility before each attempt in case it changed mid-drain
+              const liveDetails = this.resolvePointPersonForConversation(convId);
+              const liveTarget = liveDetails.effective;
+              if (!liveTarget || triedTargets.has(liveTarget.id)) break;
+              triedTargets.add(liveTarget.id);
+
+              const key = this.roleAssignmentKey(convId, item.sourceMessageId);
+              if (this.inFlightHeldMessageKeys.has(key)) {
+                break;
+              }
+              const existing = this.state.roleMessageAssignments?.[key];
+              if (this.isTerminalRoleAssignmentStatus(existing?.status)) {
+                if (this.removeHeldRoleMessageById(convId, item.sourceMessageId)) {
                   stateChanged = true;
                 }
+                break;
               }
-              continue;
-            }
-            // A `"reserved"` entry is NOT proof of delivery — only prune if another eligible
-            // session ALREADY holds a durable copy in its `queuedWakeups`. Otherwise atomically
-            // reassign the unacknowledged reservation to the newly resolved `liveTarget`.
-            if (
-              existing?.status === "reserved" &&
-              existing.sessionId !== liveTarget.id &&
-              this.isRoleAssigneeCurrentlyEligible(existing.sessionId) &&
-              this.hasQueuedRoleMessageOnSession(existing.sessionId, item.sourceMessageId)
-            ) {
-              if (this.removeHeldRoleMessageById(convId, item.sourceMessageId)) {
-                stateChanged = true;
-              }
-              continue;
-            }
-
-            // Keep `item` durable in `unassignedRoleQueue[convId]` on disk alongside the
-            // `"reserved"` assignment until `sendWakeupToSession` acknowledges delivery/queueing!
-            const assignments = (this.state.roleMessageAssignments ??= {});
-            assignments[key] = {
-              sessionId: liveTarget.id,
-              status: "reserved",
-              updatedAt: new Date().toISOString(),
-            };
-            this.pruneRoleMessageAssignments();
-            this.inFlightHeldMessageKeys.add(key);
-            this.saveState();
-
-            const event: WakeupEvent = {
-              id: randomUUID(),
-              threadId: item.threadId,
-              channel: item.channel,
-              reason: "human_reply",
-              summary: item.summary,
-              author: item.author,
-              messageId: item.sourceMessageId,
-              messages: [
-                {
-                  id: item.sourceMessageId,
-                  author: item.author,
-                  createdAt: item.createdAt,
-                  text: item.text,
-                },
-              ],
-              isHuman: item.isHuman,
-              receivedAt: item.receivedAt,
-              addressedToRole: true,
-              roleConversationId: convId,
-            };
-
-            let sendRes:
-              | {
-                  delivered: boolean;
-                  steered?: boolean;
-                  queued: boolean;
-                  uncertain?: boolean;
-                  rejected?: boolean;
-                  alreadyClaimed?: "delivering" | "delivered" | "queued";
+              if (existing?.status === "submitting") {
+                if (!this.isSubmittingAssignmentLiveInFlight(key, existing)) {
+                  if (this.promoteInterruptedSubmittingAssignments()) {
+                    stateChanged = true;
+                  }
                 }
-              | undefined;
-            try {
-              sendRes = await this.sendWakeupToSession(liveTarget.id, event);
-            } catch {
-              sendRes = undefined;
-            } finally {
-              this.inFlightHeldMessageKeys.delete(key);
-            }
+                break;
+              }
+              // A `"reserved"` entry is NOT proof of delivery — only prune if another eligible
+              // session ALREADY holds a durable copy in its `queuedWakeups`. Otherwise atomically
+              // reassign the unacknowledged reservation to the newly resolved `liveTarget`.
+              if (
+                existing?.status === "reserved" &&
+                existing.sessionId !== liveTarget.id &&
+                this.isRoleAssigneeCurrentlyEligible(existing.sessionId) &&
+                this.hasQueuedRoleMessageOnSession(existing.sessionId, item.sourceMessageId)
+              ) {
+                if (this.removeHeldRoleMessageById(convId, item.sourceMessageId)) {
+                  stateChanged = true;
+                }
+                break;
+              }
 
-            if (sendRes?.uncertain) {
-              // Post-submission uncertain outcome: record terminal `"uncertain"` receipt and retire
-              // from the held queue so the post is never duplicated onto another agent.
-              this.markRoleWakeupDispatched(liveTarget.id, event, "uncertain");
+              // Keep `item` durable in `unassignedRoleQueue[convId]` on disk alongside the
+              // `"reserved"` assignment until `sendWakeupToSession` acknowledges delivery/queueing!
+              const assignments = (this.state.roleMessageAssignments ??= {});
+              assignments[key] = {
+                sessionId: liveTarget.id,
+                status: "reserved",
+                updatedAt: new Date().toISOString(),
+              };
+              this.pruneRoleMessageAssignments();
+              this.inFlightHeldMessageKeys.add(key);
+              this.saveState();
+
+              const event: WakeupEvent = {
+                id: randomUUID(),
+                threadId: item.threadId,
+                channel: item.channel,
+                reason: "human_reply",
+                summary: item.summary,
+                author: item.author,
+                messageId: item.sourceMessageId,
+                messages: [
+                  {
+                    id: item.sourceMessageId,
+                    author: item.author,
+                    createdAt: item.createdAt,
+                    text: item.text,
+                  },
+                ],
+                isHuman: item.isHuman,
+                receivedAt: item.receivedAt,
+                addressedToRole: true,
+                roleConversationId: convId,
+              };
+
+              let mirrorLocalRoot:
+                | { conversationId: string; rootMessage: BoardMessage; messages: BoardMessage[] }
+                | undefined;
+              if (item.threadId.startsWith("local_")) {
+                const foundThread = this.workspaceStore.findLocalThread(item.threadId);
+                if (foundThread) {
+                  const targetMsg =
+                    foundThread.thread.root.id === item.sourceMessageId
+                      ? foundThread.thread.root
+                      : foundThread.thread.replies.find((r) => r.id === item.sourceMessageId);
+                  if (targetMsg) {
+                    mirrorLocalRoot = {
+                      conversationId: convId,
+                      rootMessage: foundThread.thread.root,
+                      messages:
+                        targetMsg.id === foundThread.thread.root.id
+                          ? [foundThread.thread.root]
+                          : [foundThread.thread.root, targetMsg],
+                    };
+                  }
+                }
+              }
+
+              let sendRes:
+                | {
+                    delivered: boolean;
+                    steered?: boolean;
+                    queued: boolean;
+                    uncertain?: boolean;
+                    rejected?: boolean;
+                    alreadyClaimed?: "delivering" | "delivered" | "queued";
+                  }
+                | undefined;
+              try {
+                sendRes = await this.sendWakeupToSession(
+                  liveTarget.id,
+                  event,
+                  undefined,
+                  mirrorLocalRoot,
+                );
+              } catch {
+                sendRes = undefined;
+              } finally {
+                this.inFlightHeldMessageKeys.delete(key);
+              }
+
+              if (sendRes?.uncertain) {
+                // Post-submission uncertain outcome: record terminal `"uncertain"` receipt and retire
+                // from the held queue so the post is never duplicated onto another agent.
+                this.markRoleWakeupDispatched(liveTarget.id, event, "uncertain");
+                if (this.removeHeldRoleMessageById(convId, item.sourceMessageId)) {
+                  stateChanged = true;
+                }
+                this.saveState();
+                break;
+              }
+
+              const accepted = Boolean(
+                sendRes &&
+                  (sendRes.delivered || sendRes.queued || sendRes.alreadyClaimed || sendRes.rejected),
+              );
+              if (!accepted) {
+                // Target failed before accepting delivery — release reservation and keep item durable in queue.
+                // If the failed target is now unavailable and another covering alternate exists, retry immediately!
+                this.releaseRoleReservationIfUnstarted(liveTarget.id, event);
+                this.saveState();
+                const nextDetails = this.resolvePointPersonForConversation(convId);
+                if (nextDetails.effective && !triedTargets.has(nextDetails.effective.id)) {
+                  continue;
+                }
+                break;
+              }
+
+              // Delivery/queueing acknowledged: mark dispatched when delivered/rejected OR when a
+              // remote daemon accepted durable queue ownership, then remove ONLY this ID from live queue!
+              if (
+                sendRes?.delivered ||
+                sendRes?.rejected ||
+                sendRes?.alreadyClaimed === "delivered" ||
+                (sendRes?.queued && this.isRemoteSessionId(liveTarget.id))
+              ) {
+                this.markRoleWakeupDispatched(liveTarget.id, event);
+              }
               if (this.removeHeldRoleMessageById(convId, item.sourceMessageId)) {
                 stateChanged = true;
               }
-              this.saveState();
-              continue;
-            }
-
-            const accepted = Boolean(
-              sendRes &&
-                (sendRes.delivered || sendRes.queued || sendRes.alreadyClaimed || sendRes.rejected),
-            );
-            if (!accepted) {
-              // Target failed before accepting delivery — release reservation and keep item durable in queue
-              this.releaseRoleReservationIfUnstarted(liveTarget.id, event);
               this.saveState();
               break;
             }
-
-            // Delivery/queueing acknowledged: mark dispatched when delivered/rejected OR when a
-            // remote daemon accepted durable queue ownership, then remove ONLY this ID from live queue!
-            if (
-              sendRes?.delivered ||
-              sendRes?.rejected ||
-              sendRes?.alreadyClaimed === "delivered" ||
-              (sendRes?.queued && this.isRemoteSessionId(liveTarget.id))
-            ) {
-              this.markRoleWakeupDispatched(liveTarget.id, event);
-            }
-            if (this.removeHeldRoleMessageById(convId, item.sourceMessageId)) {
-              stateChanged = true;
-            }
-            this.saveState();
           }
         }
 
@@ -4730,6 +5114,9 @@ export class Hq2Daemon {
     deliveredSessionIds: string[];
     steeredSessionIds: string[];
     queuedSessionIds: string[];
+    rejectedSessionIds?: string[];
+    held?: boolean;
+    undeliveredReason?: string;
     stoppedTargetNames: string[];
   }> {
     const text = params.text.trim();
@@ -4902,6 +5289,8 @@ export class Hq2Daemon {
         receivedAt: msg.createdAt,
         isHuman: true,
       });
+      const undeliveredReason = this.buildUndeliveredRoleNotice(convId);
+      this.broadcast({ type: "notice", level: "warn", text: undeliveredReason });
       this.broadcast({ type: "board.activity", channel, threadId: rootThreadId });
       this.broadcastSnapshot();
       return {
@@ -4910,6 +5299,8 @@ export class Hq2Daemon {
         steeredSessionIds: [],
         queuedSessionIds: [],
         stoppedTargetNames: [],
+        held: true,
+        undeliveredReason,
       };
     }
 
@@ -4943,6 +5334,8 @@ export class Hq2Daemon {
       });
     }
 
+    let localRoleHeld = false;
+    let localRoleUndeliveredReason: string | undefined;
     // 4. Deliver via sendWakeupToSession (including remote host forwarding!) and build receipts
     //    strictly from the ACTUAL `{ delivered, steered, queued, rejected }` result (reviews 479 #1, 480 #1)!
     for (const target of resolved.recipients) {
@@ -5037,6 +5430,39 @@ export class Hq2Daemon {
             this.retireHeldRoleMessagesForWakeup(event);
           } else {
             this.releaseRoleReservationIfUnstarted(target.id, event);
+            // If `target` just became unavailable (crashed / error / missing binary) and a
+            // healthy covering alternate now exists, fail over immediately while `inFlightHeldMessageKeys`
+            // has been cleared (N3). If no alternate exists, surface an explicit undelivered notice!
+            const afterDetails = this.resolvePointPersonForConversation(convId);
+            if (afterDetails.effective && afterDetails.effective.id !== target.id) {
+              await this.reconcileRoleAssignmentsAndHeldQueue();
+              const postAssign = localRoleHeldKey
+                ? this.state.roleMessageAssignments?.[localRoleHeldKey]
+                : undefined;
+              const stillHeld = Boolean(
+                this.state.unassignedRoleQueue?.[convId]?.some((h) => h.sourceMessageId === msg.id),
+              );
+              if (!stillHeld && postAssign?.sessionId) {
+                if (postAssign.status === "dispatched") {
+                  deliveredSessionIds.push(postAssign.sessionId);
+                } else if (
+                  postAssign.status === "reserved" &&
+                  this.hasQueuedRoleMessageOnSession(postAssign.sessionId, msg.id)
+                ) {
+                  queuedSessionIds.push(postAssign.sessionId);
+                }
+              } else if (stillHeld && !this.resolvePointPersonForConversation(convId).effective) {
+                localRoleHeld = true;
+                localRoleUndeliveredReason = this.buildUndeliveredRoleNotice(convId);
+                this.broadcast({ type: "notice", level: "warn", text: localRoleUndeliveredReason });
+                this.broadcastSnapshot();
+              }
+            } else if (!afterDetails.effective) {
+              localRoleHeld = true;
+              localRoleUndeliveredReason = this.buildUndeliveredRoleNotice(convId);
+              this.broadcast({ type: "notice", level: "warn", text: localRoleUndeliveredReason });
+              this.broadcastSnapshot();
+            }
           }
         }
       }
@@ -5067,6 +5493,7 @@ export class Hq2Daemon {
       steeredSessionIds,
       queuedSessionIds,
       ...(rejectedSessionIds.length > 0 ? { rejectedSessionIds } : {}),
+      ...(localRoleHeld ? { held: true, undeliveredReason: localRoleUndeliveredReason } : {}),
     };
     return {
       message: { ...msg, hq2Delivery },
@@ -5074,6 +5501,7 @@ export class Hq2Daemon {
       steeredSessionIds,
       queuedSessionIds,
       ...(rejectedSessionIds.length > 0 ? { rejectedSessionIds } : {}),
+      ...(localRoleHeld ? { held: true, undeliveredReason: localRoleUndeliveredReason } : {}),
       stoppedTargetNames: resolved.stoppedTargets.map((s) => s.name),
     };
   }
@@ -6354,6 +6782,8 @@ export class Hq2Daemon {
   getAssistantSnapshot(): AssistantStateSnapshot {
     const cfg = this.config.assistant ?? {};
     const session = this.getAssistantSession();
+    const state: AssistantStateSnapshot["state"] =
+      cfg.enabled === false ? "disabled" : cfg.harness ? "ready" : "unconfigured";
     return {
       config: {
         enabled: cfg.enabled ?? Boolean(cfg.harness),
@@ -6364,6 +6794,7 @@ export class Hq2Daemon {
         sourceRepoPath: cfg.sourceRepoPath,
         bugReportRepo: cfg.bugReportRepo,
       },
+      state,
       session: session && this.enrichSessionWithPending(session),
       sourceRepoPath: this.getResolvedAssistantSourceRepo(),
       bugReportRepo: this.getResolvedBugReportRepo(),
@@ -6612,7 +7043,7 @@ export class Hq2Daemon {
     const cfg = this.config.assistant ?? {};
     if (cfg.enabled === false || !cfg.harness) {
       throw new Error(
-        "No assistant harness is configured. Open [S] Settings (or pick a harness in the Assistant tab) to choose an installed harness.",
+        "No assistant harness is configured. Open Settings (press S) to choose an installed harness.",
       );
     }
 
@@ -6623,7 +7054,7 @@ export class Hq2Daemon {
         existing.desiredState = "running";
         dirty = true;
       }
-      if (existing.status === "stopped" || existing.status === "crashed") {
+      if (existing.status === "stopped" || existing.status === "crashed" || existing.status === "error") {
         existing.status = "completed";
         existing.statusDetail = undefined;
         dirty = true;
@@ -6943,14 +7374,14 @@ export class Hq2Daemon {
     if (!sourceRepoPath) {
       return {
         approved: false,
-        message: "No editable hq2 source repository path is configured (set it in [S] Settings).",
+        message: "No editable hq2 source repository path is configured (set it in Settings via S).",
       };
     }
     const policy = this.config.assistant?.codeEditPolicy ?? "ask";
     if (policy === "read-only") {
       return {
         approved: false,
-        message: `Denied: assistant code-edit policy is set to "read-only" in [S] Settings.`,
+        message: `Denied: assistant code-edit policy is set to "read-only" in Settings (press S).`,
       };
     }
     if (this.assistantCodeEditGrant) {
@@ -7366,6 +7797,21 @@ export class Hq2Daemon {
     };
     this.refreshSessionMetadataFromDisk(session);
 
+    const missingBinaryMsg = !this.hasCustomProtocolSpawner
+      ? this.getMissingHarnessBinaryError(params.harness)
+      : null;
+    if (missingBinaryMsg) {
+      session.status = "error";
+      session.statusDetail = missingBinaryMsg;
+      this.state.sessions.push(session);
+      this.protocolManager.seedError(session.id, missingBinaryMsg);
+      this.saveState();
+      this.broadcast({ type: "session.updated", session });
+      this.broadcast({ type: "notice", level: "error", text: missingBinaryMsg });
+      this.broadcastSnapshot();
+      return session;
+    }
+
     if (useProtocol) {
       this.state.sessions.push(session);
       if (params.prompt?.trim()) {
@@ -7376,11 +7822,14 @@ export class Hq2Daemon {
       } else {
         this.protocolManager.seedInfo(
           session.id,
-          `Ready (${params.harness} · protocol mode) — press [Space] to send a message or [Enter] to open the native TUI.`,
+          `Ready (${params.harness} · protocol mode) — type a message below or press Enter to open the native TUI.`,
         );
         this.saveState();
         this.broadcast({ type: "session.updated", session });
         this.broadcastSnapshot();
+      }
+      if (!isAssistant && session.teamId) {
+        void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
       }
       return session;
     }
@@ -7399,6 +7848,9 @@ export class Hq2Daemon {
     this.saveState();
     this.broadcast({ type: "session.updated", session });
     this.broadcastSnapshot();
+    if (!isAssistant && session.teamId) {
+      void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
+    }
     return session;
   }
 
@@ -7973,7 +8425,7 @@ export class Hq2Daemon {
     if (useProtocol) {
       this.protocolManager.seedInfo(
         session.id,
-        `Imported ${params.harness} session (${params.sessionId.slice(0, 8)}…${collision.shouldFork ? ", forked" : ""}) · protocol mode. Press [Space] to message or [Enter] to open native TUI.`,
+        `Imported ${params.harness} session (${params.sessionId.slice(0, 8)}…${collision.shouldFork ? ", forked" : ""}) · protocol mode. Type a message below or press Enter to open native TUI.`,
       );
       this.state.sessions.push(session);
       this.saveState();
@@ -8066,6 +8518,7 @@ export class Hq2Daemon {
     this.saveState();
     this.broadcast({ type: "session.updated", session });
     this.broadcastSnapshot();
+    void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
     return session;
   }
 
@@ -8087,6 +8540,13 @@ export class Hq2Daemon {
       throw new Error(
         `Session "${session.name}" has an unresolved teleport move (${session.pendingTeleportMove?.phase ?? "fenced"}) and cannot be started until reconciled.`,
       );
+    }
+    if (!this.hasCustomProtocolSpawner) {
+      const missingMsg = this.getMissingHarnessBinaryError(session.harness);
+      if (missingMsg) {
+        this.markSessionMissingBinaryError(session, missingMsg);
+        throw new Error(missingMsg);
+      }
     }
     session.desiredState = "running";
     session.restartCountWindow = [];
@@ -12219,6 +12679,15 @@ export class Hq2Daemon {
     if (!resolved.remoteHost && resolved.session.desiredState !== "running") {
       return { delivered: false, queued: false };
     }
+    if (
+      !resolved.remoteHost &&
+      event.addressedToRole &&
+      (resolved.session.status === "crashed" ||
+        resolved.session.status === "error" ||
+        resolved.session.status === "stopped")
+    ) {
+      return { delivered: false, queued: false };
+    }
 
     // Single-assignee role reservation BEFORE claim/queue/dispatch so Board poller, TUI, and
     // reconnect can never send the same role-addressed message to two agents (A49@1).
@@ -12407,6 +12876,14 @@ export class Hq2Daemon {
         };
       }
       const inProtocol = session.runtimeMode === "protocol";
+      if (!inProtocol && effectiveEvent.addressedToRole) {
+        const tmuxAlive = await this.tmux.hasSession(session.tmuxSession);
+        if (!tmuxAlive) {
+          this.releaseClaimedBoardDeliveries(claim.claimedKeys);
+          this.releaseRoleReservationIfUnstarted(session.id, effectiveEvent);
+          return { delivered: false, queued: false };
+        }
+      }
       this.syncClaudeControlModel(session);
       const quotaPaused = this.isSessionQuotaPaused(session.id);
       const canDeliverNow =
@@ -15628,6 +16105,9 @@ export class Hq2Daemon {
       queuedSessionIds: [],
     };
     const rejectedSessionIds: string[] = [];
+    let needsRoleFailoverReconcile = false;
+    const undeliveredRoleConvIds = new Set<string>();
+    const failoverRoleChecks: Array<{ convId: string; messageIds: string[] }> = [];
     if (this.shuttingDown) return Promise.resolve(empty);
     // Track which (teamId, threadId) already have at least one healthy teammate woken in this batch
     const healthyWokenByTeamThread = new Set<string>();
@@ -15724,6 +16204,19 @@ export class Hq2Daemon {
             // its cursor/seenMessageIds: release any unstarted reservation and keep the durable held
             // record in `unassignedRoleQueue` so `reconcileRoleAssignmentsAndHeldQueue()` delivers once.
             this.retainUnacceptedRoleWakeupInHeldQueue(w.sessionId, w.event);
+            const convId = w.event.roleConversationId;
+            if (convId) {
+              const afterDetails = this.resolvePointPersonForConversation(convId);
+              if (afterDetails.effective && afterDetails.effective.id !== w.sessionId) {
+                needsRoleFailoverReconcile = true;
+                failoverRoleChecks.push({
+                  convId,
+                  messageIds: this.extractRoleWakeupMessageIds(w.event),
+                });
+              } else if (!afterDetails.effective) {
+                undeliveredRoleConvIds.add(convId);
+              }
+            }
           }
         }
       }
@@ -15739,9 +16232,47 @@ export class Hq2Daemon {
         });
       }
     });
-    return Promise.all(jobs).then(() =>
-      rejectedSessionIds.length > 0 ? { ...empty, rejectedSessionIds } : empty,
-    );
+    return Promise.all(jobs).then(async () => {
+      if (needsRoleFailoverReconcile && !this.shuttingDown) {
+        await this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
+        for (const check of failoverRoleChecks) {
+          for (const msgId of check.messageIds) {
+            const key = this.roleAssignmentKey(check.convId, msgId);
+            const postAssign = this.state.roleMessageAssignments?.[key];
+            const stillHeld = Boolean(
+              this.state.unassignedRoleQueue?.[check.convId]?.some((h) => h.sourceMessageId === msgId),
+            );
+            if (!stillHeld && postAssign?.sessionId) {
+              if (postAssign.status === "dispatched" && !empty.deliveredSessionIds.includes(postAssign.sessionId)) {
+                empty.deliveredSessionIds.push(postAssign.sessionId);
+              } else if (
+                postAssign.status === "reserved" &&
+                this.hasQueuedRoleMessageOnSession(postAssign.sessionId, msgId) &&
+                !empty.queuedSessionIds.includes(postAssign.sessionId)
+              ) {
+                empty.queuedSessionIds.push(postAssign.sessionId);
+              }
+            } else if (stillHeld && !this.resolvePointPersonForConversation(check.convId).effective) {
+              undeliveredRoleConvIds.add(check.convId);
+            }
+          }
+        }
+      }
+      let undeliveredReason: string | undefined;
+      if (undeliveredRoleConvIds.size > 0 && !this.shuttingDown) {
+        for (const convId of undeliveredRoleConvIds) {
+          const text = this.buildUndeliveredRoleNotice(convId);
+          undeliveredReason = undeliveredReason ?? text;
+          this.broadcast({ type: "notice", level: "warn", text });
+        }
+        this.broadcastSnapshot();
+      }
+      return {
+        ...empty,
+        ...(rejectedSessionIds.length > 0 ? { rejectedSessionIds } : {}),
+        ...(undeliveredReason ? { held: true, undeliveredReason } : {}),
+      };
+    });
   }
 
   async refreshBoardAuthStatus(options?: { includeTeams?: boolean }): Promise<BoardAuthStatus> {
@@ -16237,8 +16768,8 @@ export class Hq2Daemon {
         continue;
       }
 
-      if (session.status === "crashed") {
-        continue; // Circuit breaker tripped; wait for manual `r` / `hq2 start`
+      if (session.status === "crashed" || session.status === "error") {
+        continue; // Circuit breaker tripped or missing binary; wait for manual `r` / `hq2 start`
       }
 
       // Boot recovery does not penalize the crash-loop window
@@ -16305,6 +16836,9 @@ export class Hq2Daemon {
       this.saveState();
       this.updateWaitingBanner();
       this.broadcastSnapshot();
+      if (!options.isBoot) {
+        void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
+      }
     }
   }
 
@@ -16795,6 +17329,7 @@ export class Hq2Daemon {
     if (
       session.status === "quota_limited" ||
       session.status === "crashed" ||
+      session.status === "error" ||
       session.status === "stopped" ||
       this.isSessionQuotaPaused(sessionId)
     ) {
@@ -16810,6 +17345,17 @@ export class Hq2Daemon {
       if (released) return;
       released = true;
       this.inFlightQueuedWakeupFlushes.delete(sessionId);
+      const live = this.state.sessions.find((s) => s.id === sessionId);
+      if (
+        live &&
+        (live.status === "crashed" ||
+          live.status === "error" ||
+          live.status === "stopped" ||
+          live.status === "quota_limited") &&
+        live.queuedWakeups.some((w) => w.addressedToRole)
+      ) {
+        void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
+      }
     };
 
     const batch = this.cloneWakeupBatch(this.selectIsolatedWakeupBatch(session.queuedWakeups));
@@ -16837,6 +17383,7 @@ export class Hq2Daemon {
       liveSession.status === "stopped" ||
       liveSession.status === "quota_limited" ||
       liveSession.status === "crashed" ||
+      liveSession.status === "error" ||
       this.isSessionQuotaPaused(sessionId) ||
       isSessionUnavailableForPointPerson(liveSession, {
         harnessQuotas: this.getMergedHarnessQuotas(),
@@ -17205,6 +17752,17 @@ export class Hq2Daemon {
       return true;
     } finally {
       this.inFlightQueuedWakeupFlushes.delete(sessionId);
+      const liveAfter = this.state.sessions.find((s) => s.id === sessionId);
+      if (
+        liveAfter &&
+        (liveAfter.status === "crashed" ||
+          liveAfter.status === "error" ||
+          liveAfter.status === "stopped" ||
+          liveAfter.status === "quota_limited") &&
+        liveAfter.queuedWakeups.some((w) => w.addressedToRole)
+      ) {
+        void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
+      }
     }
   }
 
@@ -17400,7 +17958,7 @@ export class Hq2Daemon {
           "hq2.tuiLogPath": getTuiLogPath(this.hq2Home),
           "hq2.statePath": paths.statePath,
           "hq2.configPath": paths.configPath,
-          "hq2.sourceRepo": sourceRepo ?? "(not configured — set in [S] Settings)",
+          "hq2.sourceRepo": sourceRepo ?? "(not configured — set in Settings via S)",
           "hq2.bugReportRepo": bugReportRepo,
           "guides.logs": guides.logsGuidePath,
           "guides.ops": guides.opsGuidePath,
@@ -18364,6 +18922,8 @@ export class Hq2Daemon {
       }
       case "daemon.diag":
         return this.getDiagnostics();
+      case "harnesses.refresh":
+        return this.refreshHarnesses({ reason: "rpc" });
       case "quota.status":
         return this.getQuotaStatus();
       case "quota.clear":
@@ -19672,8 +20232,212 @@ export class Hq2Daemon {
     }
   }
 
+  private getMissingHarnessBinaryError(harnessId: HarnessId): string | null {
+    const adapter = this.registry.get(harnessId);
+    if (resolveHarnessBinary(adapter.binary)) return null;
+    if (
+      !(adapter.id in BUILTIN_HARNESS_INSTALL_HINTS) &&
+      this.cachedProbes.some((p) => p.id === adapter.id && p.available)
+    ) {
+      return null;
+    }
+    return formatMissingHarnessError(adapter);
+  }
+
+  private markSessionMissingBinaryError(session: AgentSession, missingMsg: string): void {
+    session.desiredState = "running";
+    session.status = "error";
+    session.statusDetail = missingMsg;
+    session.activeBoardThreadId = undefined;
+    session.activeBoardThreadIds = undefined;
+    session.activeBoardChannel = undefined;
+    session.lastActivityAt = new Date().toISOString();
+    this.protocolManager.seedError(session.id, missingMsg);
+    this.saveState();
+    this.broadcast({ type: "session.updated", session });
+    this.broadcast({ type: "notice", level: "error", text: missingMsg });
+    this.broadcastSnapshot();
+    void this.refreshHarnesses({ reason: "missing-binary" }).catch(() => {});
+  }
+
+  private getAllHeldRoleMessages(): HeldRoleMessage[] {
+    const queue = this.state.unassignedRoleQueue;
+    if (!queue) return [];
+    const out: HeldRoleMessage[] = [];
+    for (const items of Object.values(queue)) {
+      if (Array.isArray(items) && items.length > 0) {
+        out.push(...items);
+      }
+    }
+    return out;
+  }
+
+  private hasPendingRoleReconcileWork(): boolean {
+    if (this.getAllHeldRoleMessages().length > 0) return true;
+    return this.state.sessions.some(
+      (s) =>
+        (s.status === "crashed" ||
+          s.status === "error" ||
+          s.status === "stopped" ||
+          s.status === "quota_limited") &&
+        s.queuedWakeups.some((w) => w.addressedToRole),
+    );
+  }
+
+  private buildUndeliveredRoleNotice(convId: string): string {
+    let place = convId;
+    if (convId.startsWith("team:")) {
+      const teamId = convId.slice("team:".length);
+      const team = this.getMergedTeams().find((t) => t.id === teamId);
+      if (team) place = `#${team.name}`;
+    } else if (convId.startsWith("group:")) {
+      const groupId = convId.slice("group:".length);
+      const group = this.workspaceStore.getState().groups.find((g) => g.id === groupId);
+      if (group) place = `#${group.name}`;
+    }
+    return `Undelivered in ${place}: no available agent (all teammates are unavailable or crashed). Message saved and will deliver once an agent recovers.`;
+  }
+
+  private recordLinkedSkillHarnessDirs(): void {
+    const home = this.homeDirOverride ?? homedir();
+    for (const dirName of [".claude", ".codex", ".grok"]) {
+      const rootDir = join(home, dirName);
+      const skillLink = join(rootDir, "skills", "hq2");
+      if (existsSync(rootDir) && existsSync(skillLink)) {
+        this.linkedSkillHarnessDirs.add(dirName);
+      }
+    }
+  }
+
+  private maybeLazilyLinkSkillsForNewHarnessDirs(): void {
+    if (!this.installGlobalHooks) return;
+    const home = this.homeDirOverride ?? homedir();
+    let needsLink = false;
+    for (const dirName of [".claude", ".codex", ".grok"]) {
+      const rootDir = join(home, dirName);
+      const skillLink = join(rootDir, "skills", "hq2");
+      if (existsSync(rootDir) && (!existsSync(skillLink) || !this.linkedSkillHarnessDirs.has(dirName))) {
+        needsLink = true;
+        break;
+      }
+    }
+    if (!needsLink) return;
+    try {
+      ensureHq2AgentSkills({ hq2Home: this.hq2Home, homeDir: this.homeDirOverride });
+      this.recordLinkedSkillHarnessDirs();
+    } catch (err) {
+      this.log(
+        "warn",
+        `Failed to lazily link hq2 agent skill: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private maybeAutoEnableUnconfiguredAssistant(probes: HarnessProbeResult[]): boolean {
+    const assistantCfg = this.config.assistant;
+    // NEVER override an explicit user disable setting (`enabled === false`) or an already-chosen harness!
+    if (assistantCfg?.enabled === false || assistantCfg?.harness) {
+      return false;
+    }
+    const available = probes.filter((p) => p.available);
+    if (available.length === 0) return false;
+
+    const preferredOrder: HarnessId[] = [
+      ...(this.config.defaultHarness ? [this.config.defaultHarness] : []),
+      "claude",
+      "codex",
+      "agy",
+      "grok",
+    ];
+    let chosen: HarnessProbeResult | undefined;
+    for (const id of preferredOrder) {
+      chosen = available.find((p) => p.id === id);
+      if (chosen) break;
+    }
+    chosen = chosen ?? available[0];
+    if (!chosen) return false;
+
+    const existingGlobal = readGlobalConfigStrict(this.hq2Home);
+    if (existingGlobal.assistant?.enabled === false || existingGlobal.assistant?.harness) {
+      return false;
+    }
+    const nextAssistant: AssistantConfig = {
+      ...existingGlobal.assistant,
+      enabled: true,
+      harness: chosen.id,
+    };
+    const nextConfig: Hq2Config = {
+      ...existingGlobal,
+      assistant: nextAssistant,
+    };
+    saveGlobalHq2Config(nextConfig, this.hq2Home);
+    this.config = loadHq2Config({ hq2Home: this.hq2Home });
+    ensureAssistantGuides({
+      hq2Home: this.hq2Home,
+      sourceRepoPath: this.getResolvedAssistantSourceRepo(),
+      bugReportRepo: this.getResolvedBugReportRepo(),
+      boardFlags: this.boardRouter.getResolvedTarget().flagsString,
+    });
+    this.log("info", `Auto-enabled built-in hq2 Assistant using newly detected harness "${chosen.id}"`);
+    return true;
+  }
+
+  async refreshHarnesses(options?: {
+    probeLoginShell?: boolean;
+    reason?: string;
+    force?: boolean;
+  }): Promise<HarnessProbeResult[]> {
+    if (this.harnessRefreshInFlight) {
+      return this.harnessRefreshInFlight;
+    }
+    const run = (async (): Promise<HarnessProbeResult[]> => {
+      if (this.homeDirOverride) {
+        process.env.PATH = buildUserPathEnv({
+          basePath: process.env.PATH,
+          homeDir: this.homeDirOverride,
+          probeLoginShell: options?.probeLoginShell ?? false,
+        });
+      } else {
+        ensureStandardUserPath(process.env, {
+          probeLoginShell: options?.probeLoginShell ?? false,
+        });
+      }
+      const prev = this.cachedProbes;
+      const next = await this.registry.probeAll({ force: options?.force });
+      this.cachedProbes = next;
+
+      this.maybeLazilyLinkSkillsForNewHarnessDirs();
+      const assistantChanged = this.maybeAutoEnableUnconfiguredAssistant(next);
+
+      const probesChanged =
+        prev.length !== next.length ||
+        next.some((p, i) => {
+          const old = prev[i];
+          return (
+            !old ||
+            old.id !== p.id ||
+            old.available !== p.available ||
+            old.version !== p.version
+          );
+        });
+
+      if (probesChanged || assistantChanged) {
+        this.broadcastSnapshot();
+      }
+      return next;
+    })();
+    this.harnessRefreshInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.harnessRefreshInFlight === run) {
+        this.harnessRefreshInFlight = null;
+      }
+    }
+  }
+
   private async refreshProbes(): Promise<void> {
-    this.cachedProbes = await this.registry.probeAll();
+    await this.refreshHarnesses({ reason: "probe" });
   }
 
   private broadcast(event: DaemonEvent): void {
@@ -19959,7 +20723,8 @@ function normalizeLegacyStatus(raw: string): AgentSession["status"] {
     raw === "completed" ||
     raw === "quota_limited" ||
     raw === "stopped" ||
-    raw === "crashed"
+    raw === "crashed" ||
+    raw === "error"
   ) {
     return raw;
   }
