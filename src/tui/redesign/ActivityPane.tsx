@@ -39,6 +39,8 @@ export function requestKindWord(kind: ActivityItem["kind"]): string {
       return "cleanup";
     case "session_error":
       return "error";
+    case "interrupted_turn":
+      return "interrupted";
     case "undelivered_message":
       return "undelivered";
     case "pending_upgrade":
@@ -176,10 +178,12 @@ export const ActivityPane = memo(function ActivityPane({
                     ? item.title.includes("crashed")
                       ? "Enter opens the agent; run `hq2 start <name>` or press r to resume."
                       : "Enter opens the agent; install the CLI and hq2 will detect it."
-                    : item.kind === "undelivered_message"
+                    : item.kind === "interrupted_turn"
+                      ? "Enter opens the thread; resume an agent to inspect work and continue."
+                      : item.kind === "undelivered_message"
                       ? "No agent received this message; restart or add an agent."
                       : item.kind === "pending_upgrade"
-                        ? "Run `hq2 restart` when agents are idle (or rerun `install.sh --force-restart`)."
+                        ? item.detail || "Run hq2 restart when agents are idle (or install.sh --force-restart)."
                         : item.kind === "chatter_hold"
                           ? "Held wakes deliver once the chatter window clears, or post in the channel to flush now."
                           : LIT_HELP,

@@ -20,6 +20,10 @@ export interface Hq2ClientOptions {
   hq2Home?: string;
   autoStart?: boolean;
   connectTimeoutMs?: number;
+  /** Automatically reconnect and emit a fresh snapshot when hq2d restarts while listeners are subscribed (default: true). */
+  autoReconnect?: boolean;
+  /** Base reconnect polling interval in ms after a daemon disconnect (default: 200). */
+  reconnectIntervalMs?: number;
 }
 
 export interface DaemonEndpoint {
@@ -307,7 +311,14 @@ export class Hq2Client {
   private readonly hq2Home: string;
   private readonly autoStart: boolean;
   private readonly connectTimeoutMs: number;
+  private readonly autoReconnect: boolean;
+  private readonly reconnectIntervalMs: number;
   private readonly eventListeners = new Set<(event: DaemonEvent) => void>();
+  private closedByUser = false;
+  private hasConnectedOnce = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
+  private connectAttemptPromise: Promise<void> | null = null;
 
   constructor(options?: Hq2ClientOptions) {
     const endpoint = resolveDaemonEndpoint({ hq2Home: options?.hq2Home });
@@ -316,6 +327,8 @@ export class Hq2Client {
     this.pidPath = endpoint.pidPath;
     this.autoStart = options?.autoStart ?? true;
     this.connectTimeoutMs = options?.connectTimeoutMs ?? 8_000;
+    this.autoReconnect = options?.autoReconnect ?? true;
+    this.reconnectIntervalMs = Math.max(25, options?.reconnectIntervalMs ?? 200);
   }
 
   get handshake(): Hq2HandshakePayload | null {
@@ -327,6 +340,7 @@ export class Hq2Client {
   }
 
   async connect(): Promise<void> {
+    this.closedByUser = false;
     if (this.peer && !this.peer.isClosed) return;
 
     let initialError: unknown;
@@ -420,58 +434,173 @@ export class Hq2Client {
 
   onEvent(listener: (event: DaemonEvent) => void): () => void {
     this.eventListeners.add(listener);
+    if (
+      !this.closedByUser &&
+      this.autoReconnect &&
+      this.hasConnectedOnce &&
+      (!this.peer || this.peer.isClosed)
+    ) {
+      this.scheduleReconnect();
+    }
     return () => {
       this.eventListeners.delete(listener);
+      if (this.eventListeners.size === 0) {
+        this.clearReconnectTimer();
+      }
     };
   }
 
   close(): void {
-    if (this.peer) {
-      this.peer.dispose();
-      this.peer = null;
-    }
-    if (this.socket) {
-      this.socket.destroy();
-      this.socket = null;
-    }
+    this.closedByUser = true;
+    this.clearReconnectTimer();
+    const peer = this.peer;
+    const socket = this.socket;
+    this.peer = null;
+    this.socket = null;
     this.handshakeMeta = null;
+    if (peer) {
+      peer.dispose();
+    }
+    if (socket) {
+      socket.destroy();
+      socket.unref?.();
+    }
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (
+      this.closedByUser ||
+      !this.autoReconnect ||
+      this.eventListeners.size === 0 ||
+      this.reconnectTimer ||
+      (this.peer && !this.peer.isClosed)
+    ) {
+      return;
+    }
+    const backoff = Math.min(
+      2_000,
+      Math.round(this.reconnectIntervalMs * Math.pow(1.5, Math.min(this.reconnectAttempts, 6))),
+    );
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.closedByUser || this.eventListeners.size === 0) return;
+      if (this.peer && !this.peer.isClosed) return;
+      this.reconnectAttempts += 1;
+      void this.tryConnectOnce().catch(() => {
+        if (!this.closedByUser && this.eventListeners.size > 0 && (!this.peer || this.peer.isClosed)) {
+          this.scheduleReconnect();
+        }
+      });
+    }, backoff);
+    this.reconnectTimer.unref?.();
+  }
+
+  private async emitFreshSnapshot(peer: NdjsonRpcPeer): Promise<void> {
+    if (this.closedByUser || this.peer !== peer || peer.isClosed || this.eventListeners.size === 0) {
+      return;
+    }
+    try {
+      const snapshot = await peer.call<DaemonSnapshot>("snapshot", undefined, 10_000);
+      if (this.closedByUser || this.peer !== peer || peer.isClosed) return;
+      for (const listener of this.eventListeners) {
+        try {
+          listener({ type: "snapshot", snapshot });
+        } catch {
+          // ignore subscriber errors
+        }
+      }
+    } catch {
+      // If the new daemon dropped immediately, peer.onClose will trigger another reconnect.
+    }
   }
 
   private async tryConnectOnce(): Promise<void> {
-    const socket = await connectUnixSocket(this.socketPath);
+    if (this.peer && !this.peer.isClosed) return;
+    if (this.connectAttemptPromise) {
+      return this.connectAttemptPromise;
+    }
+    const attempt = (async () => {
+      const socket = await connectUnixSocket(this.socketPath);
 
-    const peer = new NdjsonRpcPeer(socket, socket, {
-      role: "client",
-      requireHandshake: true,
-    });
+      const peer = new NdjsonRpcPeer(socket, socket, {
+        role: "client",
+        requireHandshake: true,
+      });
 
-    peer.onEvent((evt) => {
-      for (const listener of this.eventListeners) {
-        listener(evt as DaemonEvent);
-      }
-    });
+      peer.onEvent((evt) => {
+        for (const listener of this.eventListeners) {
+          listener(evt as DaemonEvent);
+        }
+      });
 
-    try {
-      const meta = await peer.waitForHandshake(5_000);
-      // Preview CLI MUST refuse to talk to a non-preview (stable) daemon (reviews 472, 473, 474)!
-      if (process.env.HQ2_PREVIEW === "1" && !meta.previewMode) {
-        throw new Error(
-          `Preview CLI reached a non-preview hq2 daemon (pid ${meta.pid}) at ${this.socketPath}. Refusing to mix versions — launch with \`hq2 preview\`.`,
-        );
-      }
-      if (meta.previewMode) {
-        await peer.call("client.hello", {
-          previewMode: true,
-          buildTag: "redesign-preview",
+      try {
+        const meta = await peer.waitForHandshake(5_000);
+        // Preview CLI MUST refuse to talk to a non-preview (stable) daemon (reviews 472, 473, 474)!
+        if (process.env.HQ2_PREVIEW === "1" && !meta.previewMode) {
+          throw new Error(
+            `Preview CLI reached a non-preview hq2 daemon (pid ${meta.pid}) at ${this.socketPath}. Refusing to mix versions — launch with \`hq2 preview\`.`,
+          );
+        }
+        if (meta.previewMode) {
+          await peer.call("client.hello", {
+            previewMode: true,
+            buildTag: "redesign-preview",
+          });
+        }
+        if (this.closedByUser) {
+          peer.dispose();
+          socket.destroy();
+          socket.unref?.();
+          return;
+        }
+        const wasReconnect = this.hasConnectedOnce;
+        this.socket = socket;
+        this.peer = peer;
+        this.handshakeMeta = meta;
+        this.hasConnectedOnce = true;
+        this.reconnectAttempts = 0;
+        this.clearReconnectTimer();
+
+        peer.onClose(() => {
+          if (this.peer === peer) {
+            this.peer = null;
+            this.socket = null;
+            this.handshakeMeta = null;
+          }
+          if (!socket.destroyed) {
+            socket.destroy();
+          }
+          socket.unref?.();
+          if (!this.closedByUser && this.autoReconnect && this.eventListeners.size > 0) {
+            this.scheduleReconnect();
+          }
         });
+
+        if (wasReconnect && this.eventListeners.size > 0) {
+          void this.emitFreshSnapshot(peer);
+        }
+      } catch (err) {
+        peer.dispose();
+        socket.destroy();
+        socket.unref?.();
+        throw err;
       }
-      this.socket = socket;
-      this.peer = peer;
-      this.handshakeMeta = meta;
-    } catch (err) {
-      peer.dispose();
-      socket.destroy();
-      throw err;
+    })();
+
+    this.connectAttemptPromise = attempt;
+    try {
+      await attempt;
+    } finally {
+      if (this.connectAttemptPromise === attempt) {
+        this.connectAttemptPromise = null;
+      }
     }
   }
 }

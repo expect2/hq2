@@ -323,6 +323,7 @@ export class WorkspaceStore {
       by: msg.by,
       labels: msg.labels,
       sessionId: msg.sessionId,
+      ...(msg.idempotencyKey ? { idempotencyKey: msg.idempotencyKey } : {}),
       ...(msg.roleDelivery ? { roleDelivery: msg.roleDelivery } : {}),
       localOnly: true,
     };
@@ -331,7 +332,9 @@ export class WorkspaceStore {
       messages: [],
       updatedAt: now,
     };
-    const existing = store.messages.find((m) => m.id === full.id);
+    const existing = store.messages.find(
+      (m) => m.id === full.id || (Boolean(full.idempotencyKey) && m.idempotencyKey === full.idempotencyKey),
+    );
     if (existing) {
       return existing;
     }
@@ -340,6 +343,31 @@ export class WorkspaceStore {
     this.state.localConversations[conversationId] = store;
     this.save();
     return full;
+  }
+
+  findLocalMessageByIdempotencyKey(
+    conversationId: string,
+    idempotencyKey: string,
+  ): LocalConversationMessage | undefined {
+    const cleanKey = idempotencyKey.trim();
+    if (!cleanKey) return undefined;
+    const store = this.state.localConversations[conversationId];
+    return store?.messages.find((m) => m.idempotencyKey === cleanKey);
+  }
+
+  removeLocalMessage(conversationId: string, messageId: string): boolean {
+    const store = this.state.localConversations[conversationId];
+    if (!store) return false;
+    const idx = store.messages.findIndex((m) => m.id === messageId);
+    if (idx < 0) return false;
+    store.messages.splice(idx, 1);
+    if (store.messages.length === 0) {
+      delete this.state.localConversations[conversationId];
+    } else {
+      store.updatedAt = new Date().toISOString();
+    }
+    this.save();
+    return true;
   }
 
   /**

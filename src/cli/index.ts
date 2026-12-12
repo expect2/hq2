@@ -372,6 +372,7 @@ export async function runCli(argv: string[]): Promise<void> {
         if (process.platform === "linux" && diag.linuxLinger === undefined) {
           diag.linuxLinger = await checkLinuxLingerStatus();
         }
+        enrichDiagnosticsWithBuildInfo(diag, HQ2_BUILD_ID);
         if (flags.has("json")) {
           console.log(JSON.stringify(diag, null, 2));
         } else {
@@ -4549,6 +4550,20 @@ export function formatDaemonConnectFailureDiagnosis(
   return `Could not connect to hq2d at ${paths.socketPath}, although pid ${pidInfo.pid} in ${paths.pidPath} appears to be hq2d. It may still be starting up or unresponsive — check ${paths.logPath} or run \`hq2 restart\`.`;
 }
 
+export function enrichDiagnosticsWithBuildInfo(
+  diag: Record<string, unknown>,
+  cliBuildId: string = HQ2_BUILD_ID,
+): Record<string, unknown> {
+  const daemonBuildId =
+    typeof diag.daemonBuildId === "string" && diag.daemonBuildId.trim().length > 0
+      ? diag.daemonBuildId.trim()
+      : null;
+  diag.daemonBuildId = daemonBuildId;
+  diag.cliBuildId = cliBuildId;
+  diag.buildMismatch = Boolean(cliBuildId !== "dev" && daemonBuildId !== cliBuildId);
+  return diag;
+}
+
 export function printDiagnosticsSummary(diag: Record<string, unknown>): void {
   const logs = (diag.logs ?? {}) as Record<string, string>;
   const board = (diag.board ?? {}) as { configured?: boolean; target?: string };
@@ -4564,8 +4579,25 @@ export function printDiagnosticsSummary(diag: Record<string, unknown>): void {
     | undefined;
   const daemonErrs = (diag.recentDaemonErrors ?? []) as string[];
   const tuiErrs = (diag.recentTuiErrors ?? []) as string[];
+  const daemonBuildId =
+    typeof diag.daemonBuildId === "string" && diag.daemonBuildId.trim().length > 0
+      ? diag.daemonBuildId.trim()
+      : null;
+  const cliBuildId =
+    typeof diag.cliBuildId === "string" && diag.cliBuildId.trim().length > 0
+      ? diag.cliBuildId.trim()
+      : HQ2_BUILD_ID;
+  const buildMismatch =
+    typeof diag.buildMismatch === "boolean"
+      ? diag.buildMismatch
+      : Boolean(cliBuildId !== "dev" && daemonBuildId !== cliBuildId);
 
   console.log(`hq2 Diagnostics (hq2d pid=${String(diag.daemonPid ?? "?")} · host=${String(diag.hostAlias ?? "local")})`);
+  console.log(`  Daemon build: ${daemonBuildId ?? "unknown"}`);
+  console.log(`  CLI build: ${cliBuildId}`);
+  if (buildMismatch) {
+    console.log("  Build mismatch — if you just upgraded, run `hq2 restart` when agents are idle.");
+  }
   console.log(`  home:        ${String(diag.hq2Home ?? "")}`);
   console.log(`  socket:      ${String(diag.socketPath ?? "")}`);
   console.log(

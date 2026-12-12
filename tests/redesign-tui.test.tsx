@@ -5,6 +5,7 @@ import type { ScrollBoxRenderable, TextareaRenderable } from "@opentui/core";
 import { createRef, useState } from "react";
 import { deriveArtifactCardActions } from "../src/shared/artifacts.js";
 import { describe, expect, it, vi } from "vitest";
+import { Hq2Daemon } from "../src/daemon/index.js";
 import { ProtocolSessionManager } from "../src/daemon/protocol-runner.js";
 import type {
   AgentSession,
@@ -14,8 +15,12 @@ import type {
   DaemonSnapshot,
   PendingInteraction,
   SessionTranscriptSnapshot,
+  Team,
 } from "../src/shared/protocol.js";
-import { createEmptyWorkspaceState } from "../src/shared/workspace.js";
+import {
+  createEmptyWorkspaceState,
+  type LocalConversationMessage,
+} from "../src/shared/workspace.js";
 import { buildThreadSummaries } from "../src/daemon/board-router.js";
 import {
   buildActivityItems,
@@ -1994,9 +1999,9 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     try {
       await tui.settle();
       const initial = tui.lastFrame();
-      // 1. Mismatch banner fits completely at 80 cols, targets exact daemonPid, and NEVER instructs `kill <pid>` (review 644, R5)
-      expect(initial).toContain("Older preview daemon (pid 4242)");
-      expect(initial).toContain("hq2 restart, relaunch");
+      // 1. Mismatch banner targets exact daemonPid, uses R12 neutral equality-only wording, and NEVER instructs `kill <pid>` (review 644, R5, R12)
+      expect(initial).toContain("This window and the preview service are different builds (pid 4242)");
+      expect(initial).not.toContain("Older preview daemon");
       expect(initial).not.toContain("kill 4242");
       expect(initial).not.toContain("~/.hq2-preview");
       // 2. Empty welcome screen shows the retrofuture hq2 branding (wordmark + 80-col compact trail badge) & neutral controls (reviews 654, 655, 666)
@@ -2082,7 +2087,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       tuiSlash.unmount();
     }
 
-    // 5b. R5: daemon build mismatch banner distinguishes newer/updated vs changed vs older daemon and NEVER tells the user to `kill <pid>`
+    // 5b. R12 (+R5): daemon build mismatch banner compares equality ONLY (never orders timestamps, never instructs `kill <pid>`)
     const newerSnap = makeSnapshot({
       daemonPid: 5150,
       daemonBuildId: "bbb2222-2000",
@@ -2096,41 +2101,53 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
         cwd="/repo"
         clientBuildId="aaa1111-1000"
       />,
-      { columns: 90, rows: 24 },
+      { columns: 160, rows: 24 },
     );
     try {
       await tuiNewer.settle();
       const frame = tuiNewer.lastFrame();
-      expect(frame).toContain("Daemon updated (pid 5150) — /quit and relaunch hq2");
+      expect(frame).toContain(
+        "▲ This window and the background service are different builds (pid 5150). If you just upgraded, run hq2 restart when agents are idle, then relaunch.",
+      );
       expect(frame).not.toContain("Older daemon");
+      expect(frame).not.toContain("Daemon updated");
       expect(frame).not.toContain("kill 5150");
     } finally {
       tuiNewer.unmount();
     }
 
-    const dirtySnap = makeSnapshot({
+    const missingBuildSnap = makeSnapshot({
       daemonPid: 6160,
-      daemonBuildId: "bbb2222-dirty-deadbeef",
+      daemonBuildId: undefined,
       teams: [],
       sessions: [],
     });
-    const tuiDirty = await renderTui(
+    const { backend: missingBackend } = makeBackend(missingBuildSnap);
+    const tuiMissing = await renderTui(
       <WorkspaceApp
-        initialSnapshot={dirtySnap}
-        backend={makeBackend(dirtySnap).backend}
+        initialSnapshot={missingBuildSnap}
+        backend={missingBackend}
         cwd="/repo"
         clientBuildId="aaa1111-1000"
       />,
-      { columns: 90, rows: 24 },
+      { columns: 160, rows: 24 },
     );
     try {
-      await tuiDirty.settle();
-      const frame = tuiDirty.lastFrame();
-      expect(frame).toContain("Daemon build changed (pid 6160) — /quit and relaunch hq2");
-      expect(frame).not.toContain("Older daemon");
+      await tuiMissing.settle();
+      const frame = tuiMissing.lastFrame();
+      expect(frame).toContain(
+        "▲ This window and the background service are different builds (pid 6160). If you just upgraded, run hq2 restart when agents are idle, then relaunch.",
+      );
       expect(frame).not.toContain("kill 6160");
+      // Once snapshot reports matching buildId, banner hides immediately
+      missingBackend.emit({
+        type: "snapshot",
+        snapshot: { ...missingBuildSnap, daemonBuildId: "aaa1111-1000" },
+      });
+      await tuiMissing.settle();
+      expect(tuiMissing.lastFrame()).not.toContain("different builds");
     } finally {
-      tuiDirty.unmount();
+      tuiMissing.unmount();
     }
 
     // 6. Ctrl+K registers Remove group & Interrupt; standalone /watch opens Watching WITHOUT attachSession (review 646)
@@ -5947,6 +5964,425 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(postBoardMessage).toHaveBeenCalledWith(teamB.boardChannel, "LATERDRAFT");
     } finally {
       await decTui.unmount();
+    }
+  });
+
+  it("R14: pressing Enter with all team agents explicitly stopped confirms save only after persistence, keeps agents stopped, survives reopen, and preserves draft on failure", async () => {
+    const team: Team = {
+      id: "t_stopped_r14",
+      name: "ops",
+      boardChannel: "hq/ops",
+      cwd: "/repo",
+      createdAt: "2026-12-12T10:00:00Z",
+    };
+    const stoppedA = makeAgent("s_stop_a", "alpha", {
+      teamId: team.id,
+      desiredState: "stopped",
+      status: "stopped",
+    });
+    const stoppedB = makeAgent("s_stop_b", "beta", {
+      teamId: team.id,
+      desiredState: "stopped",
+      status: "stopped",
+    });
+    const convId = `team:${team.id}`;
+    const snap = makeSnapshot({
+      boardConfigured: false,
+      teams: [team],
+      sessions: [stoppedA, stoppedB],
+      workspace: {
+        ...createEmptyWorkspaceState(),
+        lastConversationId: convId,
+      },
+    });
+
+    const startSessionSpy = vi.fn(async () => {});
+    let resolveSave!: (val: unknown) => void;
+    let rejectSave!: (err: Error) => void;
+    let attempt = 0;
+    const persistedMessages: LocalConversationMessage[] = [];
+    const sendLocalConversationPost = vi.fn(
+      (params: { conversationId: string; text: string }) =>
+        new Promise<unknown>((resolve, reject) => {
+          attempt += 1;
+          if (attempt === 1) {
+            resolveSave = resolve;
+          } else {
+            rejectSave = reject;
+          }
+          void params;
+        }),
+    );
+
+    const { backend } = makeBackend(snap, {
+      sendLocalConversationPost: sendLocalConversationPost as never,
+      getLocalMessages: async () => [...persistedMessages],
+      startSession: startSessionSpy,
+    });
+
+    const tui = await renderTui(
+      <WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />,
+      { columns: 140, rows: 32 },
+    );
+    try {
+      await tui.settle();
+      // Before pressing Enter, composer does NOT falsely claim "message saved"
+      expect(tui.lastFrame()).toContain("No agent running · message will be saved");
+      expect(tui.lastFrame()).not.toContain("No agent is running — message saved");
+
+      // Type message and press Enter
+      await keys(tui, "Save while all stopped", "\r");
+      await tui.settle();
+      expect(sendLocalConversationPost).toHaveBeenCalledTimes(1);
+      // While persistence RPC is still in-flight, NEVER show the "message saved" toast yet!
+      expect(tui.lastFrame()).not.toContain("No agent is running — message saved");
+      expect(startSessionSpy).not.toHaveBeenCalled();
+
+      // Confirm daemon persisted both workspace message and heldRoleMessages
+      const savedMsg: LocalConversationMessage = {
+        id: "local_r14_1",
+        channel: team.boardChannel,
+        text: "Save while all stopped",
+        createdAt: "2026-12-12T10:01:00Z",
+        by: { name: "you" },
+        localOnly: true,
+        roleDelivery: { conversationId: convId, channel: team.boardChannel },
+      };
+      persistedMessages.push(savedMsg);
+      const undeliveredReason =
+        "No agent is running — message saved; start one with `hq2 start alpha` (or `hq2 team start ops`).";
+      const updatedSnap: DaemonSnapshot = {
+        ...snap,
+        heldRoleMessages: [
+          {
+            id: "held_r14_1",
+            conversationId: convId,
+            channel: team.boardChannel,
+            threadId: savedMsg.id,
+            sourceMessageId: savedMsg.id,
+            author: "you",
+            summary: savedMsg.text,
+            text: savedMsg.text,
+            createdAt: savedMsg.createdAt,
+            receivedAt: savedMsg.createdAt,
+            isHuman: true,
+          },
+        ],
+        workspace: {
+          ...snap.workspace!,
+          localConversations: {
+            [convId]: {
+              conversationId: convId,
+              messages: [...persistedMessages],
+              updatedAt: savedMsg.createdAt,
+            },
+          },
+        },
+      };
+      backend.emit({ type: "snapshot", snapshot: updatedSnap });
+      resolveSave({
+        message: {
+          ...savedMsg,
+          hq2Delivery: {
+            deliveredSessionIds: [],
+            steeredSessionIds: [],
+            queuedSessionIds: [],
+            held: true,
+            undeliveredReason,
+          },
+        },
+        deliveredSessionIds: [],
+        steeredSessionIds: [],
+        queuedSessionIds: [],
+        stoppedTargetNames: ["alpha"],
+        held: true,
+        undeliveredReason,
+      });
+      await tui.settle();
+
+      // Saved toast appears ONLY after persistence confirmed; agents stayed stopped!
+      expect(tui.lastFrame()).toContain("No agent is running — message saved");
+      expect(startSessionSpy).not.toHaveBeenCalled();
+
+      // Failed persistence MUST preserve composer text and show error (never "saved")!
+      await keys(tui, "Must keep on failure", "\r");
+      await tui.settle();
+      expect(sendLocalConversationPost).toHaveBeenCalledTimes(2);
+      rejectSave(new Error("Disk full saving workspace.json"));
+      await tui.settle();
+      expect(tui.lastFrame()).toContain("Disk full saving workspace.json");
+      expect(tui.lastFrame()).toContain("Must keep on failure");
+
+      // Reopening the TUI shows both the saved message in the team AND the undelivered_message Activity item!
+      const reopenedSnap: DaemonSnapshot = {
+        ...updatedSnap,
+        workspace: { ...updatedSnap.workspace!, lastConversationId: "activity" },
+      };
+      const tuiReopened = await renderTui(
+        <WorkspaceApp
+          backend={makeBackend(reopenedSnap, { getLocalMessages: async () => [...persistedMessages] }).backend}
+          initialSnapshot={reopenedSnap}
+          cwd="/repo"
+        />,
+        { columns: 140, rows: 32 },
+      );
+      try {
+        await tuiReopened.settle();
+        expect(tuiReopened.lastFrame()).toContain("Save while all stopped");
+        expect(tuiReopened.lastFrame()).toContain("undelivered");
+      } finally {
+        await tuiReopened.unmount();
+      }
+    } finally {
+      await tui.unmount();
+    }
+  });
+
+  it("R14 (A102@2): both channel and thread local composers thread idempotencyKey cleanly across normal sends, lost-before-save, lost-after-save retries, intentional duplicates, and edited restores", async () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), "hq2-r14-a102v2-"));
+    const team: Team = {
+      id: "t_r14_idem",
+      name: "ops",
+      boardChannel: "hq/ops",
+      cwd: "/repo",
+      createdAt: "2026-12-12T10:00:00Z",
+    };
+    const elsewhereTeam: Team = {
+      id: "t_r14_elsewhere",
+      name: "elsewhere",
+      boardChannel: "hq/elsewhere",
+      cwd: "/repo",
+      createdAt: "2026-12-12T10:00:01Z",
+    };
+    const convId = `team:${team.id}`;
+    const stoppedA = makeAgent("s_idem_a", "alpha", {
+      teamId: team.id,
+      desiredState: "stopped",
+      status: "stopped",
+    });
+    const stoppedB = makeAgent("s_idem_b", "beta", {
+      teamId: team.id,
+      desiredState: "stopped",
+      status: "stopped",
+    });
+    writeFileSync(
+      join(tmpHome, "state.json"),
+      JSON.stringify(
+        {
+          version: 1,
+          teams: [team, elsewhereTeam],
+          sessions: [stoppedA, stoppedB],
+          hosts: [],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    writeFileSync(join(tmpHome, "config.json"), JSON.stringify({}, null, 2), "utf8");
+
+    const daemon = new Hq2Daemon({
+      hq2Home: tmpHome,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+    });
+
+    type FaultMode = "none" | "lost-before-save" | "lost-after-save";
+    let nextFault: FaultMode = "none";
+    const recordedCalls: Array<{
+      conversationId: string;
+      threadId?: string;
+      text: string;
+      idempotencyKey?: string;
+    }> = [];
+
+    const makeLiveSnapshot = (): DaemonSnapshot => {
+      const s = daemon.getSnapshot();
+      return {
+        ...s,
+        boardConfigured: false,
+        workspace: {
+          ...(s.workspace ?? createEmptyWorkspaceState()),
+          lastConversationId: convId,
+        },
+      };
+    };
+
+    try {
+      // Seed an existing local thread root so we can test BOTH the channel composer and the thread composer!
+      const seedRoot = daemon.workspaceStore.appendLocalMessage(convId, {
+        channel: team.boardChannel,
+        text: "Seed thread root",
+        by: { name: "you" },
+      });
+
+      const runComposerCases = async (surface: "channel" | "thread") => {
+        recordedCalls.length = 0;
+        const beforeMessages = daemon.workspaceStore.getLocalMessages(convId).length;
+        const beforeHeld = (daemon.getSnapshot().heldRoleMessages ?? []).length;
+
+        const initSnap = makeLiveSnapshot();
+        const { backend } = makeBackend(initSnap, {
+          getSnapshot: async () => makeLiveSnapshot(),
+          getLocalMessages: async (cid) => daemon.workspaceStore.getLocalMessages(cid),
+          sendLocalConversationPost: async (params) => {
+            recordedCalls.push({ ...params });
+            const mode = nextFault;
+            nextFault = "none";
+            if (mode === "lost-before-save") {
+              throw new Error("RPC dropped before daemon write");
+            }
+            const res = await daemon.sendLocalConversationPost(params);
+            backend.emit({ type: "snapshot", snapshot: makeLiveSnapshot() });
+            if (mode === "lost-after-save") {
+              throw new Error("RPC response lost after daemon write");
+            }
+            return res;
+          },
+        });
+
+        const tui = await renderTui(
+          <WorkspaceApp backend={backend} initialSnapshot={initSnap} cwd="/repo" />,
+          { columns: 140, rows: 34 },
+        );
+        try {
+          await tui.settle();
+          if (surface === "thread") {
+            // Open the seeded local thread and focus the thread reply composer:
+            // From empty main box: Esc (READING on thread list) -> Enter opens the selected thread (focusing panel-composer)
+            await keys(tui, ESC, "\r");
+            await tui.settle();
+            await tui.settle();
+            expect(tui.lastFrame()).toContain("Reply in this thread");
+          }
+
+          // 1. Normal send + intentional identical send -> 2 distinct messages, 2 distinct idempotencyKeys
+          await keys(tui, "Alpha ping", "\r");
+          await tui.settle();
+          await keys(tui, "Alpha ping", "\r");
+          await tui.settle();
+
+          expect(recordedCalls).toHaveLength(2);
+          expect(recordedCalls[0]!.idempotencyKey).toBeTruthy();
+          expect(recordedCalls[1]!.idempotencyKey).toBeTruthy();
+          expect(recordedCalls[1]!.idempotencyKey).not.toBe(recordedCalls[0]!.idempotencyKey);
+          if (surface === "thread") {
+            expect(recordedCalls[0]!.threadId).toBe(seedRoot.id);
+            expect(recordedCalls[1]!.threadId).toBe(seedRoot.id);
+          }
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 2);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 2);
+
+          // 2. Lost-before-save + retry (1 msg, 1 held, reused key) + intentional identical send (2 msgs, fresh key)
+          nextFault = "lost-before-save";
+          await keys(tui, "Before save msg", "\r");
+          await tui.settle();
+          expect(tui.lastFrame()).toContain("RPC dropped before daemon write");
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 2);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 2);
+
+          // Press Enter to retry untouched restored draft -> reuses exact same idempotencyKey!
+          await keys(tui, "\r");
+          await tui.settle();
+          expect(recordedCalls).toHaveLength(4);
+          expect(recordedCalls[3]!.idempotencyKey).toBe(recordedCalls[2]!.idempotencyKey);
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 3);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 3);
+
+          // Subsequent intentional identical send -> fresh idempotencyKey, creates another message!
+          await keys(tui, "Before save msg", "\r");
+          await tui.settle();
+          expect(recordedCalls).toHaveLength(5);
+          expect(recordedCalls[4]!.idempotencyKey).not.toBe(recordedCalls[3]!.idempotencyKey);
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 4);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 4);
+
+          // 3. Lost-after-save + retry (1 msg, 1 held, reused key) + intentional identical send (2 msgs, fresh key)
+          nextFault = "lost-after-save";
+          await keys(tui, "After save msg", "\r");
+          await tui.settle();
+          expect(tui.lastFrame()).toContain("RPC response lost after daemon write");
+          // Daemon persisted 1 message + 1 held entry before response dropped
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 5);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 5);
+
+          // Press Enter to retry untouched restored draft -> reuses idempotencyKey -> STILL 1 msg, 1 held!
+          await keys(tui, "\r");
+          await tui.settle();
+          expect(recordedCalls).toHaveLength(7);
+          expect(recordedCalls[6]!.idempotencyKey).toBe(recordedCalls[5]!.idempotencyKey);
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 5);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 5);
+
+          // Subsequent intentional identical send -> fresh idempotencyKey -> creates second message!
+          await keys(tui, "After save msg", "\r");
+          await tui.settle();
+          expect(recordedCalls).toHaveLength(8);
+          expect(recordedCalls[7]!.idempotencyKey).not.toBe(recordedCalls[6]!.idempotencyKey);
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 6);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 6);
+
+          // 4. Editing a restored draft (even Backspace + retype same char!) mints a fresh idempotencyKey!
+          nextFault = "lost-after-save";
+          await keys(tui, "Edit restoreX", "\r");
+          await tui.settle();
+          expect(recordedCalls).toHaveLength(9);
+          const failedKey = recordedCalls[8]!.idempotencyKey;
+          // User edits restored draft (Backspace 'X' then retype 'X') -> clears pending submission key!
+          await keys(tui, "\x7f", "X", "\r");
+          await tui.settle();
+          expect(recordedCalls).toHaveLength(10);
+          expect(recordedCalls[9]!.text).toBe("Edit restoreX");
+          expect(recordedCalls[9]!.idempotencyKey).not.toBe(failedKey);
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 8);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 8);
+
+          // 5. Navigating away via Ctrl+K and returning preserves the retry idempotencyKey for the untouched draft (A102@3)!
+          nextFault = "lost-after-save";
+          await keys(tui, "Switch retry msg", "\r");
+          await tui.settle();
+          expect(recordedCalls).toHaveLength(11);
+          const navFailedKey = recordedCalls[10]!.idempotencyKey;
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 9);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 9);
+
+          await keys(tui, CTRL_K, ..."elsewhere", "\r");
+          await tui.settle();
+          expect(tui.lastFrame()).toContain("New thread in #elsewhere");
+          await keys(tui, CTRL_K, ...team.name, "\r");
+          await tui.settle();
+          if (surface === "thread" && !tui.lastFrame().includes("Reply in this thread")) {
+            await keys(tui, ESC, "\r");
+            await tui.settle();
+          }
+          expect(tui.lastFrame()).toContain("Switch retry msg");
+          await keys(tui, "\r");
+          await tui.settle();
+          expect(recordedCalls).toHaveLength(12);
+          expect(recordedCalls[11]!.idempotencyKey).toBe(navFailedKey);
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 9);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 9);
+
+          // Subsequent intentional identical send after navigation retry -> fresh idempotencyKey!
+          await keys(tui, "Switch retry msg", "\r");
+          await tui.settle();
+          expect(recordedCalls).toHaveLength(13);
+          expect(recordedCalls[12]!.idempotencyKey).not.toBe(navFailedKey);
+          expect(daemon.workspaceStore.getLocalMessages(convId)).toHaveLength(beforeMessages + 10);
+          expect(daemon.getSnapshot().heldRoleMessages ?? []).toHaveLength(beforeHeld + 10);
+        } finally {
+          await tui.unmount();
+        }
+      };
+
+      await runComposerCases("channel");
+      await runComposerCases("thread");
+    } finally {
+      await daemon.shutdown();
+      rmSync(tmpHome, { recursive: true, force: true });
     }
   });
 });

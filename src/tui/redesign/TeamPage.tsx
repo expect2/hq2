@@ -53,6 +53,7 @@ export interface TeamPageProps {
   resolveAudience: (draftText: string) => ComposerAudiencePreview;
   computeCompletions?: (draftText: string) => PromptCompletionItem[];
   onSubmitDraft: (plainText: string) => void;
+  onUserDraftEdit?: (draftKey: string, nextText: string) => void;
   sending?: boolean;
   textareaRef?: MutableRefObject<TextareaRenderable | null>;
   promptControlRef?: MutableRefObject<PromptBoxHandle | null>;
@@ -657,6 +658,7 @@ export const TeamPage = memo(function TeamPage(props: TeamPageProps) {
         resolveAudience={props.resolveAudience}
         computeCompletions={props.computeCompletions}
         onSubmit={props.onSubmitDraft}
+        onUserDraftEdit={props.onUserDraftEdit}
         sending={props.sending}
         textareaRef={props.textareaRef}
         controlRef={props.promptControlRef}

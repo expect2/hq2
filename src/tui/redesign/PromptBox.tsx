@@ -45,6 +45,8 @@ export interface PromptBoxProps {
   computeCompletions?: (draftText: string) => PromptCompletionItem[];
   /** Native Enter submit handler receiving the live `plainText` straight from `<textarea>`. */
   onSubmit: (plainText: string) => void;
+  /** Fired only on user edits to the draft (never on programmatic `controlRef.setText` restores/clears). */
+  onUserDraftEdit?: (draftKey: string, nextText: string) => void;
   extraTopBar?: { label: string; actionLabel?: string; onAction?: () => void } | null;
   sending?: boolean;
   /** Maximum visible wrapped lines before internal scrolling kicks in (default 6; 4 on 24-row terminals, 8 on tall terminals). */
@@ -93,6 +95,7 @@ export const PromptBox = memo(function PromptBox({
   resolveAudience,
   computeCompletions,
   onSubmit,
+  onUserDraftEdit,
   extraTopBar,
   sending,
   maxLines = 6,
@@ -109,6 +112,7 @@ export const PromptBox = memo(function PromptBox({
   // Sync local derived display state when switching destination (or remounting)
   useEffect(() => {
     const saved = draftsRef.current[draftKey] ?? "";
+    lastProgrammaticTextRef.current = null;
     setDerivedText(saved);
     setCompletionIndex(0);
   }, [draftKey, draftsRef]);
@@ -147,11 +151,25 @@ export const PromptBox = memo(function PromptBox({
   draftKeyRef.current = draftKey;
   const onSubmitRef = useRef(onSubmit);
   onSubmitRef.current = onSubmit;
+  const onUserDraftEditRef = useRef(onUserDraftEdit);
+  onUserDraftEditRef.current = onUserDraftEdit;
+  const programmaticSyncRef = useRef(false);
+  const lastProgrammaticTextRef = useRef<string | null>(null);
 
   const applyProgrammaticText = useCallback(
     (next: string) => {
       draftsRef.current[draftKeyRef.current] = next;
-      syncTextareaValue(effectiveTextareaRef.current, next);
+      const node = effectiveTextareaRef.current;
+      const willChange = Boolean(node && !node.isDestroyed && node.plainText !== next);
+      if (willChange) {
+        lastProgrammaticTextRef.current = next;
+      }
+      programmaticSyncRef.current = true;
+      try {
+        syncTextareaValue(node, next);
+      } finally {
+        programmaticSyncRef.current = false;
+      }
       setDerivedText(next);
       setCompletionIndex(0);
     },
@@ -163,6 +181,7 @@ export const PromptBox = memo(function PromptBox({
       const node = effectiveTextareaRef.current;
       const live = node && !node.isDestroyed ? node.plainText : (draftsRef.current[draftKeyRef.current] ?? "");
       const next = insertCompletionText(live, item);
+      onUserDraftEditRef.current?.(draftKeyRef.current, next);
       applyProgrammaticText(next);
     },
     [effectiveTextareaRef, draftsRef, applyProgrammaticText],
@@ -200,6 +219,17 @@ export const PromptBox = memo(function PromptBox({
   const handleContentChange = useCallback(
     (next: string) => {
       draftsRef.current[draftKeyRef.current] = next;
+      if (programmaticSyncRef.current) {
+        if (lastProgrammaticTextRef.current === next) {
+          lastProgrammaticTextRef.current = null;
+        }
+      } else if (lastProgrammaticTextRef.current !== null && next === lastProgrammaticTextRef.current) {
+        // Consume the delayed async `onContentChange` emitted by OpenTUI after programmatic `setText`.
+        lastProgrammaticTextRef.current = null;
+      } else {
+        lastProgrammaticTextRef.current = null;
+        onUserDraftEditRef.current?.(draftKeyRef.current, next);
+      }
       setDerivedText(next);
       setCompletionIndex(0);
     },

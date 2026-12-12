@@ -75,6 +75,42 @@ export interface WakeupEvent {
   noBoardCoalesce?: boolean;
 }
 
+export interface ActiveAcceptedTurn {
+  conversationId: string;
+  channel: string;
+  threadId: string;
+  sourceMessageId: string;
+  summary: string;
+  startedAt: string;
+  /** True once the session has posted a reply in `threadId` during this turn. */
+  replied?: boolean;
+  /** Set when this turn is a recovery handoff for an `InterruptedTurnRecord`. */
+  recoveryRecordId?: string;
+}
+
+export interface InterruptedTurnRecord {
+  id: string;
+  conversationId: string;
+  channel: string;
+  threadId: string;
+  sourceMessageId: string;
+  originalSessionId: string;
+  originalSessionName: string;
+  summary: string;
+  crashedAt: string;
+  /** True when the original prompt dispatch ended with `uncertain` while the session crashed (lost-ack). */
+  uncertainDispatch?: boolean;
+  /** True when the recovery handoff dispatch itself returned `uncertain` (awaiting owner reply before resolving). */
+  recoveryUncertain?: boolean;
+  /** Number of tool calls recorded in transcript between turn start and crash (Fable #144). */
+  toolCallCount?: number;
+  /** Latest transcript activity timestamp recorded before the crash (Fable #144). */
+  lastOutputAt?: string;
+  claimedBySessionId?: string;
+  claimedAt?: string;
+  resolvedAt?: string;
+}
+
 export interface HeldRoleMessage {
   id: string;
   conversationId: string;
@@ -440,6 +476,8 @@ export interface AgentSession {
   activeBoardThreadIds?: string[];
   /** Board channel (without leading `#`) this agent is actively working in. */
   activeBoardChannel?: string;
+  /** Accepted turn metadata tracked until turn completion/reply so mid-turn crashes trigger safe recovery handoffs (R3). */
+  activeAcceptedTurn?: ActiveAcceptedTurn;
   /** ISO timestamp when this session's harness quota is expected to reset (when `status === "quota_limited"`). */
   quotaLimitedUntil?: string;
   /** True when this session runs over a protocol driver that natively supports non-interrupting mid-run steering. */
@@ -1103,6 +1141,8 @@ export interface Hq2DaemonState {
   chatterConsecutiveTrips?: Record<string, number>;
   /** Unresolved uncertain deferred chatter deliveries awaiting human review (cleared when an authorized human posts in the channel). */
   chatterUncertainDeliveries?: ChatterUncertainDelivery[];
+  /** Durable mid-turn crash records awaiting a single-owner recovery handoff without replaying side effects (R3). */
+  interruptedTurns?: InterruptedTurnRecord[];
 }
 
 export interface DeferredChatterWakeup {
@@ -1228,6 +1268,8 @@ export interface DaemonSnapshot {
   pendingWorkCleanups?: PendingWorkCleanupRequest[];
   /** Role-addressed messages currently held because no eligible agent was available to receive them. */
   heldRoleMessages?: HeldRoleMessage[];
+  /** Unresolved mid-turn crashes awaiting a single recovery owner to inspect work and continue (R3). */
+  interruptedTurns?: InterruptedTurnRecord[];
   /** Deduplicated per-channel chatter notices surfaced after >= 2 consecutive chatter trips while wakes are held. */
   chatterChannelNotices?: ChatterChannelNotice[];
   pluginViews: PluginViewRegistration[];
