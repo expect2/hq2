@@ -1849,6 +1849,22 @@ export class BoardRouter {
     return true;
   }
 
+  /**
+   * Releases one previously reserved chatter budget slot matching `timestampMs`
+   * (used when every recipient of a flushed deferred message fails pre-write before any frame is sent).
+   */
+  releaseChatterBudgetSlot(channel: string, timestampMs: number): void {
+    const key = normalizeChannel(channel);
+    const bucket = this.chatterByChannel.get(key);
+    if (!bucket) return;
+    const idx = bucket.timestamps.lastIndexOf(timestampMs);
+    if (idx === -1) return;
+    bucket.timestamps.splice(idx, 1);
+    if (bucket.timestamps.length === 0) {
+      this.chatterByChannel.delete(key);
+    }
+  }
+
   private recordChannelWakeup(channel: string, nowMs: number): void {
     const key = normalizeChannel(channel);
     const bucket = this.chatterByChannel.get(key) ?? { timestamps: [] };

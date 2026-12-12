@@ -16854,22 +16854,27 @@ export class Hq2Daemon {
           );
           if (!firstItem) break;
 
-          if (!options?.bypassChatterBudget) {
-            if (this.boardRouter.isChannelChatterTripped(ch, nowMs)) {
-              this.scheduleDeferredChatterFlush(ch, nowMs);
-              break;
-            }
-          }
-
           const msgId = firstItem.messageId;
-          attemptedMsgIds.add(msgId);
           const group = current.filter(
             (item) =>
               normalizeChannel(item.channel) === ch &&
               item.messageId === msgId &&
               matchesAllowed(item),
           );
-          if (group.length === 0) continue;
+          if (group.length === 0) {
+            attemptedMsgIds.add(msgId);
+            continue;
+          }
+
+          let reservedSlot = false;
+          if (!options?.bypassChatterBudget) {
+            if (!this.boardRouter.tryConsumeChatterBudget(ch, nowMs)) {
+              this.scheduleDeferredChatterFlush(ch, nowMs);
+              break;
+            }
+            reservedSlot = true;
+          }
+          attemptedMsgIds.add(msgId);
 
           let deliveredCount = 0;
           let steeredCount = 0;
@@ -17023,10 +17028,10 @@ export class Hq2Daemon {
           if (retainedCount > 0) {
             channelHadRetainedFailure = true;
           }
+          if (removedCount === 0 && reservedSlot) {
+            this.boardRouter.releaseChatterBudgetSlot(ch, nowMs);
+          }
           if (removedCount > 0) {
-            if (!options?.bypassChatterBudget) {
-              this.boardRouter.tryConsumeChatterBudget(ch, nowMs);
-            }
             flushedMessages += 1;
             flushedWakeups += removedCount;
           }

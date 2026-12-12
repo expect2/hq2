@@ -3054,4 +3054,100 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
     expect(dAny.state.deferredChatterWakeups).toBeUndefined();
     expect(dAny.state.chatterUncertainDeliveries).toBeUndefined();
   });
+
+  it("Astra #102 / A100@5: reserves chatter slot BEFORE awaiting flush dispatch so a concurrent live peer reply cannot slip through the same window", async () => {
+    const { hq2Home, daemon, threadChannels, childrenBySession } = createChatterDaemonHarness({
+      chatterMaxWakeups: 1,
+      chatterWindowMs: 5 * 60_000,
+    });
+    await daemon.start({ listenSocket: false });
+
+    const { team } = await daemon.createTeam({ name: "improve", cwd: hq2Home, slots: [] });
+    const neon = await daemon.createSession({
+      name: "neon",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-neon",
+    });
+    const fable = await daemon.createSession({
+      name: "fable",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-fable",
+    });
+    const astra = await daemon.createSession({
+      name: "astra",
+      harness: "claude",
+      cwd: hq2Home,
+      teamId: team.id,
+      boardProfile: "improve-astra",
+    });
+    const threadId = "th_last_slot_race";
+    threadChannels.set(threadId, team.boardChannel);
+
+    // Prime slot (1/1), then hold a handoff for fable
+    await daemon.replyBoardThread(threadId, "@fable prime slot", { asProfile: neon.boardProfile });
+    const held = await daemon.replyBoardThread(threadId, "@fable held handoff racing live reply", {
+      asProfile: neon.boardProfile,
+    });
+    expect(held?.hq2Delivery?.suppressedSessionIds).toEqual([fable.id]);
+
+    // Pause sendWakeupToSession for the held flush right before delivery completes
+    let enteredFlushSend!: () => void;
+    const flushSendEntered = new Promise<void>((r) => {
+      enteredFlushSend = r;
+    });
+    let releaseFlushSend!: () => void;
+    const flushSendGate = new Promise<void>((r) => {
+      releaseFlushSend = r;
+    });
+    const dAny = daemon as unknown as {
+      sendWakeupToSession: (...args: unknown[]) => Promise<Record<string, unknown>>;
+      state: { deferredChatterWakeups?: Array<{ sessionId: string; messageId: string }> };
+    };
+    const origSend = dAny.sendWakeupToSession.bind(daemon);
+    let gatedOnce = false;
+    dAny.sendWakeupToSession = async (...args: unknown[]) => {
+      const ev = args[1] as { messageId?: string } | undefined;
+      if (!gatedOnce && ev?.messageId === held!.id) {
+        gatedOnce = true;
+        enteredFlushSend();
+        await flushSendGate;
+      }
+      return origSend(...args);
+    };
+
+    // Start flushing in a fresh window (1 slot available); wait until dispatch is in-flight
+    const flushPromise = daemon.flushDeferredChatterWakeups({
+      nowMs: Date.now() + 6 * 60_000,
+    });
+    await flushSendEntered;
+
+    // While held flush is mid-flight, a concurrent live peer reply targets a DIFFERENT teammate (@astra)
+    const liveConcurrent = await daemon.replyBoardThread(threadId, "@astra concurrent live reply", {
+      asProfile: neon.boardProfile,
+    });
+
+    // Release the held flush and let both settle
+    releaseFlushSend();
+    await flushPromise;
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Only 1 message dispatched in this window: fable woke from the flush, astra's concurrent reply STAYED HELD!
+    expect(liveConcurrent?.hq2Delivery?.suppressedReason).toBe("chatter_limit");
+    expect(liveConcurrent?.hq2Delivery?.suppressedSessionIds).toEqual([astra.id]);
+    expect(
+      (childrenBySession.get(fable.id)?.receivedMessages ?? []).some((m) =>
+        m.includes("held handoff racing live reply"),
+      ),
+    ).toBe(true);
+    expect(childrenBySession.get(astra.id)).toBeUndefined();
+    expect(dAny.state.deferredChatterWakeups).toHaveLength(1);
+    expect(dAny.state.deferredChatterWakeups![0]).toMatchObject({
+      sessionId: astra.id,
+      messageId: liveConcurrent!.id,
+    });
+  });
 });
