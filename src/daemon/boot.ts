@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
+import { HQ2_BUILD_ID } from "../shared/build-info.js";
 import {
   buildBootServicePathEnv,
   getEffectiveHomeDir,
@@ -47,11 +48,20 @@ export interface LinuxLingerStatus {
   source: "loginctl" | "file" | "unknown";
 }
 
+export interface RunningDaemonUpgradeInfo {
+  alive: boolean;
+  pid: number | null;
+  buildId?: string | null;
+  workingSessionsCount: number;
+}
+
 export interface BootInstallResult {
   method: "launchd" | "systemd" | "crontab" | "none";
   filePath?: string;
   activated: boolean;
   restarted?: boolean;
+  skippedRestartReason?: "same_build" | "working_agents";
+  workingAgentsCount?: number;
   unmanagedDaemonWarning?: string;
   lingerEnabled?: boolean;
   lingerWarning?: string;
@@ -69,9 +79,20 @@ export interface InstallBootPersistenceParams {
   lingerDir?: string;
   execFile?: BootExecFile;
   runtimeBinDir?: string;
+  /** Target build ID being installed (defaults to `HQ2_BUILD_ID` when built, undefined in dev). */
+  buildId?: string;
+  /** Explicitly signals that the installed build/revision changed even if buildId matches. */
+  changed?: boolean;
+  /** Force restart even when running the same build or when agents are working. */
+  forceRestart?: boolean;
   detectRunningDaemon?: () =>
     | { pid: number | null; alive: boolean }
     | Promise<{ pid: number | null; alive: boolean }>;
+  /** Optional hook to inspect running daemon buildId and active working sessions (defaults to `daemon.diag`). */
+  inspectRunningDaemon?: () =>
+    | RunningDaemonUpgradeInfo
+    | null
+    | Promise<RunningDaemonUpgradeInfo | null>;
 }
 
 export function formatLinuxLingerWarning(username: string): string {
@@ -208,22 +229,65 @@ function tryUnlinkStalePid(pidPath: string): void {
   }
 }
 
+export type ProcCmdlineReadResult =
+  | { ok: true; cmd: string }
+  | { ok: false; code?: string };
+
+/**
+ * Reads `/proc/<pid>/cmdline` (or an injected test reader) and normalizes NUL-separated argv
+ * into a single trimmed command line string.
+ */
+export function readLinuxProcCmdline(
+  pid: number,
+  readProcCmdline?: (pid: number) => string | null,
+): ProcCmdlineReadResult {
+  try {
+    const raw = readProcCmdline
+      ? readProcCmdline(pid)
+      : readFileSync(`/proc/${pid}/cmdline`, "utf8");
+    if (raw === null || raw === undefined) {
+      return { ok: false };
+    }
+    const cmd = raw.replace(/\0+/g, " ").trim();
+    return { ok: true, cmd };
+  } catch (err) {
+    return {
+      ok: false,
+      code: (err as NodeJS.ErrnoException | undefined)?.code,
+    };
+  }
+}
+
+function defaultProbePidAlive(pid: number): "alive" | "dead" | "eperm" {
+  try {
+    process.kill(pid, 0);
+    return "alive";
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM" ? "eperm" : "dead";
+  }
+}
+
 /**
  * Confirms whether an unmanaged `hq2d` is genuinely running for `hq2Home` via:
  *  1) A live `hq2d` Unix socket handshake, OR
- *  2) `ps -p <pid> -o command=` matching `HQ2_DAEMON_COMMAND_RE`.
+ *  2) On Linux, `/proc/<pid>/cmdline` FIRST (requires no `procps`/`ps`), OR
+ *  3) `ps -p <pid> -o command=` matching `HQ2_DAEMON_COMMAND_RE`.
  * Fails safe (preserves `hq2d.pid` and returns `{ alive: true }`) when sandboxed
- * or when `ps` fails; only unlinks `hq2d.pid` when the PID is dead or `ps` cleanly
- * confirms an unrelated recycled process.
+ * or when both `/proc` and `ps` fail; only unlinks `hq2d.pid` when the PID is dead
+ * or command inspection cleanly confirms an unrelated recycled process.
  */
 export async function detectVerifiedRunningDaemon(options: {
   hq2Home: string;
   execFile?: BootExecFile;
   inspectPid?: typeof inspectExistingDaemonPid;
+  platform?: NodeJS.Platform;
+  readProcCmdline?: (pid: number) => string | null;
+  probePidAlive?: (pid: number) => "alive" | "dead" | "eperm";
 }): Promise<{ pid: number | null; alive: boolean }> {
   const paths = getHq2Paths(options.hq2Home);
   const exec = options.execFile ?? defaultExecFile;
   const pidInfo = (options.inspectPid ?? inspectExistingDaemonPid)(paths.pidPath);
+  const probeAlive = options.probePidAlive ?? defaultProbePidAlive;
 
   if (existsSync(paths.socketPath)) {
     const client = new Hq2Client({
@@ -256,6 +320,34 @@ export async function detectVerifiedRunningDaemon(options: {
     return { pid: null, alive: false };
   }
 
+  const effectivePlatform = options.platform ?? (options.readProcCmdline ? "linux" : process.platform);
+  const tryProcFirst =
+    Boolean(options.readProcCmdline) ||
+    (effectivePlatform === "linux" && (!options.execFile || options.platform === "linux"));
+
+  if (tryProcFirst) {
+    const procRes = readLinuxProcCmdline(pidInfo.pid, options.readProcCmdline);
+    if (procRes.ok) {
+      if (procRes.cmd) {
+        if (isHq2DaemonCommand(procRes.cmd)) {
+          return { pid: pidInfo.pid, alive: true };
+        }
+        // Live PID belongs to an unrelated recycled process -> treat hq2d.pid as stale
+        tryUnlinkStalePid(paths.pidPath);
+        return { pid: null, alive: false };
+      }
+      if (probeAlive(pidInfo.pid) === "dead") {
+        tryUnlinkStalePid(paths.pidPath);
+        return { pid: null, alive: false };
+      }
+      // Empty cmdline for a live PID (e.g. kernel/zombie): fall through to ps
+    } else if (procRes.code === "ENOENT" && probeAlive(pidInfo.pid) === "dead") {
+      tryUnlinkStalePid(paths.pidPath);
+      return { pid: null, alive: false };
+    }
+    // EACCES/EPERM or unreadable /proc: fall back to ps below
+  }
+
   try {
     const psRes = await exec("ps", ["-p", String(pidInfo.pid), "-o", "command="]);
     const cmd = psRes.stdout.trim();
@@ -274,6 +366,90 @@ export async function detectVerifiedRunningDaemon(options: {
     // Any ps error (permission denied, timeout, missing binary): fail safe without unlinking
     return { pid: pidInfo.pid, alive: true };
   }
+}
+
+export async function inspectRunningDaemonForUpgrade(options: {
+  hq2Home: string;
+  timeoutMs?: number;
+}): Promise<RunningDaemonUpgradeInfo | null> {
+  const paths = getHq2Paths(options.hq2Home);
+  if (!existsSync(paths.socketPath)) {
+    return null;
+  }
+  const client = new Hq2Client({
+    hq2Home: paths.home,
+    autoStart: false,
+    connectTimeoutMs: options.timeoutMs ?? 1_000,
+  });
+  try {
+    const diag = await client.call<Record<string, unknown>>("daemon.diag", undefined, options.timeoutMs ?? 1_500);
+    const pid = typeof diag.daemonPid === "number" ? diag.daemonPid : null;
+    const buildId =
+      typeof diag.daemonBuildId === "string" && diag.daemonBuildId.trim().length > 0
+        ? diag.daemonBuildId.trim()
+        : null;
+    const sessions = Array.isArray(diag.sessionsSummary)
+      ? (diag.sessionsSummary as Array<{ status?: unknown }>)
+      : [];
+    const workingSessionsCount = sessions.filter(
+      (s) => s && (s.status === "working" || s.status === "needs_permission"),
+    ).length;
+    return {
+      alive: true,
+      pid,
+      buildId,
+      workingSessionsCount,
+    };
+  } catch {
+    return null;
+  } finally {
+    client.close();
+  }
+}
+
+export function formatWorkingAgentsSkipRestartMessage(workingCount: number): string {
+  const subject = workingCount === 1 ? "1 agent is" : `${workingCount} agents are`;
+  return `${subject} working; run \`hq2 restart\` when idle (or rerun with --force-restart).`;
+}
+
+type ManagedRestartDecision =
+  | { action: "restart" }
+  | { action: "skip_same_build"; message: string }
+  | { action: "skip_working_agents"; workingAgentsCount: number; message: string };
+
+async function decideManagedUpgradeRestart(options: {
+  unitChanged: boolean;
+  params: InstallBootPersistenceParams;
+  hq2Home: string;
+}): Promise<ManagedRestartDecision> {
+  if (options.params.forceRestart) {
+    return { action: "restart" };
+  }
+  const runningInfo = options.params.inspectRunningDaemon
+    ? await options.params.inspectRunningDaemon()
+    : await inspectRunningDaemonForUpgrade({ hq2Home: options.hq2Home });
+  if (!runningInfo || !runningInfo.alive) {
+    return { action: "restart" };
+  }
+  const expectedBuildId =
+    options.params.buildId ?? (HQ2_BUILD_ID !== "dev" ? HQ2_BUILD_ID : undefined);
+  const sameBuild =
+    Boolean(expectedBuildId && runningInfo.buildId && runningInfo.buildId === expectedBuildId) &&
+    options.params.changed !== true;
+  if (!options.unitChanged && sameBuild) {
+    return {
+      action: "skip_same_build",
+      message: "hq2d is already running this build; no restart needed",
+    };
+  }
+  if (runningInfo.workingSessionsCount > 0) {
+    return {
+      action: "skip_working_agents",
+      workingAgentsCount: runningInfo.workingSessionsCount,
+      message: formatWorkingAgentsSkipRestartMessage(runningInfo.workingSessionsCount),
+    };
+  }
+  return { action: "restart" };
 }
 
 export async function installBootPersistence(
@@ -309,8 +485,12 @@ export async function installBootPersistence(
         message: `Would write LaunchAgent to ${plistPath}`,
       };
     }
-    mkdirSync(dirname(plistPath), { recursive: true });
-    writeFileSync(plistPath, xml, "utf8");
+    const existingPlist = existsSync(plistPath) ? readFileSync(plistPath, "utf8") : null;
+    const unitChanged = existingPlist !== xml;
+    if (unitChanged) {
+      mkdirSync(dirname(plistPath), { recursive: true });
+      writeFileSync(plistPath, xml, "utf8");
+    }
 
     const uid = params.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
     const serviceTarget = uid !== undefined ? `gui/${uid}/${MACOS_LAUNCH_AGENT_LABEL}` : undefined;
@@ -326,6 +506,32 @@ export async function installBootPersistence(
     }
 
     if (managedByLaunchd && serviceTarget && uid !== undefined) {
+      const decision = await decideManagedUpgradeRestart({
+        unitChanged,
+        params,
+        hq2Home: paths.home,
+      });
+      if (decision.action === "skip_same_build") {
+        return {
+          method: "launchd",
+          filePath: plistPath,
+          activated: true,
+          restarted: false,
+          skippedRestartReason: "same_build",
+          message: decision.message,
+        };
+      }
+      if (decision.action === "skip_working_agents") {
+        return {
+          method: "launchd",
+          filePath: plistPath,
+          activated: true,
+          restarted: false,
+          skippedRestartReason: "working_agents",
+          workingAgentsCount: decision.workingAgentsCount,
+          message: decision.message,
+        };
+      }
       const domainTarget = `gui/${uid}`;
       let activated = false;
       let bootstrapFailed = false;
@@ -414,8 +620,12 @@ export async function installBootPersistence(
         message: `Would write systemd user unit to ${unitPath}`,
       };
     }
-    mkdirSync(dirname(unitPath), { recursive: true });
-    writeFileSync(unitPath, unit, "utf8");
+    const existingUnit = existsSync(unitPath) ? readFileSync(unitPath, "utf8") : null;
+    const unitChanged = existingUnit !== unit;
+    if (unitChanged) {
+      mkdirSync(dirname(unitPath), { recursive: true });
+      writeFileSync(unitPath, unit, "utf8");
+    }
     try {
       await exec("systemctl", ["--user", "daemon-reload"]);
 
@@ -434,15 +644,35 @@ export async function installBootPersistence(
 
       let activated = false;
       let restarted = false;
+      let skippedRestartReason: "same_build" | "working_agents" | undefined;
+      let workingAgentsCount: number | undefined;
       let unmanagedDaemonWarning: string | undefined;
       let message: string;
 
       if (isManagedActive) {
         await exec("systemctl", ["--user", "enable", LINUX_SYSTEMD_UNIT_NAME]);
-        await exec("systemctl", ["--user", "restart", LINUX_SYSTEMD_UNIT_NAME]);
-        activated = true;
-        restarted = true;
-        message = `Updated & restarted systemd user service (${unitPath})`;
+        const decision = await decideManagedUpgradeRestart({
+          unitChanged,
+          params,
+          hq2Home: paths.home,
+        });
+        if (decision.action === "skip_same_build") {
+          activated = true;
+          restarted = false;
+          skippedRestartReason = "same_build";
+          message = decision.message;
+        } else if (decision.action === "skip_working_agents") {
+          activated = true;
+          restarted = false;
+          skippedRestartReason = "working_agents";
+          workingAgentsCount = decision.workingAgentsCount;
+          message = decision.message;
+        } else {
+          await exec("systemctl", ["--user", "restart", LINUX_SYSTEMD_UNIT_NAME]);
+          activated = true;
+          restarted = true;
+          message = `Updated & restarted systemd user service (${unitPath})`;
+        }
       } else {
         const existing = await detectDaemon();
         if (existing.alive) {
@@ -481,6 +711,8 @@ export async function installBootPersistence(
         filePath: unitPath,
         activated,
         restarted,
+        ...(skippedRestartReason ? { skippedRestartReason } : {}),
+        ...(workingAgentsCount !== undefined ? { workingAgentsCount } : {}),
         ...(unmanagedDaemonWarning ? { unmanagedDaemonWarning } : {}),
         lingerEnabled,
         ...(lingerWarning ? { lingerWarning } : {}),

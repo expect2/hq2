@@ -1994,9 +1994,10 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     try {
       await tui.settle();
       const initial = tui.lastFrame();
-      // 1. Mismatch banner fits completely at 80 cols and targets exact daemonPid (review 644)
+      // 1. Mismatch banner fits completely at 80 cols, targets exact daemonPid, and NEVER instructs `kill <pid>` (review 644, R5)
       expect(initial).toContain("Older preview daemon (pid 4242)");
-      expect(initial).toContain("kill 4242, relaunch");
+      expect(initial).toContain("hq2 restart, relaunch");
+      expect(initial).not.toContain("kill 4242");
       expect(initial).not.toContain("~/.hq2-preview");
       // 2. Empty welcome screen shows the retrofuture hq2 branding (wordmark + 80-col compact trail badge) & neutral controls (reviews 654, 655, 666)
       expect(initial).toContain("hq2▌▌▌▌");
@@ -2079,6 +2080,57 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
       expect(tuiSlash.lastFrame()).toMatch(/Standalone|Solo/i);
     } finally {
       tuiSlash.unmount();
+    }
+
+    // 5b. R5: daemon build mismatch banner distinguishes newer/updated vs changed vs older daemon and NEVER tells the user to `kill <pid>`
+    const newerSnap = makeSnapshot({
+      daemonPid: 5150,
+      daemonBuildId: "bbb2222-2000",
+      teams: [],
+      sessions: [],
+    });
+    const tuiNewer = await renderTui(
+      <WorkspaceApp
+        initialSnapshot={newerSnap}
+        backend={makeBackend(newerSnap).backend}
+        cwd="/repo"
+        clientBuildId="aaa1111-1000"
+      />,
+      { columns: 90, rows: 24 },
+    );
+    try {
+      await tuiNewer.settle();
+      const frame = tuiNewer.lastFrame();
+      expect(frame).toContain("Daemon updated (pid 5150) — /quit and relaunch hq2");
+      expect(frame).not.toContain("Older daemon");
+      expect(frame).not.toContain("kill 5150");
+    } finally {
+      tuiNewer.unmount();
+    }
+
+    const dirtySnap = makeSnapshot({
+      daemonPid: 6160,
+      daemonBuildId: "bbb2222-dirty-deadbeef",
+      teams: [],
+      sessions: [],
+    });
+    const tuiDirty = await renderTui(
+      <WorkspaceApp
+        initialSnapshot={dirtySnap}
+        backend={makeBackend(dirtySnap).backend}
+        cwd="/repo"
+        clientBuildId="aaa1111-1000"
+      />,
+      { columns: 90, rows: 24 },
+    );
+    try {
+      await tuiDirty.settle();
+      const frame = tuiDirty.lastFrame();
+      expect(frame).toContain("Daemon build changed (pid 6160) — /quit and relaunch hq2");
+      expect(frame).not.toContain("Older daemon");
+      expect(frame).not.toContain("kill 6160");
+    } finally {
+      tuiDirty.unmount();
     }
 
     // 6. Ctrl+K registers Remove group & Interrupt; standalone /watch opens Watching WITHOUT attachSession (review 646)

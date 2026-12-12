@@ -169,7 +169,9 @@ export const ActivityPane = memo(function ActivityPane({
                 item.kind === "native_prompt"
                   ? "Enter opens the agent's terminal to answer."
                   : item.kind === "session_error"
-                    ? "Enter opens the agent; install the CLI and hq2 will detect it."
+                    ? item.title.includes("crashed")
+                      ? "Enter opens the agent; run `hq2 start <name>` or press r to resume."
+                      : "Enter opens the agent; install the CLI and hq2 will detect it."
                     : item.kind === "undelivered_message"
                       ? "No agent received this message; restart or add an agent."
                       : LIT_HELP,

@@ -429,6 +429,51 @@ export function stripInlineMarkdown(text: string): string {
     .trim();
 }
 
+function parseBuildIdTimestamp(buildId: string | undefined): number | null {
+  if (!buildId) return null;
+  const match = /-(\d+)$/.exec(buildId.trim());
+  if (!match) return null;
+  const n = Number(match[1]);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Formats the top mismatch banner when the TUI client build differs from the running daemon build.
+ * Never instructs `kill <pid>` (which could terminate a freshly upgraded managed daemon).
+ */
+export function formatDaemonBuildMismatchBanner(params: {
+  daemonPid: number;
+  daemonBuildId?: string;
+  clientBuildId: string;
+  previewMode?: boolean;
+}): string {
+  const { daemonPid, daemonBuildId, clientBuildId, previewMode } = params;
+  const daemonTs = parseBuildIdTimestamp(daemonBuildId);
+  const clientTs = parseBuildIdTimestamp(clientBuildId);
+  const isOlder =
+    !daemonBuildId ||
+    (daemonTs !== null && clientTs !== null && daemonTs < clientTs);
+  const isNewer =
+    Boolean(daemonBuildId) &&
+    daemonTs !== null &&
+    clientTs !== null &&
+    daemonTs > clientTs;
+
+  if (isNewer) {
+    return previewMode
+      ? `▲ Preview daemon updated (pid ${daemonPid}) — /quit and relaunch hq2`
+      : `▲ Daemon updated (pid ${daemonPid}) — /quit and relaunch hq2`;
+  }
+  if (isOlder) {
+    return previewMode
+      ? `▲ Older preview daemon (pid ${daemonPid}) — /quit, run hq2 restart, relaunch`
+      : `▲ Older daemon (pid ${daemonPid}) — /quit, run hq2 restart, relaunch`;
+  }
+  return previewMode
+    ? `▲ Preview daemon build changed (pid ${daemonPid}) — /quit and relaunch hq2`
+    : `▲ Daemon build changed (pid ${daemonPid}) — /quit and relaunch hq2`;
+}
+
 export function formatHumanStatus(status: string | undefined): string {
   switch (status) {
     case "needs_permission":
@@ -776,9 +821,10 @@ export function buildActivityItems(options: {
     });
   }
 
-  // 3b. Actionable session start / missing-CLI error items (N2)
+  // 3b. Actionable session start / missing-CLI / crashed error items (N2, R3)
   for (const session of sessionsWithAssistant(snapshot.sessions, snapshot.assistant?.session)) {
-    if (session.status !== "error") continue;
+    if (session.status !== "error" && session.status !== "crashed") continue;
+    const isCrashed = session.status === "crashed";
     const team = session.teamId ? teamsById.get(session.teamId) : undefined;
     const target: WorkspaceNavTarget =
       session.kind === "assistant"
@@ -789,12 +835,16 @@ export function buildActivityItems(options: {
     const placeLabel = team ? `#${team.name}` : session.kind === "assistant" ? "hq2" : session.name;
     const detail =
       session.statusDetail?.trim() ||
-      `${session.harness} isn’t installed — install the CLI and start ${session.name} again.`;
+      (isCrashed
+        ? `${session.name} stopped unexpectedly — run \`hq2 start ${session.name}\` to resume.`
+        : `${session.harness} isn’t installed — install the CLI and start ${session.name} again.`);
     awaiting.push({
       id: `session-error:${session.id}`,
       group: "awaiting",
       kind: "session_error",
-      title: `${session.name} failed to start (${session.harness})`,
+      title: isCrashed
+        ? `${session.name} crashed (${session.harness})`
+        : `${session.name} failed to start (${session.harness})`,
       detail,
       requestText: detail,
       authorLabel: session.name,

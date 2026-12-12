@@ -1,3 +1,4 @@
+import { HQ2_BUILD_ID } from "../shared/build-info.js";
 import { findSessionTarget } from "../shared/session-target.js";
 import { spawn, spawnSync } from "node:child_process";
 import {
@@ -57,6 +58,7 @@ import {
   writeOperatorViewerSurface,
 } from "../daemon/viewer-pref.js";
 import { createReviewUrlOpener, getViewerBinPath, MacViewer } from "../tui/viewer/mac-viewer.js";
+import { getHarnessInstallHint } from "../daemon/harnesses/probe.js";
 import { parseRawHookStdin } from "../daemon/hooks-receiver.js";
 import {
   installPlugin,
@@ -353,7 +355,16 @@ export async function runCli(argv: string[]): Promise<void> {
       case "doctor":
       case "diag": {
         const flags = parseFlags(rest);
-        const diag = await client.call<Record<string, unknown>>("daemon.diag");
+        let diag: Record<string, unknown>;
+        try {
+          diag = await client.call<Record<string, unknown>>("daemon.diag");
+        } catch (err) {
+          const diagnosis = formatDaemonConnectFailureDiagnosis(err);
+          if (diagnosis) {
+            throw new Error(diagnosis);
+          }
+          throw err;
+        }
         if (process.platform === "linux" && diag.linuxLinger === undefined) {
           diag.linuxLinger = await checkLinuxLingerStatus();
         }
@@ -1460,14 +1471,45 @@ function openUrlInDefaultBrowser(url: string): boolean {
   }
 }
 
-async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
+export function validateTeamSlotHarnesses(
+  slots: CreateTeamParams["slots"],
+  snapshot: Pick<DaemonSnapshot, "harnesses" | "hosts" | "hostAlias">,
+): void {
+  if (!slots || slots.length === 0) return;
+  const checked = new Set<string>();
+  for (const slot of slots) {
+    const slotHost = slot.host?.trim() || "local";
+    const dedupeKey = `${slotHost}\0${slot.harness}`;
+    if (checked.has(dedupeKey)) continue;
+    checked.add(dedupeKey);
+
+    const isLocal = slotHost === "local" || slotHost === snapshot.hostAlias;
+    const probes = isLocal
+      ? snapshot.harnesses
+      : (snapshot.hosts.find((h) => h.alias === slotHost)?.harnesses ?? []);
+    if (!probes || probes.length === 0) continue;
+
+    const probe = probes.find((p) => p.id === slot.harness);
+    if (probe && probe.available) continue;
+    if (!probe && !isLocal) continue;
+
+    const name = probe?.name ?? slot.harness;
+    const hint = probe?.installHint ?? getHarnessInstallHint(slot.harness, probe?.binary ?? slot.harness);
+    const hostSuffix = isLocal ? "" : ` on ${slotHost}`;
+    throw new Error(
+      `${name} isn’t installed${hostSuffix} — install with: ${hint} (or pass --allow-missing-cli to create the team anyway)`,
+    );
+  }
+}
+
+export async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
   const [sub, ...rest] = args;
   if (sub === "start" || sub === "create") {
     const flags = parseFlags(rest);
     const name = flags.positionals[0];
     if (!name) {
       throw new Error(
-        "Usage: hq2 team create|start <name> [--template <template>] [--agents N] [task...]",
+        "Usage: hq2 team create|start <name> [--template <template>] [--agents N] [--allow-missing-cli] [task...]",
       );
     }
     const task = flags.positionals.slice(1).join(" ").trim() || undefined;
@@ -1519,6 +1561,19 @@ async function handleTeam(client: Hq2Client, args: string[]): Promise<void> {
         harness,
         host,
       }));
+    }
+
+    if (slots.length > 0 && !flags.has("allow-missing-cli")) {
+      let snap = await client.snapshot();
+      if (snap.harnesses.length === 0) {
+        const refreshed = await client
+          .call<DaemonSnapshot["harnesses"]>("harnesses.refresh")
+          .catch(() => null);
+        if (refreshed) {
+          snap = { ...snap, harnesses: refreshed };
+        }
+      }
+      validateTeamSlotHarnesses(slots, snap);
     }
 
     const res = await client.call<{ team: Team; sessions: AgentSession[] }>("team.create", {
@@ -2889,10 +2944,17 @@ async function handleInternal(args: string[]): Promise<void> {
         "Refused to modify the live background service from Preview mode (HQ2_PREVIEW=1 or non-default HQ2_HOME). Leave Preview to update the live service.",
       );
     }
+    const flags = parseFlags(rest);
     const binDir = process.env.HQ2_BIN_DIR?.trim() || join(getEffectiveHomeDir(), ".local", "bin");
     const installedBin = join(binDir, "hq2");
     const hq2Bin = existsSync(installedBin) ? installedBin : resolve(process.argv[1] ?? installedBin);
-    const res = await installBootPersistence({ hq2Bin });
+    const res = await installBootPersistence({
+      hq2Bin,
+      buildId: HQ2_BUILD_ID !== "dev" ? HQ2_BUILD_ID : undefined,
+      forceRestart: flags.has("force-restart") || process.env.HQ2_FORCE_RESTART === "1",
+      ...(flags.has("changed") ? { changed: true } : {}),
+      dryRun: flags.has("dry-run"),
+    });
     console.log(res.message);
     if (res.unmanagedDaemonWarning) {
       console.warn(`Warning: ${res.unmanagedDaemonWarning}`);
@@ -4342,6 +4404,62 @@ export async function handleDaemonRestart(
   console.log(
     `Restarted hq2d (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
   );
+}
+
+export function formatDaemonConnectFailureDiagnosis(
+  err: unknown,
+  options?: {
+    hq2Home?: string;
+    inspectPid?: typeof inspectExistingDaemonPid;
+    classifyPid?: (pid: number) => PidDaemonClassification;
+    platform?: NodeJS.Platform;
+  },
+): string | null {
+  const errMsg = err instanceof Error ? err.message : String(err);
+  const errCode = (err as NodeJS.ErrnoException | undefined)?.code;
+  const isSocketConnectError =
+    errCode === "ECONNREFUSED" ||
+    errCode === "ENOENT" ||
+    /ECONNREFUSED|ENOENT|Failed to connect|could not connect|socket/i.test(errMsg);
+  if (!isSocketConnectError) return null;
+
+  const paths = getHq2Paths(options?.hq2Home);
+  const inspectPid = options?.inspectPid ?? inspectExistingDaemonPid;
+  const pidInfo = inspectPid(paths.pidPath);
+  if (pidInfo.pid === null && !existsSync(paths.pidPath)) {
+    return null;
+  }
+
+  if (pidInfo.sandboxBlocked) {
+    const pidLabel = pidInfo.pid ? ` (pid ${pidInfo.pid})` : "";
+    return `Unable to connect to hq2d${pidLabel} at ${paths.socketPath}: access blocked by command sandbox. Re-run outside the sandbox.`;
+  }
+
+  if (pidInfo.pid === null) {
+    return `Could not connect to hq2d at ${paths.socketPath}: ${paths.pidPath} exists but contains no valid PID. Remove ${paths.pidPath} and run \`hq2 restart\` (or \`hq2 daemon\`).`;
+  }
+
+  if (!pidInfo.alive) {
+    return `Could not connect to hq2d at ${paths.socketPath}: ${paths.pidPath} references a dead process (pid ${pidInfo.pid}). Remove stale ${paths.pidPath} and run \`hq2 restart\` (or \`hq2 daemon\`).`;
+  }
+
+  const classify = options?.classifyPid ?? ((pid: number) => classifyPidAsHq2Daemon(pid));
+  const kind = classify(pidInfo.pid);
+  if (kind === "not_hq2d") {
+    return `Could not connect to hq2d at ${paths.socketPath}: ${paths.pidPath} contains a stale/recycled PID (${pidInfo.pid}) belonging to another process (not hq2d). Remove ${paths.pidPath} and run \`hq2 restart\` (or \`hq2 daemon\`).`;
+  }
+  if (kind === "unknown") {
+    const platform = options?.platform ?? process.platform;
+    const inspectHint =
+      platform === "linux"
+        ? "unable to inspect via /proc/<pid>/cmdline or ps — is /proc mounted or procps/ps installed?"
+        : "unable to inspect process via ps";
+    return `Could not connect to hq2d at ${paths.socketPath}: ${paths.pidPath} contains an unverified live PID (${pidInfo.pid}; ${inspectHint}). Verify whether pid ${pidInfo.pid} is hq2d; if it is stale, remove ${paths.pidPath} and run \`hq2 restart\`.`;
+  }
+  if (kind === "dead") {
+    return `Could not connect to hq2d at ${paths.socketPath}: ${paths.pidPath} references a dead process (pid ${pidInfo.pid}). Remove stale ${paths.pidPath} and run \`hq2 restart\`.`;
+  }
+  return `Could not connect to hq2d at ${paths.socketPath}, although pid ${pidInfo.pid} in ${paths.pidPath} appears to be hq2d. It may still be starting up or unresponsive — check ${paths.logPath} or run \`hq2 restart\`.`;
 }
 
 export function printDiagnosticsSummary(diag: Record<string, unknown>): void {

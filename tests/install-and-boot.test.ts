@@ -1270,3 +1270,290 @@ exit 0
     expect(existsSync(join(freshHome, ".hq2", "app"))).toBe(false);
   });
 });
+
+describe("R2 & R4: Safe upgrade restarts and Linux /proc/<pid>/cmdline PID recovery", () => {
+  it("R2 (Linux & macOS): skips restart on same build + unchanged unit/plist", async () => {
+    const tmp = makeTempDir("hq2-r2-same-build-");
+    const homeDir = join(tmp, "home");
+    const hq2Home = join(homeDir, ".hq2");
+    mkdirSync(hq2Home, { recursive: true });
+    const hq2Bin = join(homeDir, ".local", "bin", "hq2");
+
+    // Pre-write identical systemd unit so unitChanged === false
+    const unitPath = join(homeDir, ".config", "systemd", "user", "hq2d.service");
+    mkdirSync(join(homeDir, ".config", "systemd", "user"), { recursive: true });
+    writeFileSync(
+      unitPath,
+      renderSystemdUnit({ hq2Bin, homeDir, runtimeBinDir: "/usr/local/bin" }),
+      "utf8",
+    );
+
+    const linuxCalls: string[] = [];
+    const linuxRes = await installBootPersistence({
+      hq2Bin,
+      hq2Home,
+      homeDir,
+      platform: "linux",
+      username: "ubuntu",
+      runtimeBinDir: "/usr/local/bin",
+      buildId: "abc1234-1700000000",
+      execFile: async (file, args) => {
+        linuxCalls.push(`${file} ${args.join(" ")}`);
+        if (file === "systemctl" && args[1] === "is-active") {
+          return { stdout: "active\n", stderr: "" };
+        }
+        if (file === "loginctl" && args[0] === "show-user") {
+          return { stdout: "yes\n", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectRunningDaemon: async () => ({
+        alive: true,
+        pid: 4242,
+        buildId: "abc1234-1700000000",
+        workingSessionsCount: 0,
+      }),
+    });
+
+    expect(linuxRes.activated).toBe(true);
+    expect(linuxRes.restarted).toBe(false);
+    expect(linuxRes.skippedRestartReason).toBe("same_build");
+    expect(linuxRes.message).toBe("hq2d is already running this build; no restart needed");
+    expect(linuxCalls).not.toContain("systemctl --user restart hq2d.service");
+
+    // macOS LaunchAgent same-build skip
+    const plistPath = join(homeDir, "Library", "LaunchAgents", `${MACOS_LAUNCH_AGENT_LABEL}.plist`);
+    mkdirSync(join(homeDir, "Library", "LaunchAgents"), { recursive: true });
+    writeFileSync(
+      plistPath,
+      renderLaunchdPlist({ hq2Bin, hq2Home, homeDir, runtimeBinDir: "/opt/homebrew/bin" }),
+      "utf8",
+    );
+    const darwinCalls: string[] = [];
+    const darwinRes = await installBootPersistence({
+      hq2Bin,
+      hq2Home,
+      homeDir,
+      platform: "darwin",
+      uid: 501,
+      runtimeBinDir: "/opt/homebrew/bin",
+      buildId: "abc1234-1700000000",
+      execFile: async (file, args) => {
+        darwinCalls.push(`${file} ${args.join(" ")}`);
+        return { stdout: "", stderr: "" };
+      },
+      inspectRunningDaemon: async () => ({
+        alive: true,
+        pid: 4242,
+        buildId: "abc1234-1700000000",
+        workingSessionsCount: 0,
+      }),
+    });
+    expect(darwinRes.activated).toBe(true);
+    expect(darwinRes.restarted).toBe(false);
+    expect(darwinRes.skippedRestartReason).toBe("same_build");
+    expect(darwinRes.message).toBe("hq2d is already running this build; no restart needed");
+    expect(darwinCalls.some((c) => c.includes("bootout") || c.includes("bootstrap"))).toBe(false);
+  });
+
+  it("R2: restarts cleanly on changed build with 0 working agents, defers when agents are working, and honors --force-restart", async () => {
+    const tmp = makeTempDir("hq2-r2-changed-build-");
+    const homeDir = join(tmp, "home");
+    const hq2Home = join(homeDir, ".hq2");
+    mkdirSync(hq2Home, { recursive: true });
+    const hq2Bin = join(homeDir, ".local", "bin", "hq2");
+
+    const unitPath = join(homeDir, ".config", "systemd", "user", "hq2d.service");
+    mkdirSync(join(homeDir, ".config", "systemd", "user"), { recursive: true });
+    writeFileSync(
+      unitPath,
+      renderSystemdUnit({ hq2Bin, homeDir, runtimeBinDir: "/usr/local/bin" }),
+      "utf8",
+    );
+
+    // 1. Changed build with 0 working agents -> restarts cleanly
+    const idleCalls: string[] = [];
+    const idleRes = await installBootPersistence({
+      hq2Bin,
+      hq2Home,
+      homeDir,
+      platform: "linux",
+      username: "ubuntu",
+      runtimeBinDir: "/usr/local/bin",
+      buildId: "def5678-1700000500",
+      execFile: async (file, args) => {
+        idleCalls.push(`${file} ${args.join(" ")}`);
+        if (file === "systemctl" && args[1] === "is-active") {
+          return { stdout: "active\n", stderr: "" };
+        }
+        if (file === "loginctl" && args[0] === "show-user") {
+          return { stdout: "yes\n", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectRunningDaemon: async () => ({
+        alive: true,
+        pid: 4242,
+        buildId: "abc1234-1700000000",
+        workingSessionsCount: 0,
+      }),
+    });
+    expect(idleRes.activated).toBe(true);
+    expect(idleRes.restarted).toBe(true);
+    expect(idleCalls).toContain("systemctl --user restart hq2d.service");
+
+    // 2. Changed build with 2 working agents -> skips restart and prints exact guidance
+    const busyCalls: string[] = [];
+    const busyRes = await installBootPersistence({
+      hq2Bin,
+      hq2Home,
+      homeDir,
+      platform: "linux",
+      username: "ubuntu",
+      runtimeBinDir: "/usr/local/bin",
+      buildId: "def5678-1700000500",
+      execFile: async (file, args) => {
+        busyCalls.push(`${file} ${args.join(" ")}`);
+        if (file === "systemctl" && args[1] === "is-active") {
+          return { stdout: "active\n", stderr: "" };
+        }
+        if (file === "loginctl" && args[0] === "show-user") {
+          return { stdout: "yes\n", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectRunningDaemon: async () => ({
+        alive: true,
+        pid: 4242,
+        buildId: "abc1234-1700000000",
+        workingSessionsCount: 2,
+      }),
+    });
+    expect(busyRes.activated).toBe(true);
+    expect(busyRes.restarted).toBe(false);
+    expect(busyRes.skippedRestartReason).toBe("working_agents");
+    expect(busyRes.workingAgentsCount).toBe(2);
+    expect(busyRes.message).toBe(
+      "2 agents are working; run `hq2 restart` when idle (or rerun with --force-restart).",
+    );
+    expect(busyCalls).not.toContain("systemctl --user restart hq2d.service");
+
+    // 3. Same on macOS with 1 working agent -> skips bootout/bootstrap and prints singular guidance
+    const plistPath = join(homeDir, "Library", "LaunchAgents", `${MACOS_LAUNCH_AGENT_LABEL}.plist`);
+    mkdirSync(join(homeDir, "Library", "LaunchAgents"), { recursive: true });
+    writeFileSync(
+      plistPath,
+      renderLaunchdPlist({ hq2Bin, hq2Home, homeDir, runtimeBinDir: "/opt/homebrew/bin" }),
+      "utf8",
+    );
+    const macBusyCalls: string[] = [];
+    const macBusyRes = await installBootPersistence({
+      hq2Bin,
+      hq2Home,
+      homeDir,
+      platform: "darwin",
+      uid: 501,
+      runtimeBinDir: "/opt/homebrew/bin",
+      buildId: "def5678-1700000500",
+      execFile: async (file, args) => {
+        macBusyCalls.push(`${file} ${args.join(" ")}`);
+        return { stdout: "", stderr: "" };
+      },
+      inspectRunningDaemon: async () => ({
+        alive: true,
+        pid: 4242,
+        buildId: "abc1234-1700000000",
+        workingSessionsCount: 1,
+      }),
+    });
+    expect(macBusyRes.restarted).toBe(false);
+    expect(macBusyRes.skippedRestartReason).toBe("working_agents");
+    expect(macBusyRes.message).toBe(
+      "1 agent is working; run `hq2 restart` when idle (or rerun with --force-restart).",
+    );
+    expect(macBusyCalls.some((c) => c.includes("bootout") || c.includes("bootstrap"))).toBe(false);
+
+    // 4. forceRestart: true overrides working-agents guard and restarts immediately
+    const forcedCalls: string[] = [];
+    const forcedRes = await installBootPersistence({
+      hq2Bin,
+      hq2Home,
+      homeDir,
+      platform: "linux",
+      username: "ubuntu",
+      runtimeBinDir: "/usr/local/bin",
+      buildId: "def5678-1700000500",
+      forceRestart: true,
+      execFile: async (file, args) => {
+        forcedCalls.push(`${file} ${args.join(" ")}`);
+        if (file === "systemctl" && args[1] === "is-active") {
+          return { stdout: "active\n", stderr: "" };
+        }
+        if (file === "loginctl" && args[0] === "show-user") {
+          return { stdout: "yes\n", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectRunningDaemon: async () => ({
+        alive: true,
+        pid: 4242,
+        buildId: "abc1234-1700000000",
+        workingSessionsCount: 2,
+      }),
+    });
+    expect(forcedRes.restarted).toBe(true);
+    expect(forcedCalls).toContain("systemctl --user restart hq2d.service");
+  });
+
+  it("R4: detectVerifiedRunningDaemon reads Linux /proc/<pid>/cmdline first even when ps is missing (ENOENT)", async () => {
+    const tmp = makeTempDir("hq2-r4-proc-");
+    const hq2Home = join(tmp, ".hq2");
+    mkdirSync(hq2Home, { recursive: true });
+    const pidPath = join(hq2Home, "hq2d.pid");
+
+    const psMissing: BootExecFile = async () => {
+      const err = new Error("spawn ps ENOENT") as NodeJS.ErrnoException;
+      err.code = "ENOENT";
+      throw err;
+    };
+
+    // 1. Stale recycled sleep 600 PID -> /proc/<pid>/cmdline cleanly unlinks hq2d.pid without needing ps!
+    writeFileSync(pidPath, "43210\n", "utf8");
+    const staleRes = await detectVerifiedRunningDaemon({
+      hq2Home,
+      platform: "linux",
+      inspectPid: () => ({ pid: 43210, alive: true, sandboxBlocked: false }),
+      readProcCmdline: () => "sleep\x00600\x00",
+      execFile: psMissing,
+    });
+    expect(staleRes).toEqual({ pid: null, alive: false });
+    expect(existsSync(pidPath)).toBe(false);
+
+    // 2. Live hq2d PID -> /proc/<pid>/cmdline recognizes daemon without needing ps!
+    writeFileSync(pidPath, "43211\n", "utf8");
+    const liveRes = await detectVerifiedRunningDaemon({
+      hq2Home,
+      platform: "linux",
+      inspectPid: () => ({ pid: 43211, alive: true, sandboxBlocked: false }),
+      readProcCmdline: () => "/home/ubuntu/.bun/bin/bun\0/home/ubuntu/.hq2/app/dist/hq2d.mjs\0",
+      execFile: psMissing,
+    });
+    expect(liveRes).toEqual({ pid: 43211, alive: true });
+    expect(existsSync(pidPath)).toBe(true);
+
+    // 3. EACCES on /proc AND missing ps -> fail safe, preserve hq2d.pid
+    const eaccesRes = await detectVerifiedRunningDaemon({
+      hq2Home,
+      platform: "linux",
+      inspectPid: () => ({ pid: 43211, alive: true, sandboxBlocked: false }),
+      readProcCmdline: () => {
+        const err = new Error("EACCES") as NodeJS.ErrnoException;
+        err.code = "EACCES";
+        throw err;
+      },
+      execFile: psMissing,
+    });
+    expect(eaccesRes).toEqual({ pid: 43211, alive: true });
+    expect(existsSync(pidPath)).toBe(true);
+  });
+});
