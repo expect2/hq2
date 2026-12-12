@@ -3172,6 +3172,27 @@ exit 69
     expect(hintProtected).not.toContain("rm -rf");
     expect(hintProtected).not.toContain("--purge");
 
+    // Symlink alias to the same home inode must also be refused by purge guard and hint (A103@2)
+    const loginHomeAlias = join(tmp, "login-home");
+    symlinkSync(homeDir, loginHomeAlias);
+    expect(() => assertSafePurgeTarget(homeDir, loginHomeAlias, homeDir)).toThrow(/home directory/i);
+    const hintAlias = formatUninstallKeptDataHint(homeDir, {
+      homeDir: loginHomeAlias,
+      envHq2Home: homeDir,
+    });
+    expect(hintAlias).toBe(`Kept hq2 data & state at ${homeDir}.`);
+    expect(hintAlias).not.toContain("rm -rf");
+    expect(hintAlias).not.toContain("--purge");
+
+    // Unrecognized custom directory (e.g. Documents with personal notes) prints only kept-data notice (A103@2)
+    const docsDir = join(homeDir, "Documents");
+    mkdirSync(docsDir, { recursive: true });
+    writeFileSync(join(docsDir, "notes.txt"), "Personal notes", "utf8");
+    const hintDocs = formatUninstallKeptDataHint(docsDir, { homeDir, envHq2Home: docsDir });
+    expect(hintDocs).toBe(`Kept hq2 data & state at ${docsDir}.`);
+    expect(hintDocs).not.toContain("rm -rf");
+    expect(hintDocs).not.toContain("--purge");
+
     // Without ~/.hq2/app/bin/hq2.mjs (e.g. local checkout install)
     const hintLocal = formatUninstallKeptDataHint(hq2Home, { homeDir });
     expect(hintLocal).toContain(`rm -rf ${hq2Home}`);

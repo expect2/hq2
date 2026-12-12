@@ -7,7 +7,9 @@ import {
   mkdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -5774,6 +5776,24 @@ function shellQuoteSingleArg(arg: string): string {
   return `'${arg.replace(/'/g, "'\\''")}'`;
 }
 
+function sameFilesystemEntry(a: string, b: string): boolean {
+  const ra = resolve(a);
+  const rb = resolve(b);
+  if (ra === rb) return true;
+  try {
+    if (realpathSync(ra) === realpathSync(rb)) return true;
+  } catch {
+    // ignore missing paths
+  }
+  try {
+    const sa = statSync(ra);
+    const sb = statSync(rb);
+    return sa.dev === sb.dev && sa.ino === sb.ino;
+  } catch {
+    return false;
+  }
+}
+
 export function formatUninstallKeptDataHint(
   keptHq2Home: string,
   options?: { homeDir?: string; envHq2Home?: string },
@@ -5786,16 +5806,17 @@ export function formatUninstallKeptDataHint(
     return `Kept hq2 data & state at ${keptHq2Home}.`;
   }
   const appEntry = join(keptHq2Home, "app", "bin", "hq2.mjs");
-  const defaultHome = resolve(join(homeDir, ".hq2"));
-  const resolvedKept = resolve(keptHq2Home);
+  const isDefaultHome = sameFilesystemEntry(keptHq2Home, join(homeDir, ".hq2"));
   if (existsSync(appEntry)) {
-    const purgeCmd =
-      resolvedKept !== defaultHome
-        ? `HQ2_HOME=${shellQuoteSingleArg(keptHq2Home)} ${shellQuoteSingleArg(appEntry)} uninstall --purge`
-        : `${shellQuoteSingleArg(appEntry)} uninstall --purge`;
+    const purgeCmd = !isDefaultHome
+      ? `HQ2_HOME=${shellQuoteSingleArg(keptHq2Home)} ${shellQuoteSingleArg(appEntry)} uninstall --purge`
+      : `${shellQuoteSingleArg(appEntry)} uninstall --purge`;
     return `Kept hq2 data & state at ${keptHq2Home} (to delete it completely, run \`${purgeCmd}\`).`;
   }
-  return `Kept hq2 data & state at ${keptHq2Home} (to delete it completely, run \`rm -rf ${shellQuoteSingleArg(keptHq2Home)}\`).`;
+  if (isDefaultHome) {
+    return `Kept hq2 data & state at ${keptHq2Home} (to delete it completely, run \`rm -rf ${shellQuoteSingleArg(keptHq2Home)}\`).`;
+  }
+  return `Kept hq2 data & state at ${keptHq2Home}.`;
 }
 
 export function assertSafePurgeTarget(
@@ -5812,12 +5833,22 @@ export function assertSafePurgeTarget(
   }
   const resolvedTarget = resolve(trimmed);
   const resolvedHome = resolve(homeDir);
-  if (resolvedTarget === resolvedHome) {
+  if (sameFilesystemEntry(resolvedTarget, resolvedHome)) {
     throw new Error(
       `Refused to purge: HQ2_HOME (${resolvedTarget}) resolves to your home directory (${resolvedHome}).`,
     );
   }
-  if (resolvedTarget === dirname(resolvedTarget)) {
+  let canonicalTarget = resolvedTarget;
+  try {
+    canonicalTarget = realpathSync(resolvedTarget);
+  } catch {
+    // keep resolvedTarget if path does not exist yet
+  }
+  if (
+    resolvedTarget === dirname(resolvedTarget) ||
+    canonicalTarget === dirname(canonicalTarget) ||
+    sameFilesystemEntry(resolvedTarget, dirname(canonicalTarget))
+  ) {
     throw new Error(
       `Refused to purge: HQ2_HOME (${resolvedTarget}) resolves to the filesystem root.`,
     );
