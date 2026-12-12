@@ -4154,6 +4154,8 @@ export interface DaemonRestartDeps {
   waitForUnmanagedReady?: (hq2Home: string, timeoutMs?: number) => Promise<number | null>;
   timeoutMs?: number;
   pollIntervalMs?: number;
+  /** Max time (ms) to wait for incumbent hq2d exit on unmanaged restart (default 5000ms). */
+  unmanagedExitTimeoutMs?: number;
 }
 
 export async function handleDaemonRestart(
@@ -4203,6 +4205,7 @@ export async function handleDaemonRestart(
   const waitUnmanaged = deps?.waitForUnmanagedReady ?? waitForDaemonReadyPid;
   const timeoutMs = deps?.timeoutMs ?? 10_000;
   const pollIntervalMs = deps?.pollIntervalMs ?? 100;
+  const unmanagedExitTimeoutMs = deps?.unmanagedExitTimeoutMs ?? 5_000;
 
   const isDefaultHome =
     deps?.hq2Home !== undefined ||
@@ -4295,19 +4298,42 @@ export async function handleDaemonRestart(
         `Refusing to restart live unsandboxed hq2d (pid ${existing.pid}) from inside a sandbox.`,
       );
     } else if (existing.alive) {
+      let exited = false;
       try {
         process.kill(existing.pid, "SIGTERM");
-      } catch {
-        // ignore if already exited
-      }
-      const deadline = Date.now() + 5_000;
-      while (Date.now() < deadline) {
-        try {
-          process.kill(existing.pid, 0);
-        } catch {
-          break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ESRCH") {
+          exited = true;
+        } else {
+          throw new Error(
+            `Unable to signal incumbent hq2d (pid ${existing.pid}: ${code ?? "error"}); incumbent remains in control.`,
+          );
         }
-        await new Promise((r) => setTimeout(r, 50));
+      }
+      if (!exited) {
+        const deadline = Date.now() + unmanagedExitTimeoutMs;
+        while (true) {
+          try {
+            process.kill(existing.pid, 0);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+              exited = true;
+            }
+            break;
+          }
+          if (Date.now() >= deadline) {
+            break;
+          }
+          await new Promise((r) =>
+            setTimeout(r, Math.min(25, Math.max(1, deadline - Date.now()))),
+          );
+        }
+      }
+      if (!exited) {
+        throw new Error(
+          `Incumbent hq2d (pid ${existing.pid}) did not exit within ${unmanagedExitTimeoutMs}ms; incumbent remains in control.`,
+        );
       }
     }
   }

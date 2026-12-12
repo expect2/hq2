@@ -49,6 +49,7 @@ import type {
   Team,
   TeamAddMemberParams,
 } from "../src/shared/protocol.js";
+import { HQ2_DAEMON_HANDSHAKE_PREFIX } from "../src/shared/rpc-stdio.js";
 import {
   createEmptyWorkspaceState,
   DEFAULT_POINT_PERSON_RANKING,
@@ -570,6 +571,102 @@ describe("N1 — Safe `hq2 daemon` CLI flags & never kill a healthy running daem
     expect(waitUnmanagedNever).not.toHaveBeenCalled();
     expect(existsSync(psFailPidPath)).toBe(true);
     expect(() => process.kill(psFailSleeper.pid!, 0)).not.toThrow();
+  });
+
+  it("Astra #45: preserves healthy incumbent when ps fails on --replace or when incumbent ignores SIGTERM (daemon & unmanaged restart)", async () => {
+    // Spawn a real SIGTERM-ignoring incumbent listening on hq2d.sock with an hq2d handshake
+    const home = makeTempDir("hq2-incumbent-control-");
+    const sockPath = join(home, "hq2d.sock");
+    const pidPath = join(home, "hq2d.pid");
+    const readyPath = join(home, "ready");
+    const sigtermLogPath = join(home, "sigterm.log");
+    const incumbentScript = [
+      `import { createServer } from "node:net";`,
+      `import { appendFileSync, writeFileSync } from "node:fs";`,
+      `process.on("SIGTERM", () => { appendFileSync(${JSON.stringify(sigtermLogPath)}, "SIGTERM\\n"); });`,
+      `const srv = createServer((sock) => {`,
+      `  sock.write(${JSON.stringify(HQ2_DAEMON_HANDSHAKE_PREFIX)} + JSON.stringify({ pid: process.pid, version: "0.1.0", protocolVersion: 1 }) + "\\n");`,
+      `});`,
+      `srv.listen(${JSON.stringify(sockPath)}, () => {`,
+      `  writeFileSync(${JSON.stringify(pidPath)}, process.pid + "\\n");`,
+      `  writeFileSync(${JSON.stringify(readyPath)}, "ok");`,
+      `});`,
+      `setInterval(() => {}, 1000);`,
+    ].join("\n");
+
+    const incumbent = spawn(process.execPath, ["-e", incumbentScript], { stdio: "ignore" });
+    expect(incumbent.pid).toBeDefined();
+    cleanups.push(() => {
+      try {
+        incumbent.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    });
+
+    await vi.waitFor(() => expect(existsSync(readyPath)).toBe(true), { timeout: 5_000 });
+    const incumbentPid = incumbent.pid!;
+
+    // 1. Healthy socket + replace: true + classifyPid returning "unknown" (ps failure):
+    //    MUST throw, preserve hq2d.pid & hq2d.sock, send ZERO SIGTERM, and NOT start a second daemon!
+    const daemonUnknown = new Hq2Daemon({
+      hq2Home: home,
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+      classifyPid: () => "unknown",
+      replaceExitTimeoutMs: 80,
+    });
+    cleanups.push(() => daemonUnknown.shutdown());
+    await expect(daemonUnknown.start({ listenSocket: true, replace: true })).rejects.toThrow(
+      /Refusing to replace unverified incumbent pid/,
+    );
+    expect(existsSync(sigtermLogPath)).toBe(false);
+    expect(readFileSync(pidPath, "utf8").trim()).toBe(String(incumbentPid));
+    expect(existsSync(sockPath)).toBe(true);
+
+    // 2. Healthy socket + replace: true + confirmed hq2d incumbent that ignores SIGTERM past replaceExitTimeoutMs:
+    //    MUST throw ("did not exit ... incumbent remains in control"), preserve hq2d.pid & hq2d.sock!
+    const daemonStubborn = new Hq2Daemon({
+      hq2Home: home,
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      watchdogIntervalMs: 60_000,
+      harnessRefreshIntervalMs: 0,
+      classifyPid: () => "hq2d",
+      replaceExitTimeoutMs: 80,
+    });
+    cleanups.push(() => daemonStubborn.shutdown());
+    await expect(daemonStubborn.start({ listenSocket: true, replace: true })).rejects.toThrow(
+      /did not exit.*incumbent remains in control/,
+    );
+    expect(existsSync(sigtermLogPath)).toBe(true);
+    expect(readFileSync(pidPath, "utf8").trim()).toBe(String(incumbentPid));
+    expect(existsSync(sockPath)).toBe(true);
+    expect(() => process.kill(incumbentPid, 0)).not.toThrow();
+
+    // 3. Unmanaged handleDaemonRestart + confirmed hq2d incumbent ignoring SIGTERM past unmanagedExitTimeoutMs:
+    //    MUST throw ("did not exit ... incumbent remains in control") and NEVER call waitUnmanaged!
+    const waitUnmanaged = vi.fn(async () => 9999);
+    await expect(
+      handleDaemonRestart([], {
+        platform: "linux",
+        homeDir: home,
+        hq2Home: home,
+        exists: () => false,
+        classifyPid: () => "hq2d",
+        waitForUnmanagedReady: waitUnmanaged,
+        unmanagedExitTimeoutMs: 80,
+      }),
+    ).rejects.toThrow(/did not exit.*incumbent remains in control/);
+    expect(waitUnmanaged).not.toHaveBeenCalled();
+    expect(readFileSync(pidPath, "utf8").trim()).toBe(String(incumbentPid));
+    expect(() => process.kill(incumbentPid, 0)).not.toThrow();
   });
 
   it("blocks `hq2 daemon --replace` inside managed agent and ephemeral work sessions", async () => {

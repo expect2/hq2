@@ -365,6 +365,8 @@ export interface Hq2DaemonOptions {
     alive: boolean;
     sandboxBlocked: boolean;
   };
+  /** Max time (ms) to wait for an incumbent hq2d to exit on `--replace` (default 3000ms). */
+  replaceExitTimeoutMs?: number;
 }
 
 export type PidDaemonClassification = "hq2d" | "not_hq2d" | "dead" | "unknown";
@@ -500,6 +502,7 @@ export class Hq2Daemon {
     alive: boolean;
     sandboxBlocked: boolean;
   };
+  private readonly replaceExitTimeoutMs: number;
   private readonly enableBoardPolling: boolean;
   private readonly enablePlugins: boolean;
   private readonly installGlobalHooks: boolean;
@@ -671,6 +674,7 @@ export class Hq2Daemon {
         ? (pid) => (options.isPidHq2Daemon!(pid) ? "hq2d" : "not_hq2d")
         : (pid) => classifyPidAsHq2Daemon(pid));
     this.inspectPidOverride = options?.inspectExistingPid;
+    this.replaceExitTimeoutMs = options?.replaceExitTimeoutMs ?? 3_000;
     this.enableBoardPolling = options?.enableBoardPolling ?? true;
     this.enablePlugins = options?.enablePlugins ?? true;
     this.previewMode = isPreviewHq2Home(this.hq2Home);
@@ -2683,6 +2687,43 @@ export class Hq2Daemon {
     }
   }
 
+  private async terminateAndConfirmIncumbentExit(pid: number): Promise<void> {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ESRCH") {
+        return;
+      }
+      throw new Error(
+        `Unable to signal incumbent hq2d (pid ${pid}: ${code ?? "error"}); incumbent remains in control (hq2d.pid and hq2d.sock preserved).`,
+      );
+    }
+
+    const deadline = Date.now() + this.replaceExitTimeoutMs;
+    let exited = false;
+    while (true) {
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+          exited = true;
+        }
+        break;
+      }
+      if (Date.now() >= deadline) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, Math.min(25, Math.max(1, deadline - Date.now()))));
+    }
+
+    if (!exited) {
+      throw new Error(
+        `Incumbent hq2d (pid ${pid}) did not exit within ${this.replaceExitTimeoutMs}ms; incumbent remains in control (hq2d.pid and hq2d.sock preserved).`,
+      );
+    }
+  }
+
   async start(options?: { listenSocket?: boolean; replace?: boolean }): Promise<void> {
     if (this.started) return;
     const bootStartedAt = Date.now();
@@ -2707,24 +2748,24 @@ export class Hq2Daemon {
             `hq2d is already running (${pidLabel}); pass --replace to take over or run hq2 restart`,
           );
         }
-        // Only send SIGTERM when the target PID is positively confirmed to be hq2d.
-        if (livePid && livePid !== process.pid && this.classifyExistingPid(livePid) === "hq2d") {
-          replacedExistingDaemon = true;
-          try {
-            process.kill(livePid, "SIGTERM");
-          } catch {
-            // ignore
-          }
-          const deadline = Date.now() + 3_000;
-          while (Date.now() < deadline) {
-            try {
-              process.kill(livePid, 0);
-            } catch {
-              break;
-            }
-            await new Promise((r) => setTimeout(r, 50));
-          }
+        if (!livePid) {
+          throw new Error(
+            "Refusing to replace healthy hq2d: unable to identify incumbent PID; incumbent remains in control (hq2d.pid and hq2d.sock preserved).",
+          );
         }
+        if (livePid === process.pid) {
+          throw new Error(
+            `Refusing to replace healthy hq2d already running in current process (pid ${livePid}); incumbent remains in control.`,
+          );
+        }
+        const kind = this.classifyExistingPid(livePid);
+        if (kind !== "hq2d") {
+          throw new Error(
+            `Refusing to replace unverified incumbent pid ${livePid} (classification=${kind}); incumbent remains in control (hq2d.pid and hq2d.sock preserved).`,
+          );
+        }
+        replacedExistingDaemon = true;
+        await this.terminateAndConfirmIncumbentExit(livePid);
       } else if (pidStatus.pid && (pidStatus.alive || pidStatus.sandboxBlocked)) {
         // 2. Socket is dead or absent while hq2d.pid points to a live/EPERM PID:
         //    classify conservatively! Only unlink when positively verified NOT hq2d (or dead).
@@ -2759,20 +2800,7 @@ export class Hq2Daemon {
           );
         } else {
           replacedExistingDaemon = true;
-          try {
-            process.kill(pidStatus.pid, "SIGTERM");
-          } catch {
-            // ignore
-          }
-          const deadline = Date.now() + 3_000;
-          while (Date.now() < deadline) {
-            try {
-              process.kill(pidStatus.pid, 0);
-            } catch {
-              break;
-            }
-            await new Promise((r) => setTimeout(r, 50));
-          }
+          await this.terminateAndConfirmIncumbentExit(pidStatus.pid);
         }
       }
     }
