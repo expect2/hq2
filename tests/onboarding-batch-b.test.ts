@@ -505,17 +505,20 @@ describe("N1 — Safe `hq2 daemon` CLI flags & never kill a healthy running daem
     // 3. Conservative failed-ps handling: ps error returns "unknown", preserves hq2d.pid, and NEVER sends SIGTERM!
     expect(
       classifyPidAsHq2Daemon(4242, {
+        platform: "darwin",
         execPs: () => ({ status: null, error: new Error("EPERM: ps blocked by sandbox") }),
       }),
     ).toBe("unknown");
     expect(
       classifyPidAsHq2Daemon(4242, {
+        platform: "darwin",
         execPs: () => ({ status: 1, stdout: "", stderr: "Operation not permitted" }),
         probePidAlive: () => "alive",
       }),
     ).toBe("unknown");
     expect(
       classifyPidAsHq2Daemon(4242, {
+        platform: "darwin",
         execPs: () => ({ status: 1, stdout: "", stderr: "" }),
         probePidAlive: () => "dead",
       }),

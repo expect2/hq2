@@ -53,6 +53,7 @@ export interface RunningDaemonUpgradeInfo {
   pid: number | null;
   buildId?: string | null;
   workingSessionsCount: number;
+  inspectionFailed?: boolean;
 }
 
 export interface BootInstallResult {
@@ -60,7 +61,7 @@ export interface BootInstallResult {
   filePath?: string;
   activated: boolean;
   restarted?: boolean;
-  skippedRestartReason?: "same_build" | "working_agents";
+  skippedRestartReason?: "same_build" | "working_agents" | "unverified_daemon";
   workingAgentsCount?: number;
   unmanagedDaemonWarning?: string;
   lingerEnabled?: boolean;
@@ -79,6 +80,8 @@ export interface InstallBootPersistenceParams {
   lingerDir?: string;
   execFile?: BootExecFile;
   runtimeBinDir?: string;
+  /** Optional injectable Linux `/proc/<pid>/cmdline` reader (for tests). */
+  readProcCmdline?: (pid: number) => string | null;
   /** Target build ID being installed (defaults to `HQ2_BUILD_ID` when built, undefined in dev). */
   buildId?: string;
   /** Explicitly signals that the installed build/revision changed even if buildId matches. */
@@ -321,9 +324,7 @@ export async function detectVerifiedRunningDaemon(options: {
   }
 
   const effectivePlatform = options.platform ?? (options.readProcCmdline ? "linux" : process.platform);
-  const tryProcFirst =
-    Boolean(options.readProcCmdline) ||
-    (effectivePlatform === "linux" && (!options.execFile || options.platform === "linux"));
+  const tryProcFirst = Boolean(options.readProcCmdline) || effectivePlatform === "linux";
 
   if (tryProcFirst) {
     const procRes = readLinuxProcCmdline(pidInfo.pid, options.readProcCmdline);
@@ -368,42 +369,109 @@ export async function detectVerifiedRunningDaemon(options: {
   }
 }
 
+function isDiagSessionBusy(session: unknown): boolean {
+  if (!session || typeof session !== "object") return false;
+  const rec = session as Record<string, unknown>;
+  return (
+    rec.status === "working" ||
+    rec.status === "needs_permission" ||
+    rec.status === "waiting_for_input" ||
+    Boolean(rec.pendingInteraction) ||
+    (Array.isArray(rec.pendingInteractions) && rec.pendingInteractions.length > 0) ||
+    rec.hasPendingInteraction === true
+  );
+}
+
+/**
+ * Counts busy/working sessions across both `diag.sessionsSummary` and `diag.assistant?.session`
+ * (deduplicated by session id when present), including native `waiting_for_input` permission prompts
+ * and pending interactions.
+ */
+export function countBusySessionsFromDiagnostics(diag: Record<string, unknown>): number {
+  const seenIds = new Set<string>();
+  const candidates: unknown[] = [];
+  const addCandidate = (entry: unknown) => {
+    if (!entry || typeof entry !== "object") return;
+    const id = (entry as Record<string, unknown>).id;
+    if (typeof id === "string" && id.trim().length > 0) {
+      if (seenIds.has(id)) return;
+      seenIds.add(id);
+    }
+    candidates.push(entry);
+  };
+
+  if (Array.isArray(diag.sessionsSummary)) {
+    for (const s of diag.sessionsSummary) addCandidate(s);
+  }
+  const assistant = diag.assistant;
+  if (assistant && typeof assistant === "object" && "session" in assistant) {
+    addCandidate((assistant as { session?: unknown }).session);
+  }
+
+  return candidates.filter(isDiagSessionBusy).length;
+}
+
 export async function inspectRunningDaemonForUpgrade(options: {
   hq2Home: string;
   timeoutMs?: number;
-}): Promise<RunningDaemonUpgradeInfo | null> {
+  callDiag?: () => Promise<Record<string, unknown>>;
+}): Promise<RunningDaemonUpgradeInfo> {
   const paths = getHq2Paths(options.hq2Home);
-  if (!existsSync(paths.socketPath)) {
-    return null;
+  if (!options.callDiag && !existsSync(paths.socketPath)) {
+    return {
+      alive: false,
+      pid: null,
+      buildId: null,
+      workingSessionsCount: 0,
+    };
   }
-  const client = new Hq2Client({
-    hq2Home: paths.home,
-    autoStart: false,
-    connectTimeoutMs: options.timeoutMs ?? 1_000,
-  });
+  const client = options.callDiag
+    ? null
+    : new Hq2Client({
+        hq2Home: paths.home,
+        autoStart: false,
+        connectTimeoutMs: options.timeoutMs ?? 1_000,
+      });
   try {
-    const diag = await client.call<Record<string, unknown>>("daemon.diag", undefined, options.timeoutMs ?? 1_500);
+    const diag = options.callDiag
+      ? await options.callDiag()
+      : await client!.call<Record<string, unknown>>("daemon.diag", undefined, options.timeoutMs ?? 1_500);
     const pid = typeof diag.daemonPid === "number" ? diag.daemonPid : null;
     const buildId =
       typeof diag.daemonBuildId === "string" && diag.daemonBuildId.trim().length > 0
         ? diag.daemonBuildId.trim()
         : null;
-    const sessions = Array.isArray(diag.sessionsSummary)
-      ? (diag.sessionsSummary as Array<{ status?: unknown }>)
-      : [];
-    const workingSessionsCount = sessions.filter(
-      (s) => s && (s.status === "working" || s.status === "needs_permission"),
-    ).length;
+    const workingSessionsCount = countBusySessionsFromDiagnostics(diag);
     return {
       alive: true,
       pid,
       buildId,
       workingSessionsCount,
     };
-  } catch {
-    return null;
+  } catch (err) {
+    const errCode = (err as NodeJS.ErrnoException | undefined)?.code;
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (
+      errCode === "ECONNREFUSED" ||
+      errCode === "ENOENT" ||
+      /socket not found|ECONNREFUSED|ENOENT/i.test(errMsg)
+    ) {
+      return {
+        alive: false,
+        pid: null,
+        buildId: null,
+        workingSessionsCount: 0,
+      };
+    }
+    return {
+      alive: true,
+      pid: null,
+      buildId: null,
+      workingSessionsCount: 0,
+      inspectionFailed: true,
+    };
   } finally {
-    client.close();
+    client?.close();
   }
 }
 
@@ -412,10 +480,14 @@ export function formatWorkingAgentsSkipRestartMessage(workingCount: number): str
   return `${subject} working; run \`hq2 restart\` when idle (or rerun with --force-restart).`;
 }
 
+export const UNVERIFIED_DAEMON_SKIP_RESTART_MESSAGE =
+  "Could not verify whether hq2d has working agents (diagnostic check failed or timed out); skipping restart — run `hq2 restart` when idle (or rerun with --force-restart).";
+
 type ManagedRestartDecision =
   | { action: "restart" }
   | { action: "skip_same_build"; message: string }
-  | { action: "skip_working_agents"; workingAgentsCount: number; message: string };
+  | { action: "skip_working_agents"; workingAgentsCount: number; message: string }
+  | { action: "skip_unverified"; message: string };
 
 async function decideManagedUpgradeRestart(options: {
   unitChanged: boolean;
@@ -428,8 +500,14 @@ async function decideManagedUpgradeRestart(options: {
   const runningInfo = options.params.inspectRunningDaemon
     ? await options.params.inspectRunningDaemon()
     : await inspectRunningDaemonForUpgrade({ hq2Home: options.hq2Home });
-  if (!runningInfo || !runningInfo.alive) {
+  if (runningInfo && !runningInfo.alive) {
     return { action: "restart" };
+  }
+  if (!runningInfo || runningInfo.inspectionFailed) {
+    return {
+      action: "skip_unverified",
+      message: UNVERIFIED_DAEMON_SKIP_RESTART_MESSAGE,
+    };
   }
   const expectedBuildId =
     options.params.buildId ?? (HQ2_BUILD_ID !== "dev" ? HQ2_BUILD_ID : undefined);
@@ -462,7 +540,12 @@ export async function installBootPersistence(
   const detectDaemon = async () =>
     params.detectRunningDaemon
       ? await params.detectRunningDaemon()
-      : await detectVerifiedRunningDaemon({ hq2Home: paths.home, execFile: exec });
+      : await detectVerifiedRunningDaemon({
+          hq2Home: paths.home,
+          execFile: exec,
+          platform,
+          ...(params.readProcCmdline ? { readProcCmdline: params.readProcCmdline } : {}),
+        });
 
   if (platform === "darwin") {
     const plistPath = join(
@@ -529,6 +612,16 @@ export async function installBootPersistence(
           restarted: false,
           skippedRestartReason: "working_agents",
           workingAgentsCount: decision.workingAgentsCount,
+          message: decision.message,
+        };
+      }
+      if (decision.action === "skip_unverified") {
+        return {
+          method: "launchd",
+          filePath: plistPath,
+          activated: true,
+          restarted: false,
+          skippedRestartReason: "unverified_daemon",
           message: decision.message,
         };
       }
@@ -644,7 +737,7 @@ export async function installBootPersistence(
 
       let activated = false;
       let restarted = false;
-      let skippedRestartReason: "same_build" | "working_agents" | undefined;
+      let skippedRestartReason: "same_build" | "working_agents" | "unverified_daemon" | undefined;
       let workingAgentsCount: number | undefined;
       let unmanagedDaemonWarning: string | undefined;
       let message: string;
@@ -666,6 +759,11 @@ export async function installBootPersistence(
           restarted = false;
           skippedRestartReason = "working_agents";
           workingAgentsCount = decision.workingAgentsCount;
+          message = decision.message;
+        } else if (decision.action === "skip_unverified") {
+          activated = true;
+          restarted = false;
+          skippedRestartReason = "unverified_daemon";
           message = decision.message;
         } else {
           await exec("systemctl", ["--user", "restart", LINUX_SYSTEMD_UNIT_NAME]);

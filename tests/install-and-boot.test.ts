@@ -23,13 +23,16 @@ import {
 import {
   type BootExecFile,
   checkLinuxLingerStatus,
+  countBusySessionsFromDiagnostics,
   detectVerifiedRunningDaemon,
   HQ2_DAEMON_COMMAND_RE,
+  inspectRunningDaemonForUpgrade,
   installBootPersistence,
   MACOS_LAUNCH_AGENT_LABEL,
   renderLaunchdPlist,
   renderSystemdUnit,
   uninstallBootPersistence,
+  UNVERIFIED_DAEMON_SKIP_RESTART_MESSAGE,
 } from "../src/daemon/boot.js";
 import {
   ensureHarnessSkillLinks,
@@ -578,6 +581,7 @@ while true; do sleep 0.1; done
     writeFileSync(pidPath, `${unrelated.pid}\n`, "utf8");
     const verified = await detectVerifiedRunningDaemon({
       hq2Home,
+      platform: "darwin",
       execFile: async (file) => {
         if (file === "ps") return { stdout: "bun /Users/dev/.hq2/app/dist/hq2d.mjs\n", stderr: "" };
         return { stdout: "", stderr: "" };
@@ -619,6 +623,7 @@ while true; do sleep 0.1; done
     // 1. When ps throws (e.g. permission error / timeout / missing binary), keep hq2d.pid and report alive: true
     const onPsError = await detectVerifiedRunningDaemon({
       hq2Home,
+      platform: "darwin",
       execFile: async () => {
         throw new Error("ps EPERM");
       },
@@ -629,6 +634,7 @@ while true; do sleep 0.1; done
     // 2. When inspectExistingDaemonPid reports sandboxBlocked: true, keep hq2d.pid and report alive: true
     const onSandboxBlocked = await detectVerifiedRunningDaemon({
       hq2Home,
+      platform: "darwin",
       inspectPid: () => ({ pid: unrelated.pid!, alive: true, sandboxBlocked: true }),
       execFile: async () => {
         throw new Error("should not even need ps when sandboxBlocked");
@@ -640,6 +646,7 @@ while true; do sleep 0.1; done
     // 3. When ps cleanly reports an unrelated command like "vim hq2-daemon-notes.md", unlink stale hq2d.pid
     const onUnrelatedCmd = await detectVerifiedRunningDaemon({
       hq2Home,
+      platform: "darwin",
       execFile: async () => ({ stdout: "vim hq2-daemon-notes.md\n", stderr: "" }),
     });
     expect(onUnrelatedCmd).toEqual({ pid: null, alive: false });
@@ -1555,5 +1562,373 @@ describe("R2 & R4: Safe upgrade restarts and Linux /proc/<pid>/cmdline PID recov
     });
     expect(eaccesRes).toEqual({ pid: 43211, alive: true });
     expect(existsSync(pidPath)).toBe(true);
+  });
+
+  it("Astra #92 R2 #1 & #2: detects waiting_for_input, pendingInteraction, and working assistant in daemon.diag on both launchd and systemd", async () => {
+    const tmp = makeTempDir("hq2-astra92-r2-busy-");
+    const homeDir = join(tmp, "home");
+    const hq2Home = join(homeDir, ".hq2");
+    mkdirSync(hq2Home, { recursive: true });
+    const hq2Bin = join(homeDir, ".local", "bin", "hq2");
+
+    // Pre-write unit & plist so build change drives restart evaluation
+    const unitPath = join(homeDir, ".config", "systemd", "user", "hq2d.service");
+    mkdirSync(join(homeDir, ".config", "systemd", "user"), { recursive: true });
+    writeFileSync(
+      unitPath,
+      renderSystemdUnit({ hq2Bin, homeDir, runtimeBinDir: "/usr/local/bin" }),
+      "utf8",
+    );
+    const plistPath = join(homeDir, "Library", "LaunchAgents", `${MACOS_LAUNCH_AGENT_LABEL}.plist`);
+    mkdirSync(join(homeDir, "Library", "LaunchAgents"), { recursive: true });
+    writeFileSync(
+      plistPath,
+      renderLaunchdPlist({ hq2Bin, hq2Home, homeDir, runtimeBinDir: "/opt/homebrew/bin" }),
+      "utf8",
+    );
+
+    // 1. Native PermissionRequest session (status: "waiting_for_input") + pendingInteraction
+    const permDiag = {
+      daemonPid: 4242,
+      daemonBuildId: "aaa1111-1700000000",
+      sessionsSummary: [
+        { id: "s1", name: "miles", status: "waiting_for_input", hasPendingInteraction: true },
+        { id: "s2", name: "monk", status: "completed", hasPendingInteraction: false },
+      ],
+      assistant: { session: { id: "asst-1", status: "completed" } },
+    };
+    expect(countBusySessionsFromDiagnostics(permDiag)).toBe(1);
+
+    const permInfo = await inspectRunningDaemonForUpgrade({
+      hq2Home,
+      callDiag: async () => permDiag,
+    });
+    expect(permInfo).toEqual({
+      alive: true,
+      pid: 4242,
+      buildId: "aaa1111-1700000000",
+      workingSessionsCount: 1,
+    });
+
+    // Also counts idle session that still carries a pendingInteraction object
+    expect(
+      countBusySessionsFromDiagnostics({
+        sessionsSummary: [{ id: "s1", status: "completed", pendingInteraction: { id: "p1" } }],
+      }),
+    ).toBe(1);
+
+    // 2. Working onboarding assistant in diag.assistant.session (absent from sessionsSummary)
+    const assistantWorkingDiag = {
+      daemonPid: 4242,
+      daemonBuildId: "aaa1111-1700000000",
+      sessionsSummary: [{ id: "s1", name: "miles", status: "completed" }],
+      assistant: {
+        session: { id: "asst-1", name: "hq2", status: "working" },
+      },
+    };
+    expect(countBusySessionsFromDiagnostics(assistantWorkingDiag)).toBe(1);
+
+    // Deduplicates if assistant session ever also appears in sessionsSummary
+    expect(
+      countBusySessionsFromDiagnostics({
+        sessionsSummary: [{ id: "asst-1", status: "working" }],
+        assistant: { session: { id: "asst-1", status: "working" } },
+      }),
+    ).toBe(1);
+
+    const assistantInfo = await inspectRunningDaemonForUpgrade({
+      hq2Home,
+      callDiag: async () => assistantWorkingDiag,
+    });
+    expect(assistantInfo.workingSessionsCount).toBe(1);
+
+    // Verify BOTH systemd and launchd skip upgrade restart for waiting_for_input & working assistant,
+    // and restart cleanly when forceRestart: true!
+    for (const scenario of [
+      { label: "waiting_for_input", info: permInfo },
+      { label: "working assistant", info: assistantInfo },
+    ]) {
+      // systemd skip
+      const linuxSkipCalls: string[] = [];
+      const linuxSkip = await installBootPersistence({
+        hq2Bin,
+        hq2Home,
+        homeDir,
+        platform: "linux",
+        username: "ubuntu",
+        runtimeBinDir: "/usr/local/bin",
+        buildId: "bbb2222-1700000500",
+        execFile: async (file, args) => {
+          linuxSkipCalls.push(`${file} ${args.join(" ")}`);
+          if (file === "systemctl" && args[1] === "is-active") return { stdout: "active\n", stderr: "" };
+          if (file === "loginctl" && args[0] === "show-user") return { stdout: "yes\n", stderr: "" };
+          return { stdout: "", stderr: "" };
+        },
+        inspectRunningDaemon: async () => scenario.info,
+      });
+      expect(linuxSkip.restarted, `systemd ${scenario.label}`).toBe(false);
+      expect(linuxSkip.skippedRestartReason, `systemd ${scenario.label}`).toBe("working_agents");
+      expect(linuxSkipCalls).not.toContain("systemctl --user restart hq2d.service");
+
+      // systemd forceRestart
+      const linuxForceCalls: string[] = [];
+      const linuxForce = await installBootPersistence({
+        hq2Bin,
+        hq2Home,
+        homeDir,
+        platform: "linux",
+        username: "ubuntu",
+        runtimeBinDir: "/usr/local/bin",
+        buildId: "bbb2222-1700000500",
+        forceRestart: true,
+        execFile: async (file, args) => {
+          linuxForceCalls.push(`${file} ${args.join(" ")}`);
+          if (file === "systemctl" && args[1] === "is-active") return { stdout: "active\n", stderr: "" };
+          if (file === "loginctl" && args[0] === "show-user") return { stdout: "yes\n", stderr: "" };
+          return { stdout: "", stderr: "" };
+        },
+        inspectRunningDaemon: async () => scenario.info,
+      });
+      expect(linuxForce.restarted, `systemd force ${scenario.label}`).toBe(true);
+      expect(linuxForceCalls).toContain("systemctl --user restart hq2d.service");
+
+      // launchd skip
+      const macSkipCalls: string[] = [];
+      const macSkip = await installBootPersistence({
+        hq2Bin,
+        hq2Home,
+        homeDir,
+        platform: "darwin",
+        uid: 501,
+        runtimeBinDir: "/opt/homebrew/bin",
+        buildId: "bbb2222-1700000500",
+        execFile: async (file, args) => {
+          macSkipCalls.push(`${file} ${args.join(" ")}`);
+          return { stdout: "", stderr: "" };
+        },
+        inspectRunningDaemon: async () => scenario.info,
+      });
+      expect(macSkip.restarted, `launchd ${scenario.label}`).toBe(false);
+      expect(macSkip.skippedRestartReason, `launchd ${scenario.label}`).toBe("working_agents");
+      expect(macSkipCalls.some((c) => c.includes("bootout") || c.includes("bootstrap"))).toBe(false);
+
+      // launchd forceRestart
+      const macForceCalls: string[] = [];
+      const macForce = await installBootPersistence({
+        hq2Bin,
+        hq2Home,
+        homeDir,
+        platform: "darwin",
+        uid: 501,
+        runtimeBinDir: "/opt/homebrew/bin",
+        buildId: "bbb2222-1700000500",
+        forceRestart: true,
+        execFile: async (file, args) => {
+          macForceCalls.push(`${file} ${args.join(" ")}`);
+          return { stdout: "", stderr: "" };
+        },
+        inspectRunningDaemon: async () => scenario.info,
+      });
+      expect(macForce.restarted, `launchd force ${scenario.label}`).toBe(true);
+      expect(macForceCalls).toContain(`launchctl bootout gui/501 ${plistPath}`);
+      expect(macForceCalls).toContain(`launchctl bootstrap gui/501 ${plistPath}`);
+    }
+  });
+
+  it("Astra #92 R2 #3: fails safe (skips restart with unverified_daemon) when daemon.diag times out on a live managed daemon, and restarts with forceRestart", async () => {
+    const tmp = makeTempDir("hq2-astra92-r2-timeout-");
+    const homeDir = join(tmp, "home");
+    const hq2Home = join(homeDir, ".hq2");
+    mkdirSync(hq2Home, { recursive: true });
+    const hq2Bin = join(homeDir, ".local", "bin", "hq2");
+
+    // 1. Missing socket -> alive: false (safe to restart)
+    const missingSockInfo = await inspectRunningDaemonForUpgrade({ hq2Home });
+    expect(missingSockInfo).toEqual({
+      alive: false,
+      pid: null,
+      buildId: null,
+      workingSessionsCount: 0,
+    });
+
+    // 2. ECONNREFUSED -> alive: false (safe to restart)
+    const refusedInfo = await inspectRunningDaemonForUpgrade({
+      hq2Home,
+      callDiag: async () => {
+        throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+      },
+    });
+    expect(refusedInfo.alive).toBe(false);
+
+    // 3. Timeout on live socket -> alive: true, inspectionFailed: true (must NOT restart!)
+    const timedOutInfo = await inspectRunningDaemonForUpgrade({
+      hq2Home,
+      callDiag: async () => {
+        throw new Error("RPC timeout waiting for daemon.diag");
+      },
+    });
+    expect(timedOutInfo).toEqual({
+      alive: true,
+      pid: null,
+      buildId: null,
+      workingSessionsCount: 0,
+      inspectionFailed: true,
+    });
+
+    const unitPath = join(homeDir, ".config", "systemd", "user", "hq2d.service");
+    mkdirSync(join(homeDir, ".config", "systemd", "user"), { recursive: true });
+    writeFileSync(
+      unitPath,
+      renderSystemdUnit({ hq2Bin, homeDir, runtimeBinDir: "/usr/local/bin" }),
+      "utf8",
+    );
+    const plistPath = join(homeDir, "Library", "LaunchAgents", `${MACOS_LAUNCH_AGENT_LABEL}.plist`);
+    mkdirSync(join(homeDir, "Library", "LaunchAgents"), { recursive: true });
+    writeFileSync(
+      plistPath,
+      renderLaunchdPlist({ hq2Bin, hq2Home, homeDir, runtimeBinDir: "/opt/homebrew/bin" }),
+      "utf8",
+    );
+
+    // systemd skips restart on inspection timeout
+    const linuxCalls: string[] = [];
+    const linuxSkip = await installBootPersistence({
+      hq2Bin,
+      hq2Home,
+      homeDir,
+      platform: "linux",
+      username: "ubuntu",
+      runtimeBinDir: "/usr/local/bin",
+      buildId: "bbb2222-1700000500",
+      execFile: async (file, args) => {
+        linuxCalls.push(`${file} ${args.join(" ")}`);
+        if (file === "systemctl" && args[1] === "is-active") return { stdout: "active\n", stderr: "" };
+        if (file === "loginctl" && args[0] === "show-user") return { stdout: "yes\n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      inspectRunningDaemon: async () => timedOutInfo,
+    });
+    expect(linuxSkip.activated).toBe(true);
+    expect(linuxSkip.restarted).toBe(false);
+    expect(linuxSkip.skippedRestartReason).toBe("unverified_daemon");
+    expect(linuxSkip.message).toBe(UNVERIFIED_DAEMON_SKIP_RESTART_MESSAGE);
+    expect(linuxCalls).not.toContain("systemctl --user restart hq2d.service");
+
+    // systemd forceRestart overrides unverified_daemon
+    const linuxForceCalls: string[] = [];
+    const linuxForce = await installBootPersistence({
+      hq2Bin,
+      hq2Home,
+      homeDir,
+      platform: "linux",
+      username: "ubuntu",
+      runtimeBinDir: "/usr/local/bin",
+      buildId: "bbb2222-1700000500",
+      forceRestart: true,
+      execFile: async (file, args) => {
+        linuxForceCalls.push(`${file} ${args.join(" ")}`);
+        if (file === "systemctl" && args[1] === "is-active") return { stdout: "active\n", stderr: "" };
+        if (file === "loginctl" && args[0] === "show-user") return { stdout: "yes\n", stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      inspectRunningDaemon: async () => timedOutInfo,
+    });
+    expect(linuxForce.restarted).toBe(true);
+    expect(linuxForceCalls).toContain("systemctl --user restart hq2d.service");
+
+    // launchd skips restart on inspection timeout
+    const macCalls: string[] = [];
+    const macSkip = await installBootPersistence({
+      hq2Bin,
+      hq2Home,
+      homeDir,
+      platform: "darwin",
+      uid: 501,
+      runtimeBinDir: "/opt/homebrew/bin",
+      buildId: "bbb2222-1700000500",
+      execFile: async (file, args) => {
+        macCalls.push(`${file} ${args.join(" ")}`);
+        return { stdout: "", stderr: "" };
+      },
+      inspectRunningDaemon: async () => timedOutInfo,
+    });
+    expect(macSkip.activated).toBe(true);
+    expect(macSkip.restarted).toBe(false);
+    expect(macSkip.skippedRestartReason).toBe("unverified_daemon");
+    expect(macSkip.message).toBe(UNVERIFIED_DAEMON_SKIP_RESTART_MESSAGE);
+    expect(macCalls.some((c) => c.includes("bootout") || c.includes("bootstrap"))).toBe(false);
+
+    // launchd forceRestart overrides unverified_daemon
+    const macForceCalls: string[] = [];
+    const macForce = await installBootPersistence({
+      hq2Bin,
+      hq2Home,
+      homeDir,
+      platform: "darwin",
+      uid: 501,
+      runtimeBinDir: "/opt/homebrew/bin",
+      buildId: "bbb2222-1700000500",
+      forceRestart: true,
+      execFile: async (file, args) => {
+        macForceCalls.push(`${file} ${args.join(" ")}`);
+        return { stdout: "", stderr: "" };
+      },
+      inspectRunningDaemon: async () => timedOutInfo,
+    });
+    expect(macForce.restarted).toBe(true);
+    expect(macForceCalls).toContain(`launchctl bootout gui/501 ${plistPath}`);
+    expect(macForceCalls).toContain(`launchctl bootstrap gui/501 ${plistPath}`);
+  });
+
+  it("Astra #92 R4 #4: installBootPersistence on minimal Linux (no procps/ps) reads /proc/<pid>/cmdline, unlinks stale recycled PID, and enables/starts hq2d.service", async () => {
+    const tmp = makeTempDir("hq2-astra92-r4-linux-");
+    const homeDir = join(tmp, "home");
+    const hq2Home = join(homeDir, ".hq2");
+    mkdirSync(hq2Home, { recursive: true });
+    const pidPath = join(hq2Home, "hq2d.pid");
+
+    // Spawn a real live unrelated sleeper process whose PID is sitting in stale hq2d.pid
+    const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      stdio: "ignore",
+    });
+    cleanups.push(() => {
+      try {
+        sleeper.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    });
+    writeFileSync(pidPath, `${sleeper.pid}\n`, "utf8");
+
+    const calls: string[] = [];
+    const res = await installBootPersistence({
+      hq2Bin: join(homeDir, ".local", "bin", "hq2"),
+      hq2Home,
+      homeDir,
+      platform: "linux",
+      username: "ubuntu",
+      runtimeBinDir: "/usr/local/bin",
+      readProcCmdline: (pid) => (pid === sleeper.pid ? "sleep\x00600\x00" : null),
+      execFile: async (file, args) => {
+        calls.push(`${file} ${args.join(" ")}`);
+        if (file === "ps") {
+          throw Object.assign(new Error("spawn ps ENOENT"), { code: "ENOENT" });
+        }
+        if (file === "systemctl" && args[1] === "is-active") {
+          throw new Error("inactive");
+        }
+        if (file === "loginctl" && args[0] === "show-user") {
+          return { stdout: "yes\n", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    expect(res.method).toBe("systemd");
+    expect(res.activated).toBe(true);
+    expect(res.unmanagedDaemonWarning).toBeUndefined();
+    expect(existsSync(pidPath)).toBe(false);
+    expect(calls).toContain("systemctl --user enable --now hq2d.service");
+    expect(calls.some((c) => c.startsWith("ps "))).toBe(false);
   });
 });

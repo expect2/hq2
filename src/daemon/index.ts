@@ -414,9 +414,7 @@ export function classifyPidAsHq2Daemon(
         })();
 
   const effectivePlatform = options?.platform ?? (options?.readProcCmdline ? "linux" : process.platform);
-  const tryProcFirst =
-    Boolean(options?.readProcCmdline) ||
-    (effectivePlatform === "linux" && (!options?.execPs || options?.platform === "linux"));
+  const tryProcFirst = Boolean(options?.readProcCmdline) || effectivePlatform === "linux";
 
   if (tryProcFirst) {
     const procRes = readLinuxProcCmdline(pid, options?.readProcCmdline);
@@ -7701,6 +7699,10 @@ export class Hq2Daemon {
         runtimeMode: s.runtimeMode ?? "interactive",
         status: s.status,
         statusDetail: s.statusDetail ?? null,
+        hasPendingInteraction: Boolean(
+          s.pendingInteraction || (s.pendingInteractions && s.pendingInteractions.length > 0),
+        ),
+        pendingInteraction: s.pendingInteraction ?? s.pendingInteractions?.[0] ?? null,
         boardProfile: s.boardProfile ?? null,
         lastActivityAt: s.lastActivityAt,
       })),
