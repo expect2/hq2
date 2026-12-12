@@ -16,6 +16,7 @@ import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertSafePurgeTarget,
+  handleDaemonRestart,
   performUninstall,
   printDiagnosticsSummary,
   runCli,
@@ -2541,6 +2542,178 @@ describe("Fable #88/#93: Runtime bundle pinning & deferred-restart Activity item
       expect(unchanged.restarted).toBe(false);
       expect(unchanged.skippedRestartReason).toBe("same_build");
       expect(restarts).toBe(1);
+    }
+  });
+
+  it("Astra #120: retains pending serviceConfigChanged when idle activation fails once, and activates on retry across darwin and linux", async () => {
+    for (const platform of ["darwin", "linux"] as const) {
+      const homeDir = makeTempDir(`hq2-astra120-retry-${platform}-`);
+      const hq2Home = join(homeDir, ".hq2");
+      const buildId = "same-build-retry-1";
+      const hq2Bin = join(homeDir, ".local", "bin", "hq2");
+      const oldRuntimeDir = join(homeDir, "old-bun", "bin");
+      const newRuntimeDir = join(homeDir, "new-bun", "bin");
+      const unitPath =
+        platform === "darwin"
+          ? join(homeDir, "Library", "LaunchAgents", "dev.expect2.hq2d.plist")
+          : join(homeDir, ".config", "systemd", "user", "hq2d.service");
+      mkdirSync(dirname(unitPath), { recursive: true });
+      writeFileSync(
+        unitPath,
+        platform === "darwin"
+          ? renderLaunchdPlist({ hq2Bin, hq2Home, homeDir, runtimeBinDir: oldRuntimeDir })
+          : renderSystemdUnit({ hq2Bin, homeDir, runtimeBinDir: oldRuntimeDir }),
+        "utf8",
+      );
+
+      let shouldFailActivation = true;
+      let successfulActivations = 0;
+      const runInstall = () =>
+        installBootPersistence({
+          hq2Home,
+          homeDir,
+          platform,
+          hq2Bin,
+          runtimeBinDir: newRuntimeDir,
+          buildId,
+          username: "tester",
+          uid: 501,
+          detectRunningDaemon: async () => ({ pid: 4567, alive: true }),
+          inspectRunningDaemon: async () => ({
+            alive: true,
+            pid: 4567,
+            buildId,
+            workingSessionsCount: 0,
+          }),
+          execFile: async (cmd, args) => {
+            if (platform === "darwin") {
+              if (args[0] === "print") return { stdout: "state = running\n", stderr: "" };
+              if (
+                shouldFailActivation &&
+                (args[0] === "bootout" || args[0] === "bootstrap" || args[0] === "load")
+              ) {
+                throw new Error(`simulated launchctl ${args[0]} failure`);
+              }
+              if (args[0] === "bootstrap") successfulActivations += 1;
+              return { stdout: "", stderr: "" };
+            }
+            if (args.includes("is-active")) return { stdout: "active\n", stderr: "" };
+            if (cmd === "loginctl") return { stdout: "yes\n", stderr: "" };
+            if (shouldFailActivation && args.includes("restart")) {
+              throw new Error("simulated systemctl restart failure");
+            }
+            if (args.includes("restart")) successfulActivations += 1;
+            return { stdout: "", stderr: "" };
+          },
+        });
+
+      // 1. First idle install updates plist/unit, then activation fails -> pending notice MUST be recorded
+      const failed = await runInstall();
+      expect(failed.activated).toBe(false);
+      expect(failed.restarted).toBe(false);
+      expect(readPendingUpgradeNotice(hq2Home)?.serviceConfigChanged).toBe(true);
+      expect(successfulActivations).toBe(0);
+
+      // 2. Retry install once service manager recovers -> MUST NOT skip with same_build; activates & clears notice
+      shouldFailActivation = false;
+      const retried = await runInstall();
+      expect(retried.activated).toBe(true);
+      expect(retried.restarted).toBe(true);
+      expect(retried.skippedRestartReason).toBeUndefined();
+      expect(successfulActivations).toBe(1);
+      expect(readPendingUpgradeNotice(hq2Home)).toBeNull();
+    }
+  });
+
+  it("Astra #120: handleDaemonRestart reloads updated plist via bootout+bootstrap on macOS and daemon-reload+restart on Linux, then clears pending-upgrade.json", async () => {
+    for (const platform of ["darwin", "linux"] as const) {
+      const homeDir = makeTempDir(`hq2-astra120-restart-${platform}-`);
+      const hq2Home = join(homeDir, ".hq2");
+      const buildId = "same-build-restart-1";
+      const hq2Bin = join(homeDir, ".local", "bin", "hq2");
+      const oldRuntimeDir = join(homeDir, "old-bun", "bin");
+      const newRuntimeDir = join(homeDir, "new-bun", "bin");
+      const unitPath =
+        platform === "darwin"
+          ? join(homeDir, "Library", "LaunchAgents", "dev.expect2.hq2d.plist")
+          : join(homeDir, ".config", "systemd", "user", "hq2d.service");
+      mkdirSync(dirname(unitPath), { recursive: true });
+      writeFileSync(
+        unitPath,
+        platform === "darwin"
+          ? renderLaunchdPlist({ hq2Bin, hq2Home, homeDir, runtimeBinDir: oldRuntimeDir })
+          : renderSystemdUnit({ hq2Bin, homeDir, runtimeBinDir: oldRuntimeDir }),
+        "utf8",
+      );
+
+      // 1. Busy install defers plist/unit change and writes pending-upgrade.json with serviceConfigChanged: true
+      const deferred = await installBootPersistence({
+        hq2Home,
+        homeDir,
+        platform,
+        hq2Bin,
+        runtimeBinDir: newRuntimeDir,
+        buildId,
+        username: "tester",
+        uid: 501,
+        inspectRunningDaemon: async () => ({
+          alive: true,
+          pid: 4567,
+          buildId,
+          workingSessionsCount: 1,
+        }),
+        execFile: async (cmd, args) => ({
+          stdout: args.includes("is-active") ? "active\n" : cmd === "loginctl" ? "yes\n" : "",
+          stderr: "",
+        }),
+      });
+      expect(deferred.skippedRestartReason).toBe("working_agents");
+      expect(readPendingUpgradeNotice(hq2Home)?.serviceConfigChanged).toBe(true);
+
+      // 2. Operator runs handleDaemonRestart -> reloads updated service config and clears pending-upgrade.json
+      const calls: Array<{ cmd: string; args: string[] }> = [];
+      let currentPid = 4567;
+      await handleDaemonRestart([], {
+        hq2Home,
+        homeDir,
+        platform,
+        getuid: () => 501,
+        exists: (p) => p === unitPath,
+        runCmd: (cmd, args) => {
+          calls.push({ cmd, args });
+          if (args.includes("bootstrap") || args.includes("restart")) {
+            currentPid = 8901;
+          }
+          return { status: 0, stdout: "", stderr: "" };
+        },
+        readPid: () => ({ pid: currentPid, alive: true, sandboxBlocked: false }),
+        isPidHq2Daemon: () => true,
+        probeSocket: async () => ({ healthy: true, pid: currentPid, sandboxBlocked: false }),
+        timeoutMs: 2_000,
+        pollIntervalMs: 10,
+      });
+
+      if (platform === "darwin") {
+        expect(calls).toContainEqual({
+          cmd: "launchctl",
+          args: ["bootout", "gui/501", unitPath],
+        });
+        expect(calls).toContainEqual({
+          cmd: "launchctl",
+          args: ["bootstrap", "gui/501", unitPath],
+        });
+        expect(calls.some((c) => c.args.includes("kickstart"))).toBe(false);
+      } else {
+        const reloadIdx = calls.findIndex(
+          (c) => c.cmd === "systemctl" && c.args.includes("daemon-reload"),
+        );
+        const restartIdx = calls.findIndex(
+          (c) => c.cmd === "systemctl" && c.args.includes("restart"),
+        );
+        expect(reloadIdx).toBeGreaterThanOrEqual(0);
+        expect(restartIdx).toBeGreaterThan(reloadIdx);
+      }
+      expect(readPendingUpgradeNotice(hq2Home)).toBeNull();
     }
   });
 });

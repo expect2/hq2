@@ -19,8 +19,10 @@ import { normalizeChannel, parseBoardMessagesJson } from "../daemon/board-router
 import {
   type BootExecFile,
   checkLinuxLingerStatus,
+  clearPendingUpgradeNotice,
   formatLinuxLingerWarning,
   installBootPersistence,
+  readPendingUpgradeNotice,
   uninstallBootPersistence,
 } from "../daemon/boot.js";
 import {
@@ -4295,6 +4297,7 @@ export async function handleDaemonRestart(
     deps?.hq2Home !== undefined ||
     (!process.env.HQ2_HOME?.trim() && !isPreviewHq2Home(paths.home));
   const previousPid = readPid(paths.pidPath).pid;
+  const pendingUpgrade = readPendingUpgradeNotice(paths.home);
 
   if (isDefaultHome && platform === "darwin") {
     const plistPath = join(userHome, "Library", "LaunchAgents", "dev.expect2.hq2d.plist");
@@ -4308,11 +4311,35 @@ export async function handleDaemonRestart(
         const target = `gui/${uid}/dev.expect2.hq2d`;
         const check = runCmd("launchctl", ["print", target]);
         if (check.status === 0) {
-          const kick = runCmd("launchctl", ["kickstart", "-k", target]);
-          if (kick.status !== 0) {
-            throw new Error(
-              `launchctl kickstart failed: ${(kick.stderr || kick.stdout || "").trim() || `exit ${kick.status}`}`,
-            );
+          if (pendingUpgrade?.serviceConfigChanged) {
+            const domainTarget = `gui/${uid}`;
+            const bootout = runCmd("launchctl", ["bootout", domainTarget, plistPath]);
+            const bootstrap =
+              bootout.status === 0
+                ? runCmd("launchctl", ["bootstrap", domainTarget, plistPath])
+                : null;
+            if (bootout.status !== 0 || !bootstrap || bootstrap.status !== 0) {
+              runCmd("launchctl", ["unload", plistPath]);
+              const load = runCmd("launchctl", ["load", "-w", plistPath]);
+              if (load.status !== 0) {
+                const primaryErr =
+                  bootout.status !== 0
+                    ? `bootout failed: ${(bootout.stderr || bootout.stdout || "").trim() || `exit ${bootout.status}`}`
+                    : `bootstrap failed: ${(bootstrap?.stderr || bootstrap?.stdout || "").trim() || `exit ${bootstrap?.status}`}`;
+                const fallbackErr =
+                  (load.stderr || load.stdout || "").trim() || `exit ${load.status}`;
+                throw new Error(
+                  `launchctl reload failed (${primaryErr}; fallback load failed: ${fallbackErr})`,
+                );
+              }
+            }
+          } else {
+            const kick = runCmd("launchctl", ["kickstart", "-k", target]);
+            if (kick.status !== 0) {
+              throw new Error(
+                `launchctl kickstart failed: ${(kick.stderr || kick.stdout || "").trim() || `exit ${kick.status}`}`,
+              );
+            }
           }
           const newPid = await waitForSupervisedDaemonReady({
             hq2Home: paths.home,
@@ -4323,6 +4350,7 @@ export async function handleDaemonRestart(
             readPid,
             isPidHq2Daemon: checkIsHq2Daemon,
           });
+          clearPendingUpgradeNotice(paths.home);
           console.log(
             `Restarted hq2d via launchd (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
           );
@@ -4339,6 +4367,14 @@ export async function handleDaemonRestart(
           ? activeCheck
           : runCmd("systemctl", ["--user", "is-enabled", "hq2d.service"]);
       if (activeCheck.status === 0 || enabledCheck.status === 0) {
+        if (pendingUpgrade?.serviceConfigChanged) {
+          const reload = runCmd("systemctl", ["--user", "daemon-reload"]);
+          if (reload.status !== 0) {
+            throw new Error(
+              `systemctl daemon-reload failed: ${(reload.stderr || reload.stdout || "").trim() || `exit ${reload.status}`}`,
+            );
+          }
+        }
         const res = runCmd("systemctl", ["--user", "restart", "hq2d.service"]);
         if (res.status !== 0) {
           throw new Error(
@@ -4354,6 +4390,7 @@ export async function handleDaemonRestart(
           readPid,
           isPidHq2Daemon: checkIsHq2Daemon,
         });
+        clearPendingUpgradeNotice(paths.home);
         console.log(
           `Restarted hq2d via systemd (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
         );

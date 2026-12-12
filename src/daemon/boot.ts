@@ -543,7 +543,7 @@ export const UNVERIFIED_DAEMON_SKIP_RESTART_MESSAGE =
   "Could not verify whether hq2d has working agents (diagnostic check failed or timed out); skipping restart — run `hq2 restart` when idle (or rerun with --force-restart).";
 
 type ManagedRestartDecision =
-  | { action: "restart" }
+  | { action: "restart"; serviceConfigChanged: boolean; deferredForPid: number | null }
   | { action: "skip_same_build"; message: string }
   | {
       action: "skip_working_agents";
@@ -564,15 +564,23 @@ async function decideManagedUpgradeRestart(options: {
   params: InstallBootPersistenceParams;
   hq2Home: string;
 }): Promise<ManagedRestartDecision> {
-  if (options.params.forceRestart) {
-    return { action: "restart" };
-  }
   const existingPending = readPendingUpgradeNotice(options.hq2Home);
+  if (options.params.forceRestart) {
+    return {
+      action: "restart",
+      serviceConfigChanged: options.unitChanged || Boolean(existingPending?.serviceConfigChanged),
+      deferredForPid: existingPending?.deferredForPid ?? null,
+    };
+  }
   const runningInfo = options.params.inspectRunningDaemon
     ? await options.params.inspectRunningDaemon()
     : await inspectRunningDaemonForUpgrade({ hq2Home: options.hq2Home });
   if (runningInfo && !runningInfo.alive) {
-    return { action: "restart" };
+    return {
+      action: "restart",
+      serviceConfigChanged: options.unitChanged || Boolean(existingPending?.serviceConfigChanged),
+      deferredForPid: null,
+    };
   }
   if (!runningInfo || runningInfo.inspectionFailed) {
     return {
@@ -608,7 +616,11 @@ async function decideManagedUpgradeRestart(options: {
       deferredForPid: runningInfo.pid ?? null,
     };
   }
-  return { action: "restart" };
+  return {
+    action: "restart",
+    serviceConfigChanged,
+    deferredForPid: runningInfo.pid ?? null,
+  };
 }
 
 export async function installBootPersistence(
@@ -725,12 +737,14 @@ export async function installBootPersistence(
       }
       const domainTarget = `gui/${uid}`;
       let activated = false;
+      let reloadedPlist = false;
       let bootstrapFailed = false;
       try {
         await exec("launchctl", ["bootout", domainTarget, plistPath]);
         try {
           await exec("launchctl", ["bootstrap", domainTarget, plistPath]);
           activated = true;
+          reloadedPlist = true;
         } catch {
           bootstrapFailed = true;
           throw new Error("launchctl bootstrap failed");
@@ -740,6 +754,7 @@ export async function installBootPersistence(
           await exec("launchctl", ["unload", plistPath]).catch(() => {});
           await exec("launchctl", ["load", "-w", plistPath]);
           activated = true;
+          reloadedPlist = true;
         } catch {
           if (bootstrapFailed) {
             try {
@@ -753,8 +768,16 @@ export async function installBootPersistence(
           }
         }
       }
-      if (activated) {
+      if (activated && (!decision.serviceConfigChanged || reloadedPlist)) {
         clearPendingUpgradeNotice(paths.home);
+      } else if (decision.serviceConfigChanged) {
+        writePendingUpgradeNotice(paths.home, {
+          buildId: expectedBuildId || "newer build",
+          installedAt: new Date().toISOString(),
+          reason: "unverified_daemon",
+          serviceConfigChanged: true,
+          ...(decision.deferredForPid ? { deferredForPid: decision.deferredForPid } : {}),
+        });
       }
       return {
         method: "launchd",
@@ -823,6 +846,11 @@ export async function installBootPersistence(
       mkdirSync(dirname(unitPath), { recursive: true });
       writeFileSync(unitPath, unit, "utf8");
     }
+    const expectedBuildId = params.buildId ?? (HQ2_BUILD_ID !== "dev" ? HQ2_BUILD_ID : undefined);
+    const existingPendingOnEntry = readPendingUpgradeNotice(paths.home);
+    let pendingServiceConfigChanged =
+      unitChanged || Boolean(existingPendingOnEntry?.serviceConfigChanged);
+    let pendingDeferredForPid: number | null = existingPendingOnEntry?.deferredForPid ?? null;
     try {
       await exec("systemctl", ["--user", "daemon-reload"]);
 
@@ -848,7 +876,6 @@ export async function installBootPersistence(
 
       if (isManagedActive) {
         await exec("systemctl", ["--user", "enable", LINUX_SYSTEMD_UNIT_NAME]);
-        const expectedBuildId = params.buildId ?? (HQ2_BUILD_ID !== "dev" ? HQ2_BUILD_ID : undefined);
         const decision = await decideManagedUpgradeRestart({
           unitChanged,
           params,
@@ -856,6 +883,7 @@ export async function installBootPersistence(
         });
         if (decision.action === "skip_same_build") {
           clearPendingUpgradeNotice(paths.home);
+          pendingServiceConfigChanged = false;
           activated = true;
           restarted = false;
           skippedRestartReason = "same_build";
@@ -869,6 +897,8 @@ export async function installBootPersistence(
             ...(decision.serviceConfigChanged ? { serviceConfigChanged: true } : {}),
             ...(decision.deferredForPid ? { deferredForPid: decision.deferredForPid } : {}),
           });
+          pendingServiceConfigChanged = decision.serviceConfigChanged;
+          pendingDeferredForPid = decision.deferredForPid;
           activated = true;
           restarted = false;
           skippedRestartReason = "working_agents";
@@ -882,13 +912,18 @@ export async function installBootPersistence(
             ...(decision.serviceConfigChanged ? { serviceConfigChanged: true } : {}),
             ...(decision.deferredForPid ? { deferredForPid: decision.deferredForPid } : {}),
           });
+          pendingServiceConfigChanged = decision.serviceConfigChanged;
+          pendingDeferredForPid = decision.deferredForPid;
           activated = true;
           restarted = false;
           skippedRestartReason = "unverified_daemon";
           message = decision.message;
         } else {
+          pendingServiceConfigChanged = decision.serviceConfigChanged;
+          pendingDeferredForPid = decision.deferredForPid;
           await exec("systemctl", ["--user", "restart", LINUX_SYSTEMD_UNIT_NAME]);
           clearPendingUpgradeNotice(paths.home);
+          pendingServiceConfigChanged = false;
           activated = true;
           restarted = true;
           message = `Updated & restarted systemd user service (${unitPath})`;
@@ -904,6 +939,7 @@ export async function installBootPersistence(
         } else {
           await exec("systemctl", ["--user", "enable", "--now", LINUX_SYSTEMD_UNIT_NAME]);
           clearPendingUpgradeNotice(paths.home);
+          pendingServiceConfigChanged = false;
           activated = true;
           restarted = false;
           message = `Installed & started systemd user service (${unitPath})`;
@@ -940,6 +976,15 @@ export async function installBootPersistence(
         message,
       };
     } catch {
+      if (pendingServiceConfigChanged) {
+        writePendingUpgradeNotice(paths.home, {
+          buildId: expectedBuildId || "newer build",
+          installedAt: new Date().toISOString(),
+          reason: "unverified_daemon",
+          serviceConfigChanged: true,
+          ...(pendingDeferredForPid ? { deferredForPid: pendingDeferredForPid } : {}),
+        });
+      }
       const existing = await detectDaemon();
       const unmanagedDaemonWarning = existing.alive
         ? formatUnmanagedDaemonWarning(existing.pid)
