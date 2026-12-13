@@ -12,7 +12,7 @@ import {
   AgyHarnessAdapter,
   isHq2GeneratedAgyRules,
 } from "../src/daemon/harnesses/agy.js";
-import { Hq2Daemon } from "../src/daemon/index.js";
+import { Hq2Daemon, LIVE_TEAM_ROSTER_HEADING } from "../src/daemon/index.js";
 import type { AgentSession } from "../src/shared/protocol.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -245,6 +245,76 @@ describe("team persistentRules follow the current team state", () => {
     const built = await internals.buildHarnessLaunch(liveSession(daemon, solo.id), "resume");
     expect(built.argv.join("\n")).toContain("Standalone custom rules");
     expect(liveSession(daemon, solo.id).persistentRules).toBe("Standalone custom rules");
+  });
+});
+
+describe("stock and untemplated team prompts carry a live roster block", () => {
+  const STALE_CONTEXT =
+    "Team roster: `alice` (lead), `bob` (builder), `carol` (reviewer).\nFocus: the Dec 5 UI audit.";
+
+  async function expectLiveRoster(daemon: Hq2Daemon, memberIds: string[], profiles: string[], absent: string[]) {
+    for (const id of memberIds) {
+      const rules = liveSession(daemon, id).persistentRules ?? "";
+      const blockStart = rules.indexOf(LIVE_TEAM_ROSTER_HEADING);
+      expect(blockStart).toBeGreaterThan(-1);
+      const block = rules.slice(blockStart);
+      for (const profile of profiles) expect(block).toContain(`\`${profile}\``);
+      for (const profile of absent) expect(block).not.toContain(profile);
+      expect(block.split("\n").filter((l) => l.startsWith("- "))).toHaveLength(profiles.length);
+
+      // The fully rendered prompt keeps the human context verbatim and the live block separate from it.
+      const preview = await daemon.getSessionSystemPromptPreview(id);
+      expect(preview.fullText).toContain(STALE_CONTEXT);
+      const contextAt = preview.fullText.indexOf(STALE_CONTEXT);
+      const liveAt = preview.fullText.indexOf(LIVE_TEAM_ROSTER_HEADING);
+      expect(liveAt).toBeGreaterThan(contextAt + STALE_CONTEXT.length);
+      for (const profile of profiles) expect(preview.fullText.slice(liveAt)).toContain(profile);
+    }
+  }
+
+  for (const templateName of ["jam", "none"] as const) {
+    it(`lists all current members after add/remove with the ${templateName === "jam" ? "stock jam" : "untemplated"} model and never edits team.context`, async () => {
+      const { daemon, repoDir } = setup();
+      const { team, sessions } = await daemon.createTeam({
+        name: "improve",
+        templateName,
+        context: STALE_CONTEXT,
+        cwd: repoDir,
+        slots: [
+          { name: "alice", harness: "claude" },
+          { name: "bob", harness: "claude" },
+          { name: "carol", harness: "claude" },
+        ],
+      });
+      const contextAsAuthored = daemon.getSnapshot().teams.find((t) => t.id === team.id)!.context;
+      expect(contextAsAuthored).toBe(STALE_CONTEXT);
+      const three = ["improve-alice", "improve-bob", "improve-carol"];
+      await expectLiveRoster(daemon, sessions.map((s) => s.id), three, ["improve-dave"]);
+
+      // A 4th member joins: everyone's rules list all four; the stale context is untouched.
+      const dave = await daemon.addTeamMember({ teamId: team.id, name: "dave", harness: "claude" });
+      const four = [...three, "improve-dave"];
+      await expectLiveRoster(daemon, [...sessions.map((s) => s.id), dave.id], four, []);
+      expect(daemon.getSnapshot().teams.find((t) => t.id === team.id)!.context).toBe(contextAsAuthored);
+
+      // The 4th leaves: back to three, context still byte-identical.
+      await daemon.removeSession(dave.id);
+      await expectLiveRoster(daemon, sessions.map((s) => s.id), three, ["improve-dave"]);
+      expect(daemon.getSnapshot().teams.find((t) => t.id === team.id)!.context).toBe(contextAsAuthored);
+    });
+  }
+
+  it("does not duplicate the roster for templates that interpolate {{team.roster}} themselves", async () => {
+    const { daemon, repoDir } = setup();
+    const { sessions } = await daemon.createTeam({
+      name: "crew",
+      templateName: "rostered",
+      cwd: repoDir,
+      slots: [{ name: "alice", harness: "claude" }],
+    });
+    const rules = liveSession(daemon, sessions[0]!.id).persistentRules ?? "";
+    expect(rules).toContain("Teammates:");
+    expect(rules).not.toContain(LIVE_TEAM_ROSTER_HEADING);
   });
 });
 
