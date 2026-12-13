@@ -1168,8 +1168,10 @@ export async function installBootPersistence(
     const readPidFileNumber = (): number | null => {
       if (!existsSync(paths.pidPath)) return null;
       try {
-        const parsed = Number.parseInt(readFileSync(paths.pidPath, "utf8").trim(), 10);
-        return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+        const raw = readFileSync(paths.pidPath, "utf8").trim();
+        if (!/^[1-9]\d*$/.test(raw)) return null;
+        const parsed = Number(raw);
+        return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
       } catch {
         return null;
       }
@@ -1232,8 +1234,15 @@ export async function installBootPersistence(
     for (;;) {
       try {
         const outcome = await attempt();
-        if (outcome === "verified" || outcome === "sandbox_blocked") {
-          return { status: outcome };
+        if (outcome === "verified") {
+          return { status: "verified" };
+        }
+        if (outcome === "sandbox_blocked") {
+          return {
+            status: "unverified",
+            warning:
+              "hq2d started but readiness unverified (daemon socket handshake denied) — run 'hq2 doctor'",
+          };
         }
       } catch {
         // Never fail install on best-effort marker backfill
@@ -1244,13 +1253,15 @@ export async function installBootPersistence(
           return { status: "skipped" };
         }
         const detail =
-          requirePidFile && lastPidFilePid === null
+          requirePidFile && !existsSync(paths.pidPath)
             ? "hq2d.pid missing"
-            : lastPidFilePid !== null && lastProbePid !== null && lastPidFilePid !== lastProbePid
-              ? `hq2d.pid=${lastPidFilePid} did not match live daemon pid ${lastProbePid}`
-              : lastProbePid !== null && lastSupervisorPid !== null && lastProbePid !== lastSupervisorPid
-                ? `daemon pid ${lastProbePid} did not match ${opts.manager} pid ${lastSupervisorPid}`
-                : "daemon socket/pid did not converge before timeout";
+            : requirePidFile && lastPidFilePid === null
+              ? "hq2d.pid malformed"
+              : lastPidFilePid !== null && lastProbePid !== null && lastPidFilePid !== lastProbePid
+                ? `hq2d.pid=${lastPidFilePid} did not match live daemon pid ${lastProbePid}`
+                : lastProbePid !== null && lastSupervisorPid !== null && lastProbePid !== lastSupervisorPid
+                  ? `daemon pid ${lastProbePid} did not match ${opts.manager} pid ${lastSupervisorPid}`
+                  : "daemon socket/pid did not converge before timeout";
         return {
           status: "unverified",
           warning: `hq2d started but readiness unverified (${detail}) — run 'hq2 doctor'`,

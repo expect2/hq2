@@ -3495,8 +3495,8 @@ exit 69
       expect(afterProfile).toContain('export PATH="$HOME/my-tools:$PATH"');
       expect(afterProfile).toContain("export EDITOR=vim");
 
-      // R9: real production socket probe + hq2d.pid convergence (delayed, missing, stale)
-      const runMode = async (mode: "delayed" | "missing" | "stale") => {
+      // R9: real production socket probe + hq2d.pid convergence (delayed, missing, stale, invalid, denied)
+      const runMode = async (mode: "delayed" | "missing" | "stale" | "invalid" | "denied") => {
         const userHome = join(tmp, mode);
         const hq2Home = join(userHome, ".hq2");
         mkdirSync(hq2Home, { recursive: true });
@@ -3522,6 +3522,9 @@ exit 69
             username: "ubuntu",
             runtimeBinDir: "/usr/local/bin",
             markerBackfillTimeoutMs: 450,
+            ...(mode === "denied"
+              ? { probeSocket: async () => ({ healthy: true, pid: null, sandboxBlocked: true }) }
+              : {}),
             execFile: async (file, args) => {
               if (file === "systemctl" && args.includes("is-active")) {
                 throw new Error("inactive");
@@ -3535,6 +3538,12 @@ exit 69
                 }
                 if (mode === "stale") {
                   writeFileSync(pidFile, "31740\n", "utf8");
+                }
+                if (mode === "invalid") {
+                  writeFileSync(pidFile, "31741\n31740\n", "utf8");
+                }
+                if (mode === "denied") {
+                  writeFileSync(pidFile, `${managerPid}\n`, "utf8");
                 }
               }
               return {
@@ -3569,6 +3578,18 @@ exit 69
       expect(stale.res.readinessWarning).toMatch(/31740.*31741|readiness unverified/i);
       expect(stale.res.message).toMatch(/readiness unverified/i);
       expect(stale.marker).toBeNull();
+
+      const invalid = await runMode("invalid");
+      expect(invalid.res.activated).toBe(true);
+      expect(invalid.res.readinessWarning).toMatch(/malformed|readiness unverified/i);
+      expect(invalid.res.message).toMatch(/readiness unverified/i);
+      expect(invalid.marker).toBeNull();
+
+      const denied = await runMode("denied");
+      expect(denied.res.activated).toBe(true);
+      expect(denied.res.readinessWarning).toMatch(/denied|readiness unverified/i);
+      expect(denied.res.message).toMatch(/readiness unverified/i);
+      expect(denied.marker).toBeNull();
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
