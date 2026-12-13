@@ -246,6 +246,13 @@ export interface InstallBootPersistenceParams {
   handoverExitTimeoutMs?: number;
   handoverVerifyTimeoutMs?: number;
   handoverPollIntervalMs?: number;
+  /**
+   * How long (ms) to wait after activating the service for the freshly launched daemon's socket
+   * handshake PID to match the supervisor PID before writing the managed `boot.json` marker.
+   * Defaults to 2500 ms against the real socket and real service manager, and 0 ms (single check)
+   * when `probeSocket` or `execFile` is injected.
+   */
+  markerBackfillTimeoutMs?: number;
 }
 
 export function formatLinuxLingerWarning(username: string): string {
@@ -1144,10 +1151,25 @@ export async function installBootPersistence(
     serviceFilePath: string;
     uid?: number;
   }): Promise<void> => {
-    if (!params.probeSocket && !existsSync(paths.socketPath)) return;
-    try {
-      const probe = await probeSocket(paths.socketPath, 400);
-      if (!probe.healthy || probe.pid === null) return;
+    // A freshly activated service needs a moment to bind its socket, so poll briefly. Only by default
+    // when a real service manager launched a real daemon: injected `probeSocket` / `execFile`
+    // (simulated launchctl/systemctl) callers get a single check unless they opt in.
+    const timeoutMs = Math.max(
+      0,
+      params.markerBackfillTimeoutMs ?? (params.probeSocket || params.execFile ? 0 : 2_500),
+    );
+    const pollIntervalMs = 100;
+    const deadline = Date.now() + timeoutMs;
+    // Returns true when polling should stop (marker written or further polling is pointless).
+    const attempt = async (): Promise<boolean> => {
+      if (!params.probeSocket && !existsSync(paths.socketPath)) return false;
+      const remaining = deadline - Date.now();
+      const probe = await probeSocket(
+        paths.socketPath,
+        timeoutMs > 0 ? Math.max(50, Math.min(400, remaining)) : 400,
+      );
+      if (probe.sandboxBlocked) return true;
+      if (!probe.healthy || probe.pid === null) return false;
       const sup = params.inspectSupervisor
         ? await params.inspectSupervisor()
         : await inspectEndpointSupervisor({
@@ -1164,9 +1186,19 @@ export async function installBootPersistence(
           manager: opts.manager,
           serviceFilePath: opts.serviceFilePath,
         });
+        return true;
       }
-    } catch {
-      // Never fail install on best-effort marker backfill
+      return false;
+    };
+    for (;;) {
+      try {
+        if (await attempt()) return;
+      } catch {
+        // Never fail install on best-effort marker backfill
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return;
+      await new Promise((r) => setTimeout(r, Math.min(pollIntervalMs, remaining)));
     }
   };
 
