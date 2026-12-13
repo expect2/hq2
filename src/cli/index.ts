@@ -3129,6 +3129,9 @@ async function handleInternal(args: string[]): Promise<void> {
     if (res.unmanagedDaemonWarning) {
       console.warn(`Warning: ${res.unmanagedDaemonWarning}`);
     }
+    if (res.readinessWarning) {
+      console.warn(`Warning: ${res.readinessWarning}`);
+    }
     if (res.lingerWarning) {
       console.warn(`Warning: ${res.lingerWarning}`);
     }

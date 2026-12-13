@@ -2199,6 +2199,7 @@ export class ProtocolSessionManager {
   ): Promise<ProtocolDispatchOutcome> {
     const store = this.getStoreForEntry(entry);
     const shownText = displayText ?? prompt;
+    const hasPrependedNote = displayText !== undefined && prompt !== displayText;
     store.push({
       id: store.nextId("u"),
       kind: "user",
@@ -2206,9 +2207,6 @@ export class ProtocolSessionManager {
       source,
       timestamp: new Date().toISOString(),
     });
-    if (displayText !== undefined && prompt !== displayText) {
-      this.appendNotice(entry.sessionId, INTERRUPTED_NOTE_NOTICE);
-    }
 
     entry.busy = true;
     entry.runSeq += 1;
@@ -2256,6 +2254,9 @@ export class ProtocolSessionManager {
         );
         if (entry.driverGen !== reusedGen || entry.driver !== reusedDriver) {
           return "uncertain";
+        }
+        if (hasPrependedNote) {
+          this.appendNotice(entry.sessionId, INTERRUPTED_NOTE_NOTICE);
         }
         return "accepted";
       } catch (err) {
@@ -2363,6 +2364,9 @@ export class ProtocolSessionManager {
       );
       if (driverRetired || entry.driverGen !== driverGen || entry.driver !== driver) {
         return "uncertain";
+      }
+      if (hasPrependedNote) {
+        this.appendNotice(entry.sessionId, INTERRUPTED_NOTE_NOTICE);
       }
       return "accepted";
     } catch (err) {

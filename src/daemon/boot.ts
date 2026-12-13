@@ -199,6 +199,7 @@ export interface BootInstallResult {
   skippedRestartReason?: "same_build" | "working_agents" | "unverified_daemon";
   workingAgentsCount?: number;
   unmanagedDaemonWarning?: string;
+  readinessWarning?: string;
   lingerEnabled?: boolean;
   lingerWarning?: string;
   message: string;
@@ -1150,7 +1151,10 @@ export async function installBootPersistence(
     manager: ServiceManagerKind;
     serviceFilePath: string;
     uid?: number;
-  }): Promise<void> => {
+  }): Promise<{
+    status: "verified" | "sandbox_blocked" | "skipped" | "unverified";
+    warning?: string;
+  }> => {
     // A freshly activated service needs a moment to write hq2d.pid and bind its socket, so poll
     // briefly (Batch H R22 + Batch J R9). Only by default when a real service manager launched a
     // real daemon: injected `probeSocket` / `execFile` callers get a single check unless they opt in.
@@ -1160,18 +1164,40 @@ export async function installBootPersistence(
     );
     const pollIntervalMs = 100;
     const deadline = Date.now() + timeoutMs;
-    // Returns true when polling should stop (marker written or further polling is pointless).
-    const attempt = async (): Promise<boolean> => {
-      if (!params.probeSocket && (!existsSync(paths.socketPath) || !existsSync(paths.pidPath))) {
-        return false;
+    const requirePidFile = !params.probeSocket;
+    const readPidFileNumber = (): number | null => {
+      if (!existsSync(paths.pidPath)) return null;
+      try {
+        const parsed = Number.parseInt(readFileSync(paths.pidPath, "utf8").trim(), 10);
+        return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+      } catch {
+        return null;
+      }
+    };
+    let lastPidFilePid: number | null = null;
+    let lastProbePid: number | null = null;
+    let lastSupervisorPid: number | null = null;
+
+    const attempt = async (): Promise<"verified" | "sandbox_blocked" | "retry"> => {
+      const pidFilePid = readPidFileNumber();
+      lastPidFilePid = pidFilePid;
+      if (requirePidFile && !existsSync(paths.socketPath)) {
+        return "retry";
       }
       const remaining = deadline - Date.now();
       const probe = await probeSocket(
         paths.socketPath,
         timeoutMs > 0 ? Math.max(50, Math.min(400, remaining)) : 400,
       );
-      if (probe.sandboxBlocked) return true;
-      if (!probe.healthy || probe.pid === null) return false;
+      if (probe.sandboxBlocked) return "sandbox_blocked";
+      if (!probe.healthy || probe.pid === null) return "retry";
+      lastProbePid = probe.pid;
+      if (requirePidFile && pidFilePid !== probe.pid) {
+        return "retry";
+      }
+      if (!requirePidFile && existsSync(paths.pidPath) && pidFilePid !== probe.pid) {
+        return "retry";
+      }
       const sup = params.inspectSupervisor
         ? await params.inspectSupervisor()
         : await inspectEndpointSupervisor({
@@ -1182,24 +1208,54 @@ export async function installBootPersistence(
             uid: opts.uid,
             execFile: exec,
           });
+      if (sup.kind === "managed") {
+        lastSupervisorPid = sup.pid;
+      }
       if (sup.kind === "managed" && sup.active && sup.pid !== null && sup.pid === probe.pid) {
+        const latestPidFilePid = readPidFileNumber();
+        lastPidFilePid = latestPidFilePid;
+        if (requirePidFile && latestPidFilePid !== sup.pid) {
+          return "retry";
+        }
+        if (!requirePidFile && existsSync(paths.pidPath) && latestPidFilePid !== sup.pid) {
+          return "retry";
+        }
         backfillManagedBootMarkerIfNeeded({
           hq2Home: paths.home,
           manager: opts.manager,
           serviceFilePath: opts.serviceFilePath,
         });
-        return true;
+        return "verified";
       }
-      return false;
+      return "retry";
     };
     for (;;) {
       try {
-        if (await attempt()) return;
+        const outcome = await attempt();
+        if (outcome === "verified" || outcome === "sandbox_blocked") {
+          return { status: outcome };
+        }
       } catch {
         // Never fail install on best-effort marker backfill
       }
       const remaining = deadline - Date.now();
-      if (remaining <= 0) return;
+      if (remaining <= 0) {
+        if (timeoutMs <= 0) {
+          return { status: "skipped" };
+        }
+        const detail =
+          requirePidFile && lastPidFilePid === null
+            ? "hq2d.pid missing"
+            : lastPidFilePid !== null && lastProbePid !== null && lastPidFilePid !== lastProbePid
+              ? `hq2d.pid=${lastPidFilePid} did not match live daemon pid ${lastProbePid}`
+              : lastProbePid !== null && lastSupervisorPid !== null && lastProbePid !== lastSupervisorPid
+                ? `daemon pid ${lastProbePid} did not match ${opts.manager} pid ${lastSupervisorPid}`
+                : "daemon socket/pid did not converge before timeout";
+        return {
+          status: "unverified",
+          warning: `hq2d started but readiness unverified (${detail}) — run 'hq2 doctor'`,
+        };
+      }
       await new Promise((r) => setTimeout(r, Math.min(pollIntervalMs, remaining)));
     }
   };
@@ -1364,7 +1420,7 @@ export async function installBootPersistence(
       });
       if (decision.action === "skip_same_build") {
         clearPendingUpgradeNotice(paths.home);
-        await maybeBackfillVerifiedManagedMarker({
+        const readiness = await maybeBackfillVerifiedManagedMarker({
           manager: "launchd",
           serviceFilePath: plistPath,
           uid,
@@ -1375,6 +1431,7 @@ export async function installBootPersistence(
           activated: true,
           restarted: false,
           skippedRestartReason: "same_build",
+          ...(readiness.warning ? { readinessWarning: readiness.warning } : {}),
           message: decision.message,
         };
       }
@@ -1447,14 +1504,16 @@ export async function installBootPersistence(
           }
         }
       }
+      let readinessWarning: string | undefined;
       if (activated && (!decision.serviceConfigChanged || reloadedPlist)) {
         retireOnDemandBootMarker();
         clearPendingUpgradeNotice(paths.home);
-        await maybeBackfillVerifiedManagedMarker({
+        const readiness = await maybeBackfillVerifiedManagedMarker({
           manager: "launchd",
           serviceFilePath: plistPath,
           uid,
         });
+        readinessWarning = readiness.warning;
       } else if (decision.serviceConfigChanged) {
         writePendingUpgradeNotice(paths.home, {
           buildId: expectedBuildId || "newer build",
@@ -1469,8 +1528,11 @@ export async function installBootPersistence(
         filePath: plistPath,
         activated,
         restarted: activated,
+        ...(readinessWarning ? { readinessWarning } : {}),
         message: activated
-          ? `Updated & restarted macOS LaunchAgent (${plistPath})`
+          ? readinessWarning
+            ? `Updated macOS LaunchAgent (${plistPath}); ${readinessWarning}`
+            : `Updated & restarted macOS LaunchAgent (${plistPath})`
           : `Wrote macOS LaunchAgent (${plistPath}); failed to restart — run launchctl bootout ${domainTarget} ${plistPath} && launchctl bootstrap ${domainTarget} ${plistPath}`,
       };
     }
@@ -1525,22 +1587,27 @@ export async function installBootPersistence(
     } catch {
       activated = false;
     }
+    let readinessWarning: string | undefined;
     if (activated) {
       retireOnDemandBootMarker();
       clearPendingUpgradeNotice(paths.home);
-      await maybeBackfillVerifiedManagedMarker({
+      const readiness = await maybeBackfillVerifiedManagedMarker({
         manager: "launchd",
         serviceFilePath: plistPath,
         uid,
       });
+      readinessWarning = readiness.warning;
     }
     return {
       method: "launchd",
       filePath: plistPath,
       activated,
       restarted: false,
+      ...(readinessWarning ? { readinessWarning } : {}),
       message: activated
-        ? `Installed & loaded macOS LaunchAgent (${plistPath})`
+        ? readinessWarning
+          ? `Installed macOS LaunchAgent (${plistPath}); ${readinessWarning}`
+          : `Installed & loaded macOS LaunchAgent (${plistPath})`
         : `Wrote macOS LaunchAgent (${plistPath}); run launchctl load -w to activate`,
     };
   }
@@ -1701,6 +1768,7 @@ export async function installBootPersistence(
       let skippedRestartReason: "same_build" | "working_agents" | "unverified_daemon" | undefined;
       let workingAgentsCount: number | undefined;
       let unmanagedDaemonWarning: string | undefined;
+      let readinessWarning: string | undefined;
       let message: string;
 
       if (isManagedActive) {
@@ -1713,10 +1781,11 @@ export async function installBootPersistence(
         });
         if (decision.action === "skip_same_build") {
           clearPendingUpgradeNotice(paths.home);
-          await maybeBackfillVerifiedManagedMarker({
+          const readiness = await maybeBackfillVerifiedManagedMarker({
             manager: "systemd",
             serviceFilePath: unitPath,
           });
+          readinessWarning = readiness.warning;
           pendingServiceConfigChanged = false;
           activated = true;
           restarted = false;
@@ -1757,14 +1826,17 @@ export async function installBootPersistence(
           pendingDeferredForPid = decision.deferredForPid;
           await exec("systemctl", ["--user", "restart", LINUX_SYSTEMD_UNIT_NAME]);
           clearPendingUpgradeNotice(paths.home);
-          await maybeBackfillVerifiedManagedMarker({
+          const readiness = await maybeBackfillVerifiedManagedMarker({
             manager: "systemd",
             serviceFilePath: unitPath,
           });
+          readinessWarning = readiness.warning;
           pendingServiceConfigChanged = false;
           activated = true;
           restarted = true;
-          message = `Updated & restarted systemd user service (${unitPath})`;
+          message = readinessWarning
+            ? `Updated systemd user service (${unitPath}); ${readinessWarning}`
+            : `Updated & restarted systemd user service (${unitPath})`;
         }
       } else {
         const existing = await detectDaemon();
@@ -1808,14 +1880,17 @@ export async function installBootPersistence(
           await exec("systemctl", ["--user", "enable", "--now", LINUX_SYSTEMD_UNIT_NAME]);
           retireOnDemandBootMarker();
           clearPendingUpgradeNotice(paths.home);
-          await maybeBackfillVerifiedManagedMarker({
+          const readiness = await maybeBackfillVerifiedManagedMarker({
             manager: "systemd",
             serviceFilePath: unitPath,
           });
+          readinessWarning = readiness.warning;
           pendingServiceConfigChanged = false;
           activated = true;
           restarted = false;
-          message = `Installed & started systemd user service (${unitPath})`;
+          message = readinessWarning
+            ? `Installed systemd user service (${unitPath}); ${readinessWarning}`
+            : `Installed & started systemd user service (${unitPath})`;
         }
       }
 
@@ -1846,6 +1921,7 @@ export async function installBootPersistence(
         ...(skippedRestartReason ? { skippedRestartReason } : {}),
         ...(workingAgentsCount !== undefined ? { workingAgentsCount } : {}),
         ...(unmanagedDaemonWarning ? { unmanagedDaemonWarning } : {}),
+        ...(readinessWarning ? { readinessWarning } : {}),
         lingerEnabled,
         ...(lingerWarning ? { lingerWarning } : {}),
         message,

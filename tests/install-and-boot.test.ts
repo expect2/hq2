@@ -11,6 +11,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -43,6 +44,7 @@ import {
 import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import { PluginHost } from "../src/daemon/plugins/plugin-host.js";
+import { HQ2_DAEMON_HANDSHAKE_PREFIX } from "../src/shared/rpc-stdio.js";
 import { pinRuntimeBundles } from "../src/daemon/runtime-bundles.js";
 import {
   ensureHarnessSkillLinks,
@@ -3468,68 +3470,105 @@ exit 69
     expect(currentBranchOrNull(app1)).toBe("main");
   });
 
-  it("Batch J R7 & R9: uninstall removes installer PATH blocks from ~/.profile (even with custom binDir), and installBootPersistence waits for hq2d.pid + socket readiness", async () => {
+  it("Batch J R7 & R9: uninstall removes installer PATH blocks from ~/.profile, and installBootPersistence verifies real hq2d.pid == socket == supervisor PID (warning when missing or stale)", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "hq2-batch-j-r7r9-"));
     try {
+      // R7: installer PATH block in ~/.profile (expanded home/.local/bin) is stripped while preserving unrelated lines
+      const profilePath = join(tmp, ".profile");
+      writeFileSync(
+        profilePath,
+        [
+          'export PATH="$HOME/my-tools:$PATH"',
+          "",
+          "# Added by hq2 installer",
+          `export PATH="${join(tmp, ".local", "bin")}:$PATH"`,
+          "export EDITOR=vim",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const cleaned = removeHq2InstallerPathBlocks({ homeDir: tmp });
+      expect(cleaned.cleanedPaths).toContain(profilePath);
+      const afterProfile = readFileSync(profilePath, "utf8");
+      expect(afterProfile).not.toContain("# Added by hq2 installer");
+      expect(afterProfile).not.toContain(join(tmp, ".local", "bin"));
+      expect(afterProfile).toContain('export PATH="$HOME/my-tools:$PATH"');
+      expect(afterProfile).toContain("export EDITOR=vim");
 
-    // R7: installer PATH block in ~/.profile (both $HOME/.local/bin and expanded home/.local/bin) is stripped while preserving unrelated lines
-    const profilePath = join(tmp, ".profile");
-    writeFileSync(
-      profilePath,
-      [
-        'export PATH="$HOME/my-tools:$PATH"',
-        "",
-        "# Added by hq2 installer",
-        `export PATH="${join(tmp, ".local", "bin")}:$PATH"`,
-        "export EDITOR=vim",
-        "",
-      ].join("\n"),
-      "utf8",
-    );
-    const cleaned = removeHq2InstallerPathBlocks({ homeDir: tmp });
-    expect(cleaned.cleanedPaths).toContain(profilePath);
-    const afterProfile = readFileSync(profilePath, "utf8");
-    expect(afterProfile).not.toContain("# Added by hq2 installer");
-    expect(afterProfile).not.toContain(join(tmp, ".local", "bin"));
-    expect(afterProfile).toContain('export PATH="$HOME/my-tools:$PATH"');
-    expect(afterProfile).toContain("export EDITOR=vim");
+      // R9: real production socket probe + hq2d.pid convergence (delayed, missing, stale)
+      const runMode = async (mode: "delayed" | "missing" | "stale") => {
+        const userHome = join(tmp, mode);
+        const hq2Home = join(userHome, ".hq2");
+        mkdirSync(hq2Home, { recursive: true });
+        const pidFile = join(hq2Home, "hq2d.pid");
+        const managerPid = 31741;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const server = createServer((sock) => {
+          const meta = {
+            version: "test",
+            protocolVersion: 1,
+            pid: managerPid,
+            platform: "linux",
+            capabilities: [],
+          };
+          sock.write(`${HQ2_DAEMON_HANDSHAKE_PREFIX}${JSON.stringify(meta)}\n`);
+        });
+        try {
+          const res = await installBootPersistence({
+            hq2Bin: join(tmp, "hq2"),
+            hq2Home,
+            homeDir: userHome,
+            platform: "linux",
+            username: "ubuntu",
+            runtimeBinDir: "/usr/local/bin",
+            markerBackfillTimeoutMs: 450,
+            execFile: async (file, args) => {
+              if (file === "systemctl" && args.includes("is-active")) {
+                throw new Error("inactive");
+              }
+              if (file === "systemctl" && args.includes("--now")) {
+                await new Promise<void>((done, fail) =>
+                  server.once("error", fail).listen(join(hq2Home, "hq2d.sock"), done),
+                );
+                if (mode === "delayed") {
+                  timer = setTimeout(() => writeFileSync(pidFile, `${managerPid}\n`, "utf8"), 90);
+                }
+                if (mode === "stale") {
+                  writeFileSync(pidFile, "31740\n", "utf8");
+                }
+              }
+              return {
+                stdout: args.includes("show") ? `ActiveState=active\nMainPID=${managerPid}\n` : "",
+                stderr: "",
+              };
+            },
+          });
+          return { res, marker: readBootOwnershipMarker(hq2Home) };
+        } finally {
+          clearTimeout(timer);
+          if (server.listening) {
+            await new Promise<void>((done) => server.close(() => done()));
+          }
+        }
+      };
 
-    // R9: installBootPersistence polls until socket + managed PID match before writing boot.json
-    const hq2Home = join(tmp, ".hq2");
-    mkdirSync(hq2Home, { recursive: true });
-    let probeCalls = 0;
-    const res = await installBootPersistence({
-      hq2Bin: join(tmp, "hq2"),
-      hq2Home,
-      homeDir: tmp,
-      platform: "linux",
-      username: "ubuntu",
-      runtimeBinDir: "/usr/local/bin",
-      markerBackfillTimeoutMs: 1_000,
-      execFile: async (file, args) => {
-        if (file === "systemctl" && args[1] === "is-active") {
-          throw new Error("inactive");
-        }
-        if (file === "systemctl" && args[1] === "show") {
-          return { stdout: "ActiveState=active\nMainPID=7777\n", stderr: "" };
-        }
-        return { stdout: "", stderr: "" };
-      },
-      probeSocket: async () => {
-        probeCalls += 1;
-        if (probeCalls < 3) {
-          return { healthy: false, pid: null, sandboxBlocked: false };
-        }
-        writeFileSync(join(hq2Home, "hq2d.pid"), "7777\n", "utf8");
-        return { healthy: true, pid: 7777, sandboxBlocked: false };
-      },
-    });
-    expect(res.activated).toBe(true);
-    expect(probeCalls).toBeGreaterThanOrEqual(3);
-    expect(existsSync(join(hq2Home, "hq2d.pid"))).toBe(true);
-    const marker = readBootOwnershipMarker(hq2Home);
-    expect(marker?.mode).toBe("managed");
-    expect(marker?.mode === "managed" ? marker.confirmedAt : undefined).toBeTruthy();
+      const delayed = await runMode("delayed");
+      expect(delayed.res.activated).toBe(true);
+      expect(delayed.res.readinessWarning).toBeUndefined();
+      expect(delayed.res.message).toContain("Installed & started systemd user service");
+      expect(delayed.marker?.mode).toBe("managed");
+
+      const missing = await runMode("missing");
+      expect(missing.res.activated).toBe(true);
+      expect(missing.res.readinessWarning).toMatch(/readiness unverified/i);
+      expect(missing.res.message).toMatch(/readiness unverified/i);
+      expect(missing.marker).toBeNull();
+
+      const stale = await runMode("stale");
+      expect(stale.res.activated).toBe(true);
+      expect(stale.res.readinessWarning).toMatch(/31740.*31741|readiness unverified/i);
+      expect(stale.res.message).toMatch(/readiness unverified/i);
+      expect(stale.marker).toBeNull();
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

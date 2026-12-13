@@ -2197,5 +2197,53 @@ describe("Batch H N1b — durable accepted-turn recovery across daemon restart",
       expect(openNow()[0]!.id).toBe(origRecordId);
       expect(openNow()[0]!.summary).toContain("April forecast");
     });
+
+    it("Batch J R26 (A107@2): refusal before native launch emits no INTERRUPTED_NOTE_NOTICE", async () => {
+      const { ProtocolSessionManager, INTERRUPTED_NOTE_NOTICE } = await import(
+        "../src/daemon/protocol-runner.js"
+      );
+      const home = mkdtempSync(join(tmpdir(), "hq2-r26-pre-launch-"));
+      cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+      let launched = 0;
+      const session = {
+        id: "reader",
+        name: "reader",
+        harness: "claude" as const,
+        host: "local",
+        cwd: home,
+        runtimeMode: "protocol" as const,
+        settings: {},
+        status: "completed" as const,
+        queuedWakeups: [],
+      } as unknown as AgentSession;
+      const manager = new ProtocolSessionManager(
+        {
+          buildCommand: async () => {
+            throw new Error("fixture: harness unavailable");
+          },
+          onSessionPersisted() {},
+          onSessionIdDiscovered() {},
+          onModelDiscovered() {},
+          onStatusChange() {},
+          onQueueChanged() {},
+          onTurnCompleted() {},
+        },
+        {
+          hq2Home: home,
+          spawnProcess() {
+            launched += 1;
+            throw new Error("unexpected spawn");
+          },
+        },
+      );
+      const res = await manager.sendMessage(session, "Continue the audit", {
+        source: { kind: "human" },
+        formatFreshTurnPrompt: (s) => `[hq2 note: inspect the prior turn]\n\n${s}`,
+      });
+      expect(res.dispatchOutcome).toBe("pre_prompt_failed");
+      expect(launched).toBe(0);
+      const items = manager.getTranscript(session).items;
+      expect(items.some((i) => i.kind === "notice" && i.text === INTERRUPTED_NOTE_NOTICE)).toBe(false);
+    });
   });
 });
