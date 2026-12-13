@@ -61,6 +61,25 @@ export interface ProtocolRunnerHooks {
   onSessionPersisted(sessionId: string): void;
   onStatusChange(sessionId: string, status: SessionRuntimeStatus, detail?: string): void;
   onQueueChanged(sessionId: string, queuedCount: number): void;
+  /** Called right before a queued direct (non-Board) prompt is written to the native runner (Batch H N1b / A105@2). */
+  onBeforeQueuedDirectPromptWrite?(
+    sessionId: string,
+    item: {
+      text: string;
+      source?: UserMessageSource;
+      directTurn?: { sourceMessageId: string; summary: string };
+    },
+  ): void;
+  /** Called once a queued direct prompt dispatch settles so pre-prompt failures can undo its checkpoint. */
+  onQueuedDirectPromptSettled?(
+    sessionId: string,
+    item: {
+      text: string;
+      source?: UserMessageSource;
+      directTurn?: { sourceMessageId: string; summary: string };
+    },
+    outcome: ProtocolDispatchOutcome,
+  ): void;
   onTurnCompleted(
     sessionId: string,
     info?: {
@@ -1269,11 +1288,12 @@ export class ProtocolSessionManager {
   /** Copy of a session's queue, for persisting across daemon restarts. */
   getQueueSnapshot(sessionId: string): QueuedPrompt[] {
     return (this.entries.get(sessionId)?.queue ?? []).map(
-      ({ text, source, queuedAt, preserveAcrossRestart }) => ({
+      ({ text, source, queuedAt, preserveAcrossRestart, directTurn }) => ({
         text,
         source,
         queuedAt,
         ...(preserveAcrossRestart ? { preserveAcrossRestart: true } : {}),
+        ...(directTurn ? { directTurn: { ...directTurn } } : {}),
       }),
     );
   }
@@ -1326,7 +1346,12 @@ export class ProtocolSessionManager {
   enqueueMessage(
     session: AgentSession,
     prompt: string,
-    options?: { source?: UserMessageSource; preserveAcrossRestart?: boolean; analyticsId?: string },
+    options?: {
+      source?: UserMessageSource;
+      preserveAcrossRestart?: boolean;
+      analyticsId?: string;
+      directTurn?: { sourceMessageId: string; summary: string };
+    },
   ): boolean {
     const trimmed = prompt.trim();
     if (!trimmed) return false;
@@ -1337,6 +1362,7 @@ export class ProtocolSessionManager {
       queuedAt: new Date().toISOString(),
       ...(options?.preserveAcrossRestart ? { preserveAcrossRestart: true } : {}),
       ...(options?.analyticsId ? { analyticsId: options.analyticsId } : {}),
+      ...(options?.directTurn ? { directTurn: { ...options.directTurn } } : {}),
     });
     this.hooks.onQueueChanged(session.id, entry.queue.length);
     return true;
@@ -1372,7 +1398,12 @@ export class ProtocolSessionManager {
     if (!entry || entry.queue.length === 0) return [];
     const items = entry.queue
       .splice(0, entry.queue.length)
-      .map(({ text, source, queuedAt }) => ({ text, source, queuedAt }));
+      .map(({ text, source, queuedAt, directTurn }) => ({
+        text,
+        source,
+        queuedAt,
+        ...(directTurn ? { directTurn: { ...directTurn } } : {}),
+      }));
     this.hooks.onQueueChanged(sessionId, 0);
     return items;
   }
@@ -1501,6 +1532,7 @@ export class ProtocolSessionManager {
       steerIfBusy?: boolean;
       analyticsId?: string;
       onBeforePromptWrite?: () => void;
+      directTurn?: { sourceMessageId: string; summary: string };
     },
   ): Promise<{
     queued: boolean;
@@ -1578,6 +1610,7 @@ export class ProtocolSessionManager {
         queuedAt: new Date().toISOString(),
         steerOrder: attemptedSteerSeq,
         ...(options?.analyticsId ? { analyticsId: options.analyticsId } : {}),
+        ...(options?.directTurn ? { directTurn: { ...options.directTurn } } : {}),
       });
       return { queued: true, steered: false };
     }
@@ -3033,12 +3066,21 @@ export class ProtocolSessionManager {
     if (head && !isBoardTraffic(head)) {
       entry.queue.shift();
       this.emitQueueChanged(entry);
-      await this.dispatchTurn(
+      const isDirectHuman = Boolean(head.directTurn || head.source?.kind === "human");
+      const beforeWrite =
+        isDirectHuman && this.hooks.onBeforeQueuedDirectPromptWrite
+          ? () => this.hooks.onBeforeQueuedDirectPromptWrite!(entry.sessionId, head)
+          : undefined;
+      const outcome = await this.dispatchTurn(
         entry,
         head.text,
         head.source,
         head.analyticsId ? [head.analyticsId] : [],
+        beforeWrite,
       );
+      if (isDirectHuman) {
+        this.hooks.onQueuedDirectPromptSettled?.(entry.sessionId, head, outcome);
+      }
       return;
     }
     if (!head && !this.hooks.takePendingThreadNotes) return;

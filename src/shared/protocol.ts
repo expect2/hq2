@@ -1227,6 +1227,11 @@ export interface PersistedQueuedPrompt {
   queuedAt?: string;
   /** Keep queued across daemon restarts even when `desiredState === "stopped"` (e.g. teleported receipts). */
   preserveAcrossRestart?: boolean;
+  /** Durable identity for a queued operator direct turn, checkpointed into `activeAcceptedTurn` upon dispatch (Batch H N1b / A105@2). */
+  directTurn?: {
+    sourceMessageId: string;
+    summary: string;
+  };
 }
 
 export interface PendingUpgradeNotice {

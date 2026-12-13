@@ -1,11 +1,14 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BoardRouter } from "../src/daemon/board-router.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
+import type { SpawnProcessFn } from "../src/daemon/protocol/types.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
 import type {
   ActiveAcceptedTurn,
@@ -684,5 +687,156 @@ describe("Batch H N1b — durable accepted-turn recovery across daemon restart",
         });
       }
     }
+  });
+
+  describe("A105@2 #1 & #2: queued direct turns and tmux Stop settlement", () => {
+    class FakeProtocolChild extends EventEmitter {
+      readonly stdin = new PassThrough();
+      readonly stdout = new PassThrough();
+      readonly stderr = new PassThrough();
+      readonly pid = 42424;
+      exitCode: number | null = null;
+      readonly stdinLines: string[] = [];
+
+      constructor() {
+        super();
+        let buf = "";
+        this.stdin.on("data", (chunk: Buffer) => {
+          buf += chunk.toString("utf8");
+          const lines = buf.split("\n");
+          buf = lines.pop() ?? "";
+          for (const line of lines) {
+            if (line.trim()) this.stdinLines.push(line);
+          }
+        });
+      }
+
+      emitJson(obj: Record<string, unknown>): void {
+        this.stdout.write(`${JSON.stringify(obj)}\n`);
+      }
+
+      kill(): boolean {
+        this.exitCode = 0;
+        this.emit("close", 0, null);
+        return true;
+      }
+    }
+
+    it("A105@2 #1: queued operator direct message checkpoints activeAcceptedTurn when dispatched from queue", async () => {
+      const home = makeTempHome("hq2-n1b-queued-direct-");
+      const children = new Map<string, FakeProtocolChild>();
+      const spawnProtocolProcess: SpawnProcessFn = (_bin, _args, opts) => {
+        const sid = opts.env.HQ2_SESSION_ID ?? "unknown";
+        const child = new FakeProtocolChild();
+        children.set(sid, child);
+        return child as unknown as ChildProcess;
+      };
+      const daemon = new Hq2Daemon({
+        hq2Home: home,
+        tmux: makeFakeTmux(),
+        boardRouter: new BoardRouter({
+          boardConfig: undefined,
+          runner: async () => ({ stdout: JSON.stringify({ messages: [] }), stderr: "" }),
+          useDirectHttp: false,
+        }),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        harnessRefreshIntervalMs: 0,
+        spawnProtocolProcess,
+      });
+      cleanups.push(() => daemon.shutdown({ stopSessions: true }));
+      await daemon.start({ listenSocket: false });
+
+      const owner = await daemon.createSession({ name: "reader", harness: "claude", cwd: home });
+      const opts = { source: { kind: "human" as const }, delivery: "queue" as const };
+      await daemon.sendInputToSession(owner.id, "First request", opts);
+      const secondReceipt = await daemon.sendInputToSession(owner.id, "Summarize the budget", opts);
+      expect(secondReceipt.queued).toBe(true);
+
+      const child = children.get(owner.id)!;
+      child.emitJson({ type: "result", subtype: "success", result: "First request finished" });
+      await vi.waitFor(() =>
+        expect(child.stdinLines.some((l) => l.includes("Summarize the budget"))).toBe(true),
+      );
+
+      const durable = readDiskState(home).sessions.find((s) => s.id === owner.id)?.activeAcceptedTurn;
+      expect(durable?.kind).toBe("direct");
+      expect(durable?.summary).toBe("Summarize the budget");
+
+      await daemon.shutdown();
+      const next = new Hq2Daemon({
+        hq2Home: home,
+        tmux: makeFakeTmux(),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        harnessRefreshIntervalMs: 0,
+      });
+      cleanups.push(() => next.shutdown());
+      await next.start({ listenSocket: false });
+
+      const records = (next.getSnapshot().interruptedTurns ?? []).filter(
+        (r) => !r.resolvedAt && r.originalSessionId === owner.id,
+      );
+      expect(records.map((r) => r.summary)).toEqual(["Summarize the budget"]);
+    });
+
+    it("A105@2 #2: interactive tmux direct turn clears activeAcceptedTurn on native Stop hook", async () => {
+      for (const finished of [false, true]) {
+        const home = makeTempHome(`hq2-n1b-tmux-stop-${finished}-`);
+        const daemon = new Hq2Daemon({
+          hq2Home: home,
+          tmux: makeFakeTmux(),
+          boardRouter: new BoardRouter({
+            boardConfig: undefined,
+            runner: async () => ({ stdout: JSON.stringify({ messages: [] }), stderr: "" }),
+            useDirectHttp: false,
+          }),
+          enableBoardPolling: false,
+          enablePlugins: false,
+          installGlobalHooks: false,
+          watchdogIntervalMs: 60_000,
+          harnessRefreshIntervalMs: 0,
+        });
+        cleanups.push(() => daemon.shutdown({ stopSessions: true }));
+        await daemon.start({ listenSocket: false });
+
+        const owner = await daemon.createSession({ name: "reader", harness: "claude", cwd: home });
+        const live = (await daemon.prepareAttachSession(owner.id)).session;
+        live.status = "completed";
+        live.attachedClients = 0;
+        live.harnessSessionId = undefined;
+        await daemon.sendInputToSession(owner.id, "Summarize the budget", {
+          source: { kind: "human" },
+          enter: true,
+        });
+        expect(
+          readDiskState(home).sessions.find((s) => s.id === owner.id)?.activeAcceptedTurn?.summary,
+        ).toBe("Summarize the budget");
+
+        if (finished) {
+          daemon.handleHookEvent({ hq2SessionId: owner.id, event: "Stop", harness: "claude" });
+        }
+        await daemon.shutdown();
+
+        const next = new Hq2Daemon({
+          hq2Home: home,
+          tmux: makeFakeTmux(),
+          enableBoardPolling: false,
+          enablePlugins: false,
+          installGlobalHooks: false,
+          harnessRefreshIntervalMs: 0,
+        });
+        cleanups.push(() => next.shutdown());
+        await next.start({ listenSocket: false });
+
+        const records = (next.getSnapshot().interruptedTurns ?? []).filter(
+          (r) => !r.resolvedAt && r.originalSessionId === owner.id,
+        );
+        expect(records).toHaveLength(finished ? 0 : 1);
+      }
+    });
   });
 });

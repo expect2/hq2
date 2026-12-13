@@ -4495,18 +4495,27 @@ export async function handleDaemonRestart(
   };
 
   /**
-   * Batch H N1a: shared busy/unverified guard run BEFORE restarting ANY live hq2d (managed
-   * launchd `kickstart -k` / `bootout+bootstrap`, systemd `restart`, unmanaged PID-mismatch
-   * handover and unmanaged direct SIGTERM). `--force-restart` / `--force` bypasses it. On refusal
-   * it throws before any service command or signal is issued.
+   * Batch H N1a + A105@2 #3: shared busy/unverified guard run BEFORE restarting ANY live hq2d
+   * (managed launchd `kickstart -k` / `bootout+bootstrap`, systemd `restart`, unmanaged PID-mismatch
+   * handover and unmanaged direct SIGTERM). `--force-restart` / `--force` bypasses it. When an
+   * incumbent PID was observed (`expectedIncumbentPid != null`), diagnostics MUST come back alive
+   * for that exact incumbent PID — failing closed on socket loss (`ECONNREFUSED`) or a mismatched
+   * PID with 0 service commands and 0 signals. Cold starts with no incumbent skip this guard.
    */
-  const assertSafeToRestartLiveDaemon = async (): Promise<void> => {
+  const assertSafeToRestartLiveDaemon = async (
+    expectedIncumbentPid?: number | null,
+  ): Promise<void> => {
     if (forceRestart) return;
     const runningInfo = deps?.inspectRunningDaemon
       ? await deps.inspectRunningDaemon()
       : await inspectRunningDaemonForUpgrade({ hq2Home: paths.home });
     if (!runningInfo || runningInfo.inspectionFailed) {
       throw new Error(UNVERIFIED_DAEMON_SKIP_RESTART_MESSAGE);
+    }
+    if (expectedIncumbentPid != null) {
+      if (!runningInfo.alive || runningInfo.pid !== expectedIncumbentPid) {
+        throw new Error(UNVERIFIED_DAEMON_SKIP_RESTART_MESSAGE);
+      }
     }
     if (runningInfo.alive && runningInfo.workingSessionsCount > 0) {
       throw new Error(formatWorkingAgentsSkipRestartMessage(runningInfo.workingSessionsCount));
@@ -4545,7 +4554,7 @@ export async function handleDaemonRestart(
         // ignore
       }
     } else {
-      await assertSafeToRestartLiveDaemon();
+      await assertSafeToRestartLiveDaemon(opts.incumbentPid);
       const term = await terminateVerifiedIncumbentDaemon({
         pid: opts.incumbentPid,
         classifyPid,
@@ -4675,6 +4684,7 @@ export async function handleDaemonRestart(
           Boolean(deps?.inspectSupervisor) ||
           supervisor.pid !== null ||
           supervisor.state !== "loaded";
+        let managedIncumbentPid: number | null = supervisor.active ? supervisor.pid : null;
         if (hasExplicitLaunchdState) {
           const hasExistingDaemon =
             existsSync(socketPath) ||
@@ -4683,6 +4693,9 @@ export async function handleDaemonRestart(
             Boolean(deps?.inspectSupervisor);
           const liveProbe = hasExistingDaemon ? await probeSocket(socketPath, 500) : null;
           const livePid = liveProbe?.healthy ? (liveProbe.pid ?? previousPid) : null;
+          if (livePid !== null) {
+            managedIncumbentPid = livePid;
+          }
           if (
             livePid !== null &&
             (!supervisor.active || supervisor.pid === null || supervisor.pid !== livePid)
@@ -4707,9 +4720,20 @@ export async function handleDaemonRestart(
             return;
           }
         }
+        if (
+          managedIncumbentPid === null &&
+          previousPidInfo.alive &&
+          previousPid !== null &&
+          classifyPid(previousPid) === "hq2d"
+        ) {
+          managedIncumbentPid = previousPid;
+        }
 
-        // Batch H N1a: never kill a busy (or unverifiable) launchd-managed hq2d.
-        await assertSafeToRestartLiveDaemon();
+        // Batch H N1a + A105@2 #3: never kill a busy (or unverifiable) launchd-managed hq2d.
+        // Preserve cold-start when no incumbent exists (not active, no live socket, no live PID).
+        if (managedIncumbentPid !== null || !hasExplicitLaunchdState) {
+          await assertSafeToRestartLiveDaemon(managedIncumbentPid);
+        }
         if (pendingUpgrade?.serviceConfigChanged) {
           reloadLaunchd();
         } else {
@@ -4850,6 +4874,7 @@ export async function handleDaemonRestart(
           previousPidInfo.sandboxBlocked ||
           Boolean(deps?.inspectSupervisor);
         let unmanagedIncumbentPid: number | null = null;
+        let managedIncumbentPid: number | null = serviceActive ? servicePid : null;
         let incumbentSandboxBlocked = previousPidInfo.sandboxBlocked;
         if (hasExistingDaemon) {
           const liveProbe = await probeSocket(socketPath, 500);
@@ -4865,6 +4890,8 @@ export async function handleDaemonRestart(
             (serviceActive && !usedLegacyStatusFallback && supervisor.loaded && servicePid === null);
           if (candidatePid !== null && pidDisagreesWithManager) {
             unmanagedIncumbentPid = candidatePid;
+          } else if (candidatePid !== null) {
+            managedIncumbentPid = candidatePid;
           }
         }
 
@@ -4879,8 +4906,11 @@ export async function handleDaemonRestart(
           return;
         }
 
-        // Batch H N1a: never restart a busy (or unverifiable) systemd-managed hq2d.
-        await assertSafeToRestartLiveDaemon();
+        // Batch H N1a + A105@2 #3: never restart a busy (or unverifiable) systemd-managed hq2d.
+        // Preserve cold-start when no incumbent exists (unit inactive, no live socket, no live PID).
+        if (managedIncumbentPid !== null || serviceActive) {
+          await assertSafeToRestartLiveDaemon(managedIncumbentPid);
+        }
         startOrRestartSystemd("restart");
         const newPid = await waitForSupervisedDaemonReady({
           hq2Home: paths.home,
@@ -4944,8 +4974,8 @@ export async function handleDaemonRestart(
         `Refusing to restart live unsandboxed hq2d (pid ${existing.pid}) from inside a sandbox.`,
       );
     } else if (existing.alive) {
-      // Batch H N1a: never SIGTERM a busy (or unverifiable) unmanaged hq2d.
-      await assertSafeToRestartLiveDaemon();
+      // Batch H N1a + A105@2 #3: never SIGTERM a busy (or unverifiable) unmanaged hq2d.
+      await assertSafeToRestartLiveDaemon(existing.pid);
       const sendSignal =
         deps?.signalPid ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal));
       const pidStillAlive = deps?.isPidAlive;

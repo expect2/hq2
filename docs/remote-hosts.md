@@ -50,13 +50,13 @@ Remote agents appear in the same sidebar, teams and threads as local ones. An ag
 
 Your agents keep running when hq2d restarts, and hq2d shuts down within a few seconds. Agents' waiting messages survive the restart.
 
-If you update hq2 while an older hq2d is still running, a warning line shows at the top of the screen:
+If you update hq2 while an older hq2d is still running, a banner shows at the top of the screen:
 
 ```
-▲ Older daemon (pid 12345) — /quit, kill 12345, relaunch
+▲ Run `hq2 restart` when idle (builds differ: daemon <old>, TUI <new>)
 ```
 
-Do what it says: type `/quit`, run `kill 12345`, then start `hq2` again. hq2 starts the new hq2d for you.
+Let active turns finish, run `hq2 restart` on the host being updated (it refuses while agents are working unless you pass `--force-restart`), then relaunch `hq2` if needed — an open TUI reconnects automatically once the new daemon is up.
 
 ---
 

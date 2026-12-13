@@ -1333,6 +1333,40 @@ export class Hq2Daemon {
           this.persistProtocolQueue(sessionId);
           this.broadcast({ type: "session.updated", session: s });
         },
+        onBeforeQueuedDirectPromptWrite: (sessionId, item) => {
+          const s = this.state.sessions.find((x) => x.id === sessionId);
+          if (!s || s.kind === "work" || s.kind === "assistant") return;
+          const summary = (item.directTurn?.summary ?? item.text).trim().slice(0, 500);
+          if (!summary) return;
+          const sourceMessageId = item.directTurn?.sourceMessageId ?? `direct:${randomUUID()}`;
+          if (!item.directTurn) {
+            item.directTurn = { sourceMessageId, summary };
+          }
+          if (!s.activeAcceptedTurn) {
+            s.activeAcceptedTurn = {
+              kind: "direct",
+              conversationId: `direct:${s.id}`,
+              channel: "",
+              threadId: "",
+              sourceMessageId,
+              summary,
+              startedAt: new Date().toISOString(),
+            };
+          }
+          const resolvedEarlier = this.resolveDirectInterruptedTurnsForSession(s.id);
+          this.saveState();
+          if (resolvedEarlier) this.broadcastSnapshot();
+        },
+        onQueuedDirectPromptSettled: (sessionId, item, outcome) => {
+          if (outcome !== "pre_prompt_failed") return;
+          const sourceMessageId = item.directTurn?.sourceMessageId;
+          if (!sourceMessageId) return;
+          const s = this.state.sessions.find((x) => x.id === sessionId);
+          if (s && s.activeAcceptedTurn?.sourceMessageId === sourceMessageId) {
+            s.activeAcceptedTurn = undefined;
+            this.saveState();
+          }
+        },
         onTurnCompleted: (sessionId, info) => {
           const s = this.state.sessions.find((x) => x.id === sessionId);
           if (!s) return;
@@ -5158,6 +5192,7 @@ export class Hq2Daemon {
     input: string,
     options?: { source?: import("../shared/protocol.js").UserMessageSource; directTurnSummary?: string },
   ): {
+    meta: { sourceMessageId: string; summary: string };
     onBeforePromptWrite: () => void;
     settle: (res?: {
       queued?: boolean;
@@ -5175,6 +5210,7 @@ export class Hq2Daemon {
     const sourceMessageId = `direct:${randomUUID()}`;
     let wrote = false;
     return {
+      meta: { sourceMessageId, summary },
       onBeforePromptWrite: () => {
         wrote = true;
         if (!session.activeAcceptedTurn) {
@@ -13019,7 +13055,9 @@ export class Hq2Daemon {
           source: options?.source,
           steerIfBusy,
           analyticsId: directAnalyticsId,
-          ...(directTurn ? { onBeforePromptWrite: directTurn.onBeforePromptWrite } : {}),
+          ...(directTurn
+            ? { onBeforePromptWrite: directTurn.onBeforePromptWrite, directTurn: directTurn.meta }
+            : {}),
         });
         directTurn?.settle(res);
         if (!res?.rejected) {
@@ -13050,6 +13088,7 @@ export class Hq2Daemon {
           this.protocolManager.enqueueMessage(session, input, {
             source: options?.source,
             analyticsId: directAnalyticsId,
+            ...(directTurn ? { directTurn: directTurn.meta } : {}),
           });
           recordHumanDirectSend("queued");
           return { delivered: false, steered: false, queued: true };
@@ -13568,6 +13607,10 @@ export class Hq2Daemon {
     }
     if (payload.event === "Stop" && session.runtimeMode !== "protocol") {
       this.settleInteractiveDirectAnalyticsOnStop(session.id);
+      if (session.activeAcceptedTurn?.kind === "direct") {
+        session.activeAcceptedTurn = undefined;
+        this.saveState();
+      }
       void this.pageAskBridge.onSessionTurnEnded(session.id).catch(() => {});
     }
 

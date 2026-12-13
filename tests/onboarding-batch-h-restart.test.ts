@@ -274,4 +274,67 @@ describe("Batch H N1a — busy-agent guard for every `hq2 restart` path", () => 
     });
     expect(actions).toEqual(["systemctl --user restart hq2d.service"]);
   });
+
+  for (const platform of ["darwin", "linux"] as const) {
+    for (const mode of ["socket-lost", "different-pid"] as const) {
+      it(`A105@2 #3 (${platform} ${mode}): fails closed with 0 service commands when diagnostics lose socket or answer for a different PID`, async () => {
+        const homeDir = mkdtempSync(join(tmpdir(), `hq2-h-id-${platform}-${mode}-`));
+        tempDirs.push(homeDir);
+        const hq2Home = join(homeDir, ".hq2");
+        mkdirSync(hq2Home, { recursive: true });
+        const servicePath =
+          platform === "linux"
+            ? join(homeDir, ".config/systemd/user/hq2d.service")
+            : join(homeDir, "Library/LaunchAgents/dev.expect2.hq2d.plist");
+        mkdirSync(dirname(servicePath), { recursive: true });
+        writeFileSync(
+          servicePath,
+          platform === "linux"
+            ? renderSystemdUnit({ homeDir, hq2Bin: join(homeDir, "bin/hq2") })
+            : renderLaunchdPlist({ homeDir, hq2Bin: join(homeDir, "bin/hq2"), hq2Home }),
+        );
+        const pid = 41_001;
+        let checks = 0;
+        const actions: string[] = [];
+        await expect(
+          handleDaemonRestart([], {
+            homeDir,
+            hq2Home,
+            platform,
+            getuid: () => 501,
+            timeoutMs: 80,
+            pollIntervalMs: 5,
+            readPid: () => ({ alive: true, pid, sandboxBlocked: false }),
+            isPidHq2Daemon: () => true,
+            classifyPid: () => "hq2d",
+            probeSocket: async () => ({ healthy: true, pid, sandboxBlocked: false }),
+            signalPid: () => {
+              actions.push("unexpected-signal");
+            },
+            inspectRunningDaemon: async () => {
+              checks += 1;
+              if (mode === "socket-lost") {
+                return { alive: false, pid: null, buildId: null, workingSessionsCount: 0 };
+              }
+              return { alive: true, pid: pid + 100, buildId: "other", workingSessionsCount: 0 };
+            },
+            runCmd: (cmd, args) => {
+              if (args[0] === "print") return { status: 0, stdout: `state = running\npid = ${pid}\n`, stderr: "" };
+              if (args.includes("show")) {
+                return {
+                  status: 0,
+                  stdout: `LoadState=loaded\nActiveState=active\nSubState=running\nUnitFileState=enabled\nMainPID=${pid}\n`,
+                  stderr: "",
+                };
+              }
+              actions.push([cmd, ...args].join(" "));
+              return { status: 0, stdout: "", stderr: "" };
+            },
+          }),
+        ).rejects.toThrow(/Could not verify whether hq2d has working agents/i);
+        expect(checks).toBe(1);
+        expect(actions).toEqual([]);
+      });
+    }
+  }
 });
