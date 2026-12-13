@@ -131,6 +131,7 @@ import type {
 import { HQ2_DAEMON_HANDSHAKE_PREFIX, NdjsonRpcPeer } from "../shared/rpc-stdio.js";
 import {
   DEFAULT_AGENT_SYSTEM_PROMPT_BODY,
+  formatTeamRoster,
   loadAllSystemPrompts,
   loadAllTemplates,
   loadAllTemplatesAndPrompts,
@@ -8987,6 +8988,11 @@ export class Hq2Daemon {
 
   // Include pending starts and stopped sessions that the user can resume.
   private readonly reservedNames = new Set<string>();
+  /** Full planned roster of a team while `createTeam` is still launching its members. */
+  private readonly plannedTeamRosters = new Map<
+    string,
+    Array<{ name: string; profile: string; harness: string; host: string; branch?: string }>
+  >();
 
   private async withAgentNames<T>(
     requests: readonly (string | undefined)[],
@@ -9024,6 +9030,7 @@ export class Hq2Daemon {
     );
     if (session.teamId && session.kind !== "work" && session.kind !== "assistant") {
       await this.syncTeamPageAdmission(session.teamId).catch(() => {});
+      await this.refreshTeamRulesAfterRosterChange(session.teamId).catch(() => {});
     }
     return session;
   }
@@ -9209,6 +9216,156 @@ export class Hq2Daemon {
     };
   }
 
+  /** Persistent team members (not ephemeral work helpers or the assistant) in current state. */
+  private teamAgentMembers(teamId: string): AgentSession[] {
+    return this.state.sessions.filter(
+      (s) => s.teamId === teamId && s.kind !== "work" && s.kind !== "assistant",
+    );
+  }
+
+  private formatCurrentTeamRoster(team: Team): string {
+    const planned = this.plannedTeamRosters.get(team.id);
+    if (planned) return formatTeamRoster(planned);
+    return formatTeamRoster(
+      this.getMergedSessions()
+        .filter((s) => s.teamId === team.id && s.kind !== "work" && s.kind !== "assistant")
+        .map((s) => ({
+          name: s.name,
+          profile: s.boardProfile ?? `${team.name}-${sanitizeSlug(s.name)}`,
+          harness: s.harness,
+          host: s.host,
+          branch: s.branch,
+        })),
+    );
+  }
+
+  /**
+   * Resolves the team's cooperation-model template. `ok: false` means the team names a
+   * template that can no longer be found, so callers must keep the stored rules.
+   */
+  private resolveTeamTemplateForRender(
+    team: Team,
+  ): { ok: true; template?: TeamTemplate } | { ok: false } {
+    if (!team.templateName) return { ok: true };
+    const teamWorkspace =
+      team.repoRoot ?? (team.cwd ? findWorkspaceRoot(team.cwd) ?? undefined : undefined);
+    const template = this.listTemplates(teamWorkspace).find((t) => t.name === team.templateName);
+    return template ? { ok: true, template } : { ok: false };
+  }
+
+  /**
+   * Renders one team member's `persistentRules` from the team's current state (cooperation
+   * model, task, roster). Shared by the cooperation-model edit path, every (re)launch, and
+   * roster changes. Never mutates human-authored team fields.
+   */
+  private async renderTeamRulesForMember(
+    team: Team,
+    template: TeamTemplate | undefined,
+    s: AgentSession,
+  ): Promise<string> {
+    const profile = s.boardProfile ?? `${team.name}-${sanitizeSlug(s.name)}`;
+    const rendered = template
+      ? await this.renderTeamTemplateWithTransforms(
+          template,
+          {
+            team: {
+              name: team.name,
+              channel: `#${team.boardChannel}`,
+              baseRef: team.baseRef ?? "HEAD",
+            },
+            agent: {
+              name: s.name,
+              role: s.role,
+              profile,
+              branch: s.branch ?? team.baseRef ?? "HEAD",
+              host: s.host,
+              cwd: s.cwd,
+              harness: s.harness,
+            },
+            repo: {
+              name: basename(team.repoRoot ?? s.repoRoot ?? s.cwd),
+              root: team.repoRoot ?? s.repoRoot ?? s.cwd,
+            },
+            board: { flags: this.boardRouter.getResolvedTarget().flagsString },
+            task: team.task,
+          },
+          { repoRoot: team.repoRoot ?? s.repoRoot },
+        )
+      : await this.buildUntemplatedTeamContext({
+          team,
+          agentName: s.name,
+          role: s.role,
+          profile,
+          host: s.host,
+        });
+    return rendered.persistentRules;
+  }
+
+  /**
+   * Returns a team member's rules re-rendered from current team state, storing them on the
+   * session when they changed. Falls back to the stored text if rendering fails.
+   */
+  private async currentTeamRulesForSession(session: AgentSession, team: Team): Promise<string | undefined> {
+    const resolved = this.resolveTeamTemplateForRender(team);
+    if (!resolved.ok) return session.persistentRules;
+    let next: string;
+    try {
+      next = await this.renderTeamRulesForMember(team, resolved.template, session);
+    } catch (err) {
+      this.log(
+        "warn",
+        `Keeping stored team rules for ${session.name}: re-render failed (${err instanceof Error ? err.message : String(err)})`,
+      );
+      return session.persistentRules;
+    }
+    if (next !== session.persistentRules) {
+      session.persistentRules = next;
+      const live = this.state.sessions.find((s) => s.id === session.id);
+      if (live && live !== session) live.persistentRules = next;
+      if (live) this.saveState();
+    }
+    return next;
+  }
+
+  /**
+   * Re-renders `persistentRules` for every remaining team member after the roster changed.
+   * Recycles only idle protocol workers whose rules changed (as the cooperation-model edit
+   * path does); busy, permission-blocked, or interactive sessions pick the rules up at their
+   * next launch and are never interrupted.
+   */
+  private async refreshTeamRulesAfterRosterChange(teamId: string | undefined): Promise<void> {
+    if (!teamId) return;
+    const team = this.state.teams.find((t) => t.id === teamId);
+    if (!team) return;
+    const resolved = this.resolveTeamTemplateForRender(team);
+    if (!resolved.ok) return;
+    let changed = false;
+    for (const s of this.teamAgentMembers(team.id)) {
+      let next: string;
+      try {
+        next = await this.renderTeamRulesForMember(team, resolved.template, s);
+      } catch {
+        continue;
+      }
+      if (next === s.persistentRules) continue;
+      s.persistentRules = next;
+      changed = true;
+      if (
+        s.runtimeMode === "protocol" &&
+        !this.protocolManager.isBusy(s.id) &&
+        s.status !== "working" &&
+        s.status !== "waiting_for_input"
+      ) {
+        await this.protocolManager.stopSession(s.id, { forAttach: true });
+      }
+      this.broadcast({ type: "session.updated", session: s });
+    }
+    if (changed) {
+      this.saveState();
+      this.broadcastSnapshot();
+    }
+  }
+
   async createTeam(params: CreateTeamParams): Promise<{ team: Team; sessions: AgentSession[] }> {
     return this.withAgentNames(params.slots.map(slot => slot.name), slotNames =>
       this.createTeamWithReservedNames(params, slotNames),
@@ -9318,92 +9475,108 @@ export class Hq2Daemon {
     const repoName = repoInfo?.repoName ?? basename(resolve(params.cwd));
     const createdSessions: AgentSession[] = [];
 
-    for (const planned of plannedSlots) {
-      const mergedSettings: HarnessSettings = template
-        ? {
-            permissions: template.defaults.permissions,
-            subagents: team.subagents ?? template.defaults.subagents,
-            swarmsAndWorkflows: template.defaults.swarmsAndWorkflows,
-            ...(planned.slot.settings ?? {}),
-          }
-        : {
-            permissions: "auto",
-            ...(team.subagents ? { subagents: team.subagents } : {}),
-            ...(planned.slot.settings ?? {}),
-          };
+    this.plannedTeamRosters.set(
+      team.id,
+      plannedSlots.map((planned) => ({
+        name: planned.agentName,
+        profile: planned.profile,
+        harness: planned.slot.harness,
+        host: planned.host,
+        branch: planned.branch,
+      })),
+    );
+    try {
+      for (const planned of plannedSlots) {
+        const mergedSettings: HarnessSettings = template
+          ? {
+              permissions: template.defaults.permissions,
+              subagents: team.subagents ?? template.defaults.subagents,
+              swarmsAndWorkflows: template.defaults.swarmsAndWorkflows,
+              ...(planned.slot.settings ?? {}),
+            }
+          : {
+              permissions: "auto",
+              ...(team.subagents ? { subagents: team.subagents } : {}),
+              ...(planned.slot.settings ?? {}),
+            };
 
-      const rendered = template
-        ? await this.renderTeamTemplateWithTransforms(
-            template,
-            {
-              team: {
-                name: team.name,
-                channel: `#${team.boardChannel}`,
-                baseRef: team.baseRef ?? "HEAD",
+        const rendered = template
+          ? await this.renderTeamTemplateWithTransforms(
+              template,
+              {
+                team: {
+                  name: team.name,
+                  channel: `#${team.boardChannel}`,
+                  baseRef: team.baseRef ?? "HEAD",
+                },
+                agent: {
+                  name: planned.agentName,
+                  role: planned.role,
+                  profile: planned.profile,
+                  branch: planned.branch,
+                  host: planned.host,
+                  cwd: params.cwd,
+                  harness: planned.slot.harness,
+                },
+                repo: {
+                  name: repoName,
+                  root: repoInfo?.repoRoot ?? params.cwd,
+                },
+                board: { flags: boardFlags },
+                task: team.task,
               },
-              agent: {
-                name: planned.agentName,
-                role: planned.role,
-                profile: planned.profile,
-                branch: planned.branch,
-                host: planned.host,
-                cwd: params.cwd,
-                harness: planned.slot.harness,
-              },
-              repo: {
-                name: repoName,
-                root: repoInfo?.repoRoot ?? params.cwd,
-              },
-              board: { flags: boardFlags },
-              task: team.task,
-            },
-            { repoRoot: team.repoRoot },
-          )
-        : await this.buildUntemplatedTeamContext({
-            team,
-            agentName: planned.agentName,
-            role: planned.role,
-            profile: planned.profile,
+              { repoRoot: team.repoRoot },
+            )
+          : await this.buildUntemplatedTeamContext({
+              team,
+              agentName: planned.agentName,
+              role: planned.role,
+              profile: planned.profile,
+              host: planned.host,
+            });
+
+        if (planned.slot.importSession) {
+          const imported = await this.importExternalSessionWithName({
+            harness: planned.slot.harness,
             host: planned.host,
-          });
-
-      if (planned.slot.importSession) {
-        const imported = await this.importExternalSessionWithName({
-          harness: planned.slot.harness,
-          host: planned.host,
-          sessionId: planned.slot.importSession.sessionId,
-          cwd: params.cwd,
-          name: planned.agentName,
-          fork: planned.slot.importSession.fork,
-          stopBackground: planned.slot.importSession.stopBackground,
-          intoTeamId: team.id,
-          roleName: planned.role ?? planned.agentName,
-          settings: mergedSettings,
-        }, planned.agentName);
-        createdSessions.push(imported);
-      } else {
-        const session = await this.createSessionWithName({
-          name: planned.agentName,
-          role: planned.role,
-          harness: planned.slot.harness,
-          host: planned.host,
-          cwd: params.cwd,
-          repoRoot: team.repoRoot,
-          repoOriginUrl: team.repoOriginUrl,
-          baseRef: team.baseRef,
-          prompt: rendered.initialPrompt,
-          persistentRules: rendered.persistentRules,
-          settings: mergedSettings,
-          teamId: team.id,
-          boardProfile: planned.profile,
-        }, planned.agentName);
-        createdSessions.push(session);
+            sessionId: planned.slot.importSession.sessionId,
+            cwd: params.cwd,
+            name: planned.agentName,
+            fork: planned.slot.importSession.fork,
+            stopBackground: planned.slot.importSession.stopBackground,
+            intoTeamId: team.id,
+            roleName: planned.role ?? planned.agentName,
+            settings: mergedSettings,
+          }, planned.agentName);
+          createdSessions.push(imported);
+        } else {
+          const session = await this.createSessionWithName({
+            name: planned.agentName,
+            role: planned.role,
+            harness: planned.slot.harness,
+            host: planned.host,
+            cwd: params.cwd,
+            repoRoot: team.repoRoot,
+            repoOriginUrl: team.repoOriginUrl,
+            baseRef: team.baseRef,
+            prompt: rendered.initialPrompt,
+            persistentRules: rendered.persistentRules,
+            settings: mergedSettings,
+            teamId: team.id,
+            boardProfile: planned.profile,
+          }, planned.agentName);
+          createdSessions.push(session);
+        }
       }
+    } finally {
+      this.plannedTeamRosters.delete(team.id);
     }
 
     this.broadcast({ type: "team.updated", team });
     this.broadcastSnapshot();
     await this.syncTeamPageAdmission(team.id).catch(() => {});
+    // Members that failed to launch (or were renamed on import) shrink the planned roster.
+    await this.refreshTeamRulesAfterRosterChange(team.id).catch(() => {});
     return { team, sessions: createdSessions };
   }
 
@@ -9524,6 +9697,7 @@ export class Hq2Daemon {
     }
 
     await this.syncTeamPageAdmission(team.id).catch(() => {});
+    await this.refreshTeamRulesAfterRosterChange(team.id).catch(() => {});
     return session;
   }
 
@@ -9565,9 +9739,13 @@ export class Hq2Daemon {
   }
 
   async importExternalSession(params: ImportSessionParams): Promise<AgentSession> {
-    return this.withAgentNames([params.name ?? params.roleName], ([chosenName]) =>
+    const session = await this.withAgentNames([params.name ?? params.roleName], ([chosenName]) =>
       this.importExternalSessionWithName(params, chosenName!),
     );
+    if (session.teamId && session.kind !== "work" && session.kind !== "assistant") {
+      await this.refreshTeamRulesAfterRosterChange(session.teamId).catch(() => {});
+    }
+    return session;
   }
 
   private async importExternalSessionWithName(params: ImportSessionParams, chosenName: string): Promise<AgentSession> {
@@ -9983,6 +10161,7 @@ export class Hq2Daemon {
     this.saveState();
     if (session.teamId && session.kind !== "work" && session.kind !== "assistant") {
       await this.syncTeamPageAdmission(session.teamId).catch(() => {});
+      await this.refreshTeamRulesAfterRosterChange(session.teamId).catch(() => {});
     }
     this.broadcast({ type: "session.removed", sessionId: session.id });
     this.broadcastSnapshot();
@@ -10175,6 +10354,8 @@ export class Hq2Daemon {
       if (targetTeam?.id && targetTeam.id !== previousTeamId) {
         await this.syncTeamPageAdmissionWithRetry(targetTeam.id);
       }
+      await this.refreshTeamRulesAfterRosterChange(previousTeamId).catch(() => {});
+      await this.refreshTeamRulesAfterRosterChange(targetTeam?.id).catch(() => {});
     }
 
     if (wasRunning) {
@@ -10262,48 +10443,10 @@ export class Hq2Daemon {
     }
 
     team.templateName = nextTemplate?.name;
-    const boardFlags = this.boardRouter.getResolvedTarget().flagsString;
-    const members = this.state.sessions.filter(
-      (s) => s.teamId === team.id && s.kind !== "work" && s.kind !== "assistant",
-    );
+    const members = this.teamAgentMembers(team.id);
 
     for (const s of members) {
-      const profile = s.boardProfile ?? `${team.name}-${sanitizeSlug(s.name)}`;
-      const rendered = nextTemplate
-        ? await this.renderTeamTemplateWithTransforms(
-            nextTemplate,
-            {
-              team: {
-                name: team.name,
-                channel: `#${team.boardChannel}`,
-                baseRef: team.baseRef ?? "HEAD",
-              },
-              agent: {
-                name: s.name,
-                role: s.role,
-                profile,
-                branch: s.branch ?? team.baseRef ?? "HEAD",
-                host: s.host,
-                cwd: s.cwd,
-                harness: s.harness,
-              },
-              repo: {
-                name: basename(team.repoRoot ?? s.repoRoot ?? s.cwd),
-                root: team.repoRoot ?? s.repoRoot ?? s.cwd,
-              },
-              board: { flags: boardFlags },
-              task: team.task,
-            },
-            { repoRoot: team.repoRoot ?? s.repoRoot },
-          )
-        : await this.buildUntemplatedTeamContext({
-            team,
-            agentName: s.name,
-            role: s.role,
-            profile,
-            host: s.host,
-          });
-      s.persistentRules = rendered.persistentRules;
+      s.persistentRules = await this.renderTeamRulesForMember(team, nextTemplate, s);
       // Recycle idle warm protocol workers so the next turn loads the new cooperation model rules
       if (s.runtimeMode === "protocol" && !this.protocolManager.isBusy(s.id)) {
         await this.protocolManager.stopSession(s.id, { forAttach: true });
@@ -17631,9 +17774,18 @@ export class Hq2Daemon {
 
   private async renderTeamTemplateWithTransforms(
     template: TeamTemplate,
-    ctx: RenderTemplateContext,
+    rawCtx: RenderTemplateContext,
     options?: { midFlightJoiner?: boolean; repoRoot?: string },
   ): Promise<RenderedAgentPrompt> {
+    // `{{team.roster}}` always reflects the team's current members (or, while a team is
+    // being created, its full planned roster) so re-renders pick up roster changes.
+    const rosterTeam =
+      rawCtx.team.roster === undefined
+        ? this.state.teams.find((t) => t.name === rawCtx.team.name)
+        : undefined;
+    const ctx: RenderTemplateContext = rosterTeam
+      ? { ...rawCtx, team: { ...rawCtx.team, roster: this.formatCurrentTeamRoster(rosterTeam) } }
+      : rawCtx;
     const joinTpl = this.getSystemPromptTemplate("join-team", options?.repoRoot);
     const fallbackTpl = this.getSystemPromptTemplate("join-team-fallback", options?.repoRoot);
     const base = renderTeamTemplateForAgent(template, ctx, {
@@ -21221,7 +21373,10 @@ export class Hq2Daemon {
     const teamContextText = team?.context?.trim()
       ? `## Shared Team Context (${team.name})\n\n${team.context.trim()}`
       : "";
-    const teamRulesText = session.persistentRules?.trim() ?? "";
+    // Team rules are re-rendered from the team's current state at every (re)launch so a
+    // session never carries a creation-time snapshot (stale roster, model, or task).
+    const teamRulesText =
+      (team ? await this.currentTeamRulesForSession(session, team) : session.persistentRules)?.trim() ?? "";
 
     let standaloneBoardRulesText = "";
     let standaloneTpl: SystemPromptTemplate | undefined;

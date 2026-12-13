@@ -68,7 +68,7 @@ Every persistent agent receives one unified system prompt assembled from `agent-
 
 1. **Identity & rules** — handle, `@hq2/<profile>` Board mention rule, `hq2` skill hint, thread-reply discipline, artifact-on-review workflow, and (inside Git repos) the preference to delegate implementation work to ephemeral helpers via `hq2 spawn`.
 2. **Shared team context** — the team's `hq2 team context` notes, if set.
-3. **Team cooperation & role** — the rendered `## Shared` rules from the team's cooperation template (`jam`, `spotlight`, `delivery`, `red-team`, `investigate`, or custom).
+3. **Team cooperation & role** — the rendered `## Shared` rules from the team's cooperation template (`jam`, `spotlight`, `delivery`, `red-team`, `investigate`, or custom). They are re-rendered from the team's current cooperation model, task, and roster at every launch or resume, and for the remaining members whenever someone joins or leaves (idle protocol agents restart their worker to pick them up; busy ones are never interrupted). Custom templates can list the live roster with `{{team.roster}}`.
 4. **Standalone Board rules** — `standalone-board-rules.md` for standalone agents when Board is configured.
 5. **Harness extras** — harness-specific additions such as `codex-team-rules.md` and Codex safe-command permissions.
 
