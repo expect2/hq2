@@ -76,6 +76,11 @@ export interface WakeupEvent {
 }
 
 export interface ActiveAcceptedTurn {
+  /**
+   * `"direct"` for operator sends (`hq2 send` / composer) with no Board thread; absent or
+   * `"thread"` for Board / local-thread dispatches.
+   */
+  kind?: "thread" | "direct";
   conversationId: string;
   channel: string;
   threadId: string;
@@ -90,6 +95,8 @@ export interface ActiveAcceptedTurn {
 
 export interface InterruptedTurnRecord {
   id: string;
+  /** Mirrors `ActiveAcceptedTurn.kind`: `"direct"` turns have no thread (`threadId === ""`). */
+  kind?: "thread" | "direct";
   conversationId: string;
   channel: string;
   threadId: string;
@@ -106,6 +113,18 @@ export interface InterruptedTurnRecord {
   toolCallCount?: number;
   /** Latest transcript activity timestamp recorded before the crash (Fable #144). */
   lastOutputAt?: string;
+  /**
+   * True when the turn was cut short because hq2d itself stopped (restart, `kill -9`, power loss)
+   * rather than because the agent crashed (Batch H N1b).
+   */
+  daemonInterrupted?: boolean;
+  /**
+   * True when hq2 must never dispatch recovery automatically: the operator inspects and decides
+   * (direct turns, or remote turns whose outcome is unknown).
+   */
+  manualInspectOnly?: boolean;
+  /** SSH host alias when the interrupted turn ran on a remote host. */
+  remoteHost?: string;
   claimedBySessionId?: string;
   claimedAt?: string;
   resolvedAt?: string;

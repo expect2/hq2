@@ -1,0 +1,669 @@
+import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BoardRouter } from "../src/daemon/board-router.js";
+import { Hq2Daemon } from "../src/daemon/index.js";
+import type { TmuxController } from "../src/daemon/tmux.js";
+import type {
+  ActiveAcceptedTurn,
+  AgentSession,
+  DaemonSnapshot,
+  Hq2DaemonState,
+  Team,
+} from "../src/shared/protocol.js";
+import { teamConversationId } from "../src/shared/workspace.js";
+import { buildActivityItems } from "../src/tui/redesign/model.js";
+
+// Batch H N1b: an accepted turn survives a daemon restart, `kill -9` and power loss as ONE
+// durable Activity item (never two), confirmed completions leave zero items, and hq2 never
+// replays earlier side effects automatically.
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) {
+    try {
+      await fn();
+    } catch {
+      // ignore
+    }
+  }
+});
+
+function makeTempHome(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function makeFakeTmux(liveSessionNames: string[] = []): TmuxController {
+  return {
+    socketName: "hq2-n1b-test",
+    listSessions: async () =>
+      liveSessionNames.map((name) => ({ name, attachedClients: 0, paneDead: false })),
+    hasSession: async (name: string) => liveSessionNames.includes(name),
+    createSession: async () => {},
+    newSession: async () => {
+      throw new Error("tmux unavailable in test");
+    },
+    killSession: async () => {},
+    sendText: async () => {},
+    sendKey: async () => {},
+    capturePane: async () => "",
+    setWaitingBanner: async () => {},
+    setSessionOption: async () => {},
+    setSessionEnv: async () => {},
+    getPaneCurrentPath: async () => null,
+    switchClient: async () => {},
+    getAttachedCount: async () => 0,
+  } as unknown as TmuxController;
+}
+
+const TEAM: Team = {
+  id: "team-n1b",
+  name: "n1b",
+  boardChannel: "hq/n1b",
+  cwd: "/tmp/repo",
+  createdAt: new Date().toISOString(),
+};
+const CONV = teamConversationId(TEAM.id);
+
+function makeSession(overrides: Partial<AgentSession>): AgentSession {
+  const now = new Date().toISOString();
+  const id = overrides.id ?? "s-owner";
+  return {
+    id,
+    name: "fable",
+    teamId: TEAM.id,
+    boardProfile: "n1b-fable",
+    host: "local",
+    harness: "claude",
+    settings: { model: "claude-test", effort: "high" },
+    model: "claude-test",
+    cwd: "/tmp/repo",
+    tmuxSession: `hq2-${id}`,
+    runtimeMode: "protocol",
+    desiredState: "running",
+    status: "completed",
+    attachedClients: 0,
+    queuedWakeups: [],
+    restartCountWindow: [],
+    createdAt: now,
+    lastActivityAt: now,
+    ...overrides,
+  };
+}
+
+const OWNER = makeSession({ id: "s-owner", name: "fable", boardProfile: "n1b-fable" });
+const COVER = makeSession({
+  id: "s-cover",
+  name: "neon",
+  boardProfile: "n1b-neon",
+  harness: "codex",
+});
+
+function seedState(home: string, state: Partial<Hq2DaemonState>) {
+  const full: Hq2DaemonState = { version: 1, sessions: [], teams: [], hosts: [], ...state };
+  writeFileSync(join(home, "state.json"), JSON.stringify(full, null, 2), "utf8");
+}
+
+function readDiskState(home: string): Hq2DaemonState {
+  return JSON.parse(readFileSync(join(home, "state.json"), "utf8")) as Hq2DaemonState;
+}
+
+interface SendCall {
+  sessionId: string;
+  prompt: string;
+  label?: string;
+}
+
+interface DaemonInternals {
+  state: Hq2DaemonState;
+  hasCustomProtocolSpawner: boolean;
+  protocolManager: {
+    sendMessage: (
+      session: AgentSession,
+      prompt: string,
+      opts?: { onBeforePromptWrite?: () => void; source?: { label?: string; kind?: string } },
+    ) => Promise<unknown>;
+    stopSession: (sessionId: string, opts?: { forAttach?: boolean }) => Promise<void>;
+    hooks: {
+      onStatusChange: (sessionId: string, status: AgentSession["status"], detail?: string) => void;
+    };
+  };
+  applyRemoteSnapshot: (alias: string, snap: DaemonSnapshot) => void;
+}
+
+/**
+ * Builds a daemon over `home` whose protocol runner is faked: every accepted (non-recovery)
+ * prompt appends one line to `side-effects.log` — the durable side effect that must never repeat.
+ */
+function createDaemon(home: string, opts?: { liveTmux?: string[]; sends?: SendCall[] }) {
+  writeFileSync(
+    join(home, "config.json"),
+    JSON.stringify({ quota: { notifyTeamChannel: false, autoResumeOnReset: false } }),
+    "utf8",
+  );
+  const boardRouter = new BoardRouter({
+    boardConfig: undefined,
+    runner: vi.fn(async () => ({ stdout: JSON.stringify({ messages: [] }), stderr: "" })),
+    useDirectHttp: false,
+  });
+  const daemon = new Hq2Daemon({
+    hq2Home: home,
+    tmux: makeFakeTmux(opts?.liveTmux),
+    boardRouter,
+    enableBoardPolling: false,
+    enablePlugins: false,
+    installGlobalHooks: false,
+    watchdogIntervalMs: 60_000,
+    harnessRefreshIntervalMs: 0,
+  });
+  const internals = daemon as unknown as DaemonInternals;
+  internals.hasCustomProtocolSpawner = true;
+  const sends = opts?.sends ?? [];
+  internals.protocolManager.sendMessage = async (session, prompt, sendOpts) => {
+    sends.push({ sessionId: session.id, prompt, label: sendOpts?.source?.label });
+    sendOpts?.onBeforePromptWrite?.();
+    if (sendOpts?.source?.label !== "recovery_handoff") {
+      appendFileSync(join(home, "side-effects.log"), `${session.id}:${prompt.slice(0, 40)}\n`);
+    }
+    return { queued: false, steered: false, accepted: true, dispatchOutcome: "accepted" };
+  };
+  cleanups.push(() => daemon.shutdown());
+  return { daemon, internals, sends };
+}
+
+/** Boots a fresh daemon on `home` (what `hq2d` does after restart / crash / power loss). */
+async function boot(home: string, opts?: { liveTmux?: string[] }) {
+  const sends: SendCall[] = [];
+  const created = createDaemon(home, { ...opts, sends });
+  await created.daemon.start({ listenSocket: false });
+  return { ...created, sends };
+}
+
+/** Graceful SIGTERM (`hq2 restart --force-restart`): the runner reports a status while stopping. */
+async function gracefulShutdown(internals: DaemonInternals, daemon: Hq2Daemon, status: AgentSession["status"] = "completed") {
+  internals.protocolManager.stopSession = async (sessionId) => {
+    internals.protocolManager.hooks.onStatusChange(sessionId, status);
+  };
+  await daemon.shutdown({ reason: "SIGTERM" });
+}
+
+function interruptedItems(daemon: Hq2Daemon) {
+  return buildActivityItems({
+    snapshot: daemon.getSnapshot(),
+    workspace: daemon.workspaceStore.getState(),
+    threads: [],
+    transcriptsBySession: new Map(),
+  }).awaiting.filter((a) => a.kind === "interrupted_turn");
+}
+
+function sideEffectCount(home: string): number {
+  const file = join(home, "side-effects.log");
+  return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").filter(Boolean).length : 0;
+}
+
+describe("Batch H N1b — durable accepted-turn recovery across daemon restart", () => {
+  for (const stop of ["forced-restart", "kill-9"] as const) {
+    it(`direct operator turn (${stop}): 1 inspect-only Activity item across a second restart, 0 replays`, async () => {
+      const home = makeTempHome(`hq2-n1b-direct-${stop}-`);
+      seedState(home, { teams: [TEAM], sessions: [OWNER, COVER] });
+
+      const first = createDaemon(home);
+      const res = await first.daemon.sendInputToSession(OWNER.id, "  Rotate the staging API keys once  ", {
+        source: { kind: "human" },
+      });
+      expect(res.delivered).toBe(true);
+      first.internals.protocolManager.hooks.onStatusChange(OWNER.id, "working");
+      expect(sideEffectCount(home)).toBe(1);
+
+      // Persisted immediately on acceptance (before any shutdown).
+      const accepted = readDiskState(home).sessions.find((s) => s.id === OWNER.id)!.activeAcceptedTurn!;
+      expect(accepted).toMatchObject({
+        kind: "direct",
+        conversationId: `direct:${OWNER.id}`,
+        channel: "",
+        threadId: "",
+        summary: "Rotate the staging API keys once",
+      });
+      expect(accepted.sourceMessageId).toMatch(/^direct:[0-9a-f-]{36}$/);
+
+      if (stop === "forced-restart") {
+        await gracefulShutdown(first.internals, first.daemon);
+        // Graceful SIGTERM lands in the exact same durable state as kill -9 / power loss.
+        expect(readDiskState(home).sessions.find((s) => s.id === OWNER.id)!.activeAcceptedTurn).toEqual(accepted);
+      }
+
+      const second = await boot(home);
+      const records = second.daemon.getSnapshot().interruptedTurns ?? [];
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({
+        kind: "direct",
+        conversationId: `direct:${OWNER.id}`,
+        sourceMessageId: accepted.sourceMessageId,
+        threadId: "",
+        originalSessionId: OWNER.id,
+        summary: "Rotate the staging API keys once",
+        daemonInterrupted: true,
+        manualInspectOnly: true,
+      });
+      expect(second.internals.state.sessions.find((s) => s.id === OWNER.id)!.activeAcceptedTurn).toBeUndefined();
+      const items = interruptedItems(second.daemon);
+      expect(items).toHaveLength(1);
+      expect(items[0]!.title).toContain("direct turn was interrupted by an hq2d restart");
+      expect(items[0]!.title).toContain("did not re-run");
+      expect(items[0]!.threadId).toBeUndefined();
+      expect(items[0]!.target).toEqual({ kind: "standalone", sessionId: OWNER.id });
+      // No recovery prompt, no covering agent, no re-execution.
+      expect(second.sends).toEqual([]);
+      expect(sideEffectCount(home)).toBe(1);
+
+      // Second daemon restart: still exactly ONE item, still zero sends.
+      await gracefulShutdown(second.internals, second.daemon);
+      const third = await boot(home);
+      expect(third.daemon.getSnapshot().interruptedTurns ?? []).toHaveLength(1);
+      expect(interruptedItems(third.daemon)).toHaveLength(1);
+      expect(third.sends).toEqual([]);
+      expect(sideEffectCount(home)).toBe(1);
+
+      // The operator follows up on that session: the item resolves.
+      await third.daemon.sendInputToSession(OWNER.id, "What state did you leave things in?", {
+        source: { kind: "human" },
+      });
+      expect(interruptedItems(third.daemon)).toHaveLength(0);
+    });
+  }
+
+  it("`hq2 send` from the operator is a durable direct turn and the operator can dismiss its item", async () => {
+    const home = makeTempHome("hq2-n1b-hq2send-");
+    seedState(home, { teams: [TEAM], sessions: [OWNER, COVER] });
+    const first = createDaemon(home);
+    await first.daemon.agentSend({ target: "fable", message: "Ship the hotfix build" });
+    const accepted = readDiskState(home).sessions.find((s) => s.id === OWNER.id)!.activeAcceptedTurn!;
+    expect(accepted).toMatchObject({ kind: "direct", summary: "Ship the hotfix build", threadId: "" });
+
+    // kill -9: no shutdown at all.
+    const second = await boot(home);
+    const [record] = second.daemon.getSnapshot().interruptedTurns ?? [];
+    expect(record).toMatchObject({ kind: "direct", manualInspectOnly: true, summary: "Ship the hotfix build" });
+    expect(interruptedItems(second.daemon)).toHaveLength(1);
+    expect(second.sends).toEqual([]);
+
+    expect(second.daemon.resolveInterruptedTurn(record!.id)).toEqual({ resolved: true });
+    expect(interruptedItems(second.daemon)).toHaveLength(0);
+    await gracefulShutdown(second.internals, second.daemon);
+    const third = await boot(home);
+    expect(interruptedItems(third.daemon)).toHaveLength(0);
+  });
+
+  it("a direct turn that completes normally clears activeAcceptedTurn with zero Activity items", async () => {
+    const home = makeTempHome("hq2-n1b-direct-done-");
+    seedState(home, { teams: [TEAM], sessions: [OWNER, COVER] });
+    const first = createDaemon(home);
+    await first.daemon.sendInputToSession(OWNER.id, "Summarise the logs", { source: { kind: "human" } });
+    first.internals.protocolManager.hooks.onStatusChange(OWNER.id, "working");
+    first.internals.protocolManager.hooks.onStatusChange(OWNER.id, "completed");
+    expect(readDiskState(home).sessions.find((s) => s.id === OWNER.id)!.activeAcceptedTurn).toBeUndefined();
+    const second = await boot(home);
+    expect(second.daemon.getSnapshot().interruptedTurns ?? []).toHaveLength(0);
+    expect(interruptedItems(second.daemon)).toHaveLength(0);
+  });
+
+  it("agent-to-agent and automated sends never create direct turns", async () => {
+    const home = makeTempHome("hq2-n1b-peer-");
+    seedState(home, { teams: [TEAM], sessions: [OWNER, COVER] });
+    const first = createDaemon(home);
+    await first.daemon.sendInputToSession(OWNER.id, "peer note", { source: { kind: "peer", label: "neon" } });
+    expect(first.internals.state.sessions.find((s) => s.id === OWNER.id)!.activeAcceptedTurn).toBeUndefined();
+  });
+
+  for (const stop of ["forced-restart", "kill-9"] as const) {
+    it(`local thread turn (${stop}): one owner recovery, 1 Activity item across a second restart, 0 duplicate replays, 0 cover sends`, async () => {
+      const home = makeTempHome(`hq2-n1b-thread-${stop}-`);
+      seedState(home, { teams: [TEAM], sessions: [OWNER, COVER] });
+      const first = createDaemon(home);
+      first.daemon.workspaceStore.setPointPerson(CONV, OWNER.id);
+      const post = await first.daemon.sendLocalConversationPost({
+        conversationId: CONV,
+        text: "RUN_ONE_TIME_MIGRATION",
+      });
+      expect(post.deliveredSessionIds).toEqual([OWNER.id]);
+      first.internals.protocolManager.hooks.onStatusChange(OWNER.id, "working");
+      expect(sideEffectCount(home)).toBe(1);
+      const accepted = readDiskState(home).sessions.find((s) => s.id === OWNER.id)!.activeAcceptedTurn!;
+      expect(accepted).toMatchObject({ threadId: post.message.id, sourceMessageId: post.message.id });
+
+      if (stop === "forced-restart") {
+        await gracefulShutdown(first.internals, first.daemon, "stopped");
+        expect(readDiskState(home).sessions.find((s) => s.id === OWNER.id)!.activeAcceptedTurn).toEqual(accepted);
+      }
+
+      // Boot 1: ONE interrupted record, recovery owned by the original owner only (inspect-first).
+      const second = await boot(home);
+      const records = second.daemon.getSnapshot().interruptedTurns ?? [];
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({
+        threadId: post.message.id,
+        sourceMessageId: post.message.id,
+        originalSessionId: OWNER.id,
+        daemonInterrupted: true,
+        claimedBySessionId: OWNER.id,
+      });
+      expect(records[0]!.manualInspectOnly).toBeUndefined();
+      expect(second.sends.map((s) => [s.sessionId, s.label])).toEqual([[OWNER.id, "recovery_handoff"]]);
+      expect(second.sends[0]!.prompt).toContain("hq2d stopped mid-turn");
+      expect(second.sends[0]!.prompt).toMatch(/Do NOT blindly re-run/);
+      expect(second.sends[0]!.prompt).toContain(`hq2 board read ${post.message.id}`);
+      expect(second.sends.some((s) => s.sessionId === COVER.id)).toBe(false);
+      expect(sideEffectCount(home)).toBe(1);
+      const items = interruptedItems(second.daemon);
+      expect(items).toHaveLength(1);
+      expect(items[0]!.threadId).toBe(post.message.id);
+      expect(items[0]!.sourceMessageId).toBe(post.message.id);
+      expect(items[0]!.title).toContain("interrupted by an hq2d restart");
+
+      // The recovery turn is itself cut short by a second restart (graceful or kill -9).
+      second.internals.protocolManager.hooks.onStatusChange(OWNER.id, "working");
+      if (stop === "forced-restart") await gracefulShutdown(second.internals, second.daemon);
+      const third = await boot(home);
+      const after = third.daemon.getSnapshot().interruptedTurns ?? [];
+      expect(after).toHaveLength(1);
+      expect(after[0]!.id).toBe(records[0]!.id);
+      expect(after[0]!.recoveryUncertain).toBe(true);
+      expect(interruptedItems(third.daemon)).toHaveLength(1);
+      expect(third.sends).toEqual([]); // no duplicate recovery prompt, nothing to the cover
+      expect(sideEffectCount(home)).toBe(1);
+
+      // The owner replies in the thread: resolved, zero items.
+      await third.daemon.replyBoardThread(post.message.id, "Inspected; migration already applied.", {
+        asProfile: OWNER.boardProfile,
+      });
+      expect(third.daemon.getSnapshot().interruptedTurns ?? []).toHaveLength(0);
+      expect(interruptedItems(third.daemon)).toHaveLength(0);
+    });
+  }
+
+  it("confirmed completion (reply posted before kill -9) clears with zero items and zero prompts", async () => {
+    const home = makeTempHome("hq2-n1b-thread-replied-");
+    seedState(home, { teams: [TEAM], sessions: [OWNER, COVER] });
+    const first = createDaemon(home);
+    first.daemon.workspaceStore.setPointPerson(CONV, OWNER.id);
+    const post = await first.daemon.sendLocalConversationPost({ conversationId: CONV, text: "Do the thing" });
+    first.internals.protocolManager.hooks.onStatusChange(OWNER.id, "working");
+    await first.daemon.replyBoardThread(post.message.id, "Done.", { asProfile: OWNER.boardProfile });
+    expect(readDiskState(home).sessions.find((s) => s.id === OWNER.id)!.activeAcceptedTurn?.replied).toBe(true);
+
+    const second = await boot(home);
+    expect(second.daemon.getSnapshot().interruptedTurns ?? []).toHaveLength(0);
+    expect(interruptedItems(second.daemon)).toHaveLength(0);
+    expect(second.sends).toEqual([]);
+    expect(second.internals.state.sessions.find((s) => s.id === OWNER.id)!.activeAcceptedTurn).toBeUndefined();
+    expect(sideEffectCount(home)).toBe(1);
+  });
+
+  it("a reply that reached workspace.json just before the crash (state.json not updated) still counts as completion", async () => {
+    const home = makeTempHome("hq2-n1b-thread-ws-reply-");
+    seedState(home, { teams: [TEAM], sessions: [OWNER, COVER] });
+    const first = createDaemon(home);
+    first.daemon.workspaceStore.setPointPerson(CONV, OWNER.id);
+    const post = await first.daemon.sendLocalConversationPost({ conversationId: CONV, text: "Do the thing" });
+    first.daemon.workspaceStore.appendLocalMessage(CONV, {
+      channel: post.message.channel,
+      threadId: post.message.id,
+      parentId: post.message.id,
+      text: "Done.",
+      by: { profile: OWNER.boardProfile, name: OWNER.name },
+      sessionId: OWNER.id,
+    });
+    expect(readDiskState(home).sessions.find((s) => s.id === OWNER.id)!.activeAcceptedTurn?.replied).toBeFalsy();
+
+    const second = await boot(home);
+    expect(second.daemon.getSnapshot().interruptedTurns ?? []).toHaveLength(0);
+    expect(interruptedItems(second.daemon)).toHaveLength(0);
+    expect(second.sends).toEqual([]);
+  });
+
+  it("a daemon-interrupted thread turn is never handed to a covering teammate while its owner exists", async () => {
+    const home = makeTempHome("hq2-n1b-no-cover-");
+    const turn: ActiveAcceptedTurn = {
+      conversationId: CONV,
+      channel: TEAM.boardChannel,
+      threadId: "local_thread1",
+      sourceMessageId: "local_thread1",
+      summary: "Deploy",
+      startedAt: new Date().toISOString(),
+    };
+    seedState(home, {
+      teams: [TEAM],
+      sessions: [
+        // The owner is stopped (ineligible); the cover is idle and eligible.
+        { ...OWNER, desiredState: "stopped", status: "stopped", activeAcceptedTurn: turn },
+        COVER,
+      ],
+    });
+    const second = await boot(home);
+    const records = second.daemon.getSnapshot().interruptedTurns ?? [];
+    expect(records).toHaveLength(1);
+    expect(records[0]!.claimedBySessionId).toBeUndefined();
+    expect(second.sends).toEqual([]);
+    expect(interruptedItems(second.daemon)).toHaveLength(1);
+  });
+
+  it("local tmux session: a live pane keeps its accepted turn across restart; a vanished pane records ONE item", async () => {
+    const turn: ActiveAcceptedTurn = {
+      conversationId: CONV,
+      channel: TEAM.boardChannel,
+      threadId: "local_tmux1",
+      sourceMessageId: "local_tmux1",
+      summary: "Refactor the parser",
+      startedAt: new Date().toISOString(),
+    };
+    const tmuxOwner = { ...OWNER, runtimeMode: "interactive" as const, status: "working" as const, activeAcceptedTurn: turn };
+
+    const liveHome = makeTempHome("hq2-n1b-tmux-live-");
+    seedState(liveHome, { teams: [TEAM], sessions: [tmuxOwner] });
+    const live = await boot(liveHome, { liveTmux: [tmuxOwner.tmuxSession] });
+    expect(live.daemon.getSnapshot().interruptedTurns ?? []).toHaveLength(0);
+    expect(interruptedItems(live.daemon)).toHaveLength(0);
+    expect(live.internals.state.sessions[0]!.activeAcceptedTurn).toEqual(turn);
+    expect(readDiskState(liveHome).sessions[0]!.activeAcceptedTurn).toEqual(turn);
+
+    const goneHome = makeTempHome("hq2-n1b-tmux-gone-");
+    seedState(goneHome, { teams: [TEAM], sessions: [tmuxOwner] });
+    const gone = await boot(goneHome, { liveTmux: [] });
+    const records = gone.daemon.getSnapshot().interruptedTurns ?? [];
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ sourceMessageId: "local_tmux1", daemonInterrupted: true });
+    expect(interruptedItems(gone.daemon)).toHaveLength(1);
+  });
+
+  describe("Astra #231 — remote SSH turn and a local daemon restart", () => {
+    const REMOTE = makeSession({
+      id: "s-remote",
+      name: "astra",
+      boardProfile: "n1b-astra",
+      host: "astra",
+      harness: "codex",
+      status: "working",
+    });
+
+    async function seedRemoteTurn(prefix: string) {
+      const home = makeTempHome(prefix);
+      seedState(home, { teams: [TEAM], sessions: [OWNER, COVER, REMOTE] });
+      const pre = createDaemon(home);
+      const root = pre.daemon.workspaceStore.appendLocalMessage(CONV, {
+        channel: TEAM.boardChannel,
+        text: "Please benchmark the remote build",
+        by: { name: "you" },
+      });
+      const turn: ActiveAcceptedTurn = {
+        conversationId: CONV,
+        channel: TEAM.boardChannel,
+        threadId: root.id,
+        sourceMessageId: root.id,
+        summary: "Please benchmark the remote build",
+        startedAt: new Date().toISOString(),
+      };
+      pre.internals.state.sessions.find((s) => s.id === REMOTE.id)!.activeAcceptedTurn = turn;
+      (pre.daemon as unknown as { saveState: () => void }).saveState();
+      return { home, root, turn };
+    }
+
+    it("remote turn finishing during the local restart: 1 owner reply, 0 recovery prompts, 0 Activity items, 0 cover assignments", async () => {
+      const { home, root, turn } = await seedRemoteTurn("hq2-n1b-remote-done-");
+
+      // Local hq2d restarts; the remote daemon keeps running the turn.
+      const local = await boot(home);
+      expect(local.daemon.getSnapshot().interruptedTurns ?? []).toHaveLength(0);
+      expect(local.internals.state.sessions.find((s) => s.id === REMOTE.id)!.activeAcceptedTurn).toEqual(turn);
+      expect(local.sends).toEqual([]);
+
+      // The remote owner's reply syncs back.
+      await local.daemon.replyBoardThread(root.id, "Benchmarks posted: 1.8x faster.", {
+        asProfile: REMOTE.boardProfile,
+      });
+      expect(local.internals.state.sessions.find((s) => s.id === REMOTE.id)!.activeAcceptedTurn).toBeUndefined();
+      const replies =
+        local.daemon.workspaceStore.findLocalThread(root.id)?.thread.replies.filter((m) => m.by?.profile === REMOTE.boardProfile) ?? [];
+      expect(replies).toHaveLength(1);
+      expect(local.daemon.getSnapshot().interruptedTurns ?? []).toHaveLength(0);
+      expect(interruptedItems(local.daemon)).toHaveLength(0);
+      expect(local.sends.filter((s) => s.label === "recovery_handoff")).toHaveLength(0);
+      expect(local.sends.filter((s) => s.sessionId === COVER.id)).toHaveLength(0);
+
+      // A remote snapshot after reconnect changes nothing.
+      local.internals.applyRemoteSnapshot("astra", {
+        sessions: [{ ...REMOTE, host: "local", status: "completed" }],
+        teams: [],
+      } as unknown as DaemonSnapshot);
+      expect(local.daemon.getSnapshot().interruptedTurns ?? []).toHaveLength(0);
+    });
+
+    it("remote session crashed after reconnect: ONE inspect-only item, never redispatched to a cover", async () => {
+      const { home, root } = await seedRemoteTurn("hq2-n1b-remote-crash-");
+      const local = await boot(home);
+      // Still running remotely: keep waiting.
+      local.internals.applyRemoteSnapshot("astra", {
+        sessions: [{ ...REMOTE, host: "local", status: "working" }],
+        teams: [],
+      } as unknown as DaemonSnapshot);
+      expect(local.daemon.getSnapshot().interruptedTurns ?? []).toHaveLength(0);
+
+      local.internals.applyRemoteSnapshot("astra", {
+        sessions: [{ ...REMOTE, host: "local", status: "crashed" }],
+        teams: [],
+      } as unknown as DaemonSnapshot);
+      const records = local.daemon.getSnapshot().interruptedTurns ?? [];
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({
+        threadId: root.id,
+        originalSessionId: REMOTE.id,
+        manualInspectOnly: true,
+        remoteHost: "astra",
+      });
+      await local.daemon.reconcileRoleAssignmentsAndHeldQueue();
+      expect(local.sends).toEqual([]);
+      const items = interruptedItems(local.daemon);
+      expect(items).toHaveLength(1);
+      expect(items[0]!.title).toContain("unknown outcome");
+
+      // Repeated snapshots never duplicate it.
+      local.internals.applyRemoteSnapshot("astra", {
+        sessions: [{ ...REMOTE, host: "local", status: "crashed" }],
+        teams: [],
+      } as unknown as DaemonSnapshot);
+      expect(local.daemon.getSnapshot().interruptedTurns ?? []).toHaveLength(1);
+    });
+  });
+
+  describe("real process boundary", () => {
+    const daemonModule = pathToFileURL(resolve("src/daemon/index.ts")).href;
+    const workerScript = [
+      'import { appendFileSync, writeFileSync } from "node:fs";',
+      "const [dir, daemonModule, mode] = process.argv.slice(2);",
+      "const { Hq2Daemon } = await import(daemonModule);",
+      "const tmux = { socketName: 'hq2-n1b-worker', listSessions: async () => [], hasSession: async () => false, killSession: async () => {}, sendText: async () => {}, sendKey: async () => {}, capturePane: async () => '', setWaitingBanner: async () => {}, setSessionOption: async () => {}, getAttachedCount: async () => 0 };",
+      "const d = new Hq2Daemon({ hq2Home: dir, tmux, enableBoardPolling: false, enablePlugins: false, installGlobalHooks: false, watchdogIntervalMs: 60000, harnessRefreshIntervalMs: 0 });",
+      "d.hasCustomProtocolSpawner = true;",
+      "d.protocolManager.sendMessage = async (s, prompt, opts) => {",
+      "  opts?.onBeforePromptWrite?.();",
+      "  appendFileSync(dir + '/side-effects.log', s.id + '\\n');",
+      "  d.protocolManager.hooks.onStatusChange(s.id, 'working');",
+      "  writeFileSync(dir + '/paused', 'accepted');",
+      "  return await new Promise(() => {});",
+      "};",
+      "process.on('SIGTERM', () => { void d.shutdown({ reason: 'SIGTERM' }).then(() => process.exit(0)); });",
+      "if (mode === 'direct') void d.sendInputToSession('s-owner', 'Rotate keys exactly once', { source: { kind: 'human' } });",
+      `else { d.workspaceStore.setPointPerson(${JSON.stringify(CONV)}, 's-owner'); void d.sendLocalConversationPost({ conversationId: ${JSON.stringify(CONV)}, text: 'RUN_ONE_TIME_MIGRATION' }); }`,
+      "setInterval(() => {}, 5000);",
+    ].join("\n");
+
+    async function runWorkerUntilAccepted(home: string, mode: "direct" | "thread") {
+      const workerPath = join(home, "worker.ts");
+      writeFileSync(workerPath, workerScript);
+      const stderr: string[] = [];
+      const child = spawn(process.execPath, [workerPath, home, daemonModule, mode], {
+        stdio: ["ignore", "ignore", "pipe"],
+        env: { ...process.env, HQ2_HOME: home },
+      });
+      child.stderr?.on("data", (c) => stderr.push(String(c)));
+      cleanups.push(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      });
+      const deadline = Date.now() + 20_000;
+      while (!existsSync(join(home, "paused"))) {
+        if (child.exitCode !== null || Date.now() > deadline) {
+          throw new Error(`worker did not accept the turn: ${stderr.join("")}`);
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return child;
+    }
+
+    async function stopWorker(child: ReturnType<typeof spawn>, signal: "SIGKILL" | "SIGTERM") {
+      const exited = new Promise<void>((r) => child.once("exit", () => r()));
+      child.kill(signal);
+      await exited;
+    }
+
+    for (const mode of ["direct", "thread"] as const) {
+      for (const signal of ["SIGKILL", "SIGTERM"] as const) {
+        it(`${mode} turn in a real hq2d process stopped with ${signal === "SIGKILL" ? "kill -9" : "graceful SIGTERM"}: 1 Activity item across two boots, 0 replays`, async () => {
+          const home = makeTempHome(`hq2-n1b-proc-${mode}-${signal}-`);
+          seedState(home, { teams: [TEAM], sessions: [OWNER, COVER] });
+          const child = await runWorkerUntilAccepted(home, mode);
+          await stopWorker(child, signal);
+          const disk = readDiskState(home).sessions.find((s) => s.id === OWNER.id)!;
+          expect(disk.activeAcceptedTurn).toBeDefined();
+          expect(disk.activeAcceptedTurn!.kind === "direct").toBe(mode === "direct");
+
+          const second = await boot(home);
+          const records = second.daemon.getSnapshot().interruptedTurns ?? [];
+          expect(records).toHaveLength(1);
+          expect(records[0]!.daemonInterrupted).toBe(true);
+          expect(Boolean(records[0]!.manualInspectOnly)).toBe(mode === "direct");
+          expect(interruptedItems(second.daemon)).toHaveLength(1);
+          // Direct: nothing is sent. Thread: exactly one inspect-first recovery prompt to the owner.
+          expect(second.sends.map((s) => [s.sessionId, s.label])).toEqual(
+            mode === "direct" ? [] : [[OWNER.id, "recovery_handoff"]],
+          );
+          expect(sideEffectCount(home)).toBe(1);
+
+          await gracefulShutdown(second.internals, second.daemon);
+          const third = await boot(home);
+          expect(third.daemon.getSnapshot().interruptedTurns ?? []).toHaveLength(1);
+          expect(interruptedItems(third.daemon)).toHaveLength(1);
+          expect(third.sends).toEqual([]);
+          expect(sideEffectCount(home)).toBe(1);
+        });
+      }
+    }
+  });
+});

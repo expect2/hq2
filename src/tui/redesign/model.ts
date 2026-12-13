@@ -877,10 +877,26 @@ export function buildActivityItems(options: {
         : convId.startsWith("standalone:")
           ? { kind: "standalone", sessionId: convId.slice("standalone:".length) }
           : { kind: "standalone", sessionId: rec.originalSessionId };
-    const placeLabel = team ? `#${team.name}` : group ? `#${group.name}` : rec.channel;
-    const title = rec.recoveryUncertain
-      ? `${rec.originalSessionName} crashed mid-turn — recovery handoff unconfirmed; inspect work and reply`
-      : `${rec.originalSessionName} crashed mid-turn — resume an agent to inspect work and continue`;
+    const isDirectTurn = rec.kind === "direct";
+    const placeLabel = team
+      ? `#${team.name}`
+      : group
+        ? `#${group.name}`
+        : isDirectTurn
+          ? "direct"
+          : rec.channel;
+    // Batch H N1b: turns cut short by hq2d itself (restart / crash / power loss) and inspect-only
+    // turns (direct operator sends, remote turns with unknown outcome) say so plainly; hq2 never
+    // re-runs them automatically.
+    const title = isDirectTurn
+      ? `${rec.originalSessionName}'s direct turn was interrupted${rec.daemonInterrupted ? " by an hq2d restart" : ""} — inspect its work; hq2 did not re-run it`
+      : rec.recoveryUncertain
+        ? `${rec.originalSessionName} ${rec.daemonInterrupted ? "was interrupted by an hq2d restart" : "crashed"} mid-turn — recovery handoff unconfirmed; inspect work and reply`
+        : rec.manualInspectOnly
+          ? `${rec.originalSessionName}'s turn${rec.remoteHost ? ` on ${rec.remoteHost}` : ""} has an unknown outcome — inspect the thread before re-sending`
+          : rec.daemonInterrupted
+            ? `${rec.originalSessionName} was interrupted by an hq2d restart mid-turn — resume the agent to inspect work and continue`
+            : `${rec.originalSessionName} crashed mid-turn — resume an agent to inspect work and continue`;
     awaiting.push({
       id: `interrupted-turn:${rec.id}`,
       group: "awaiting",
@@ -893,7 +909,7 @@ export function buildActivityItems(options: {
       createdAt: rec.crashedAt,
       unread: true,
       target,
-      threadId: rec.threadId,
+      ...(isDirectTurn || !rec.threadId ? {} : { threadId: rec.threadId }),
       sourceMessageId: rec.sourceMessageId,
       sessionId: rec.originalSessionId,
     });

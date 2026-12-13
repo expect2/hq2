@@ -179,7 +179,9 @@ export const ActivityPane = memo(function ActivityPane({
                       ? "Enter opens the agent; run `hq2 start <name>` or press r to resume."
                       : "Enter opens the agent; install the CLI and hq2 will detect it."
                     : item.kind === "interrupted_turn"
-                      ? "Enter opens the thread; resume an agent to inspect work and continue."
+                      ? item.threadId
+                        ? "Enter opens the thread; resume an agent to inspect work and continue."
+                        : "Enter opens the agent; inspect its work — hq2 did not re-run the prompt."
                       : item.kind === "undelivered_message"
                       ? "No agent received this message; restart or add an agent."
                       : item.kind === "pending_upgrade"

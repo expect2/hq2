@@ -1255,6 +1255,14 @@ export class Hq2Daemon {
         onStatusChange: (sessionId, status, detail) => {
           const s = this.state.sessions.find((x) => x.id === sessionId);
           if (!s) return;
+          if (this.shuttingDown) {
+            // Batch H N1b: graceful shutdown stops child runners (`stopSession({ forAttach: true })`).
+            // Whatever status that reports, never let it wipe `activeAcceptedTurn` (or rewrite the
+            // session's status) on disk: a graceful SIGTERM (`hq2 restart --force-restart`), an
+            // abrupt `kill -9` and a power loss must all land in the same durable state, which boot
+            // reconciliation then settles exactly once.
+            return;
+          }
           const now = new Date().toISOString();
           s.status = status;
           s.statusDetail = detail;
@@ -1268,6 +1276,9 @@ export class Hq2Daemon {
             createdInterruptedTurn = Boolean(this.recordInterruptedTurnIfNeeded(s));
           } else if (status === "completed" || status === "stopped") {
             s.activeAcceptedTurn = undefined;
+            if (status === "completed" && this.resolveDirectInterruptedTurnsForSession(s.id)) {
+              createdInterruptedTurn = true; // snapshot refresh drops the resolved Activity item
+            }
           }
           s.lastActivityAt = now;
           if (status === "working" || status === "waiting_for_input" || status === "completed") {
@@ -5123,14 +5134,83 @@ export class Hq2Daemon {
     };
   }
 
+  /**
+   * Batch H N1b: prepares durable `activeAcceptedTurn` bookkeeping for an operator direct send
+   * (`hq2 send` with no sender session, or a human composer message). Returns `null` for agent /
+   * automated traffic, empty text, and ephemeral work or assistant sessions (which have their own
+   * interruption handling).
+   *
+   * `onBeforePromptWrite` runs right before the prompt reaches the runner (never for queued sends):
+   * it records the direct turn unless another accepted turn already owns the run (a steer into a
+   * Board turn), resolves any earlier interrupted direct turn on this session (the operator has
+   * followed up), and saves immediately. `settle` undoes the bookkeeping when the send was
+   * rejected before the prompt was written.
+   */
+  private prepareDirectAcceptedTurn(
+    session: AgentSession,
+    input: string,
+    options?: { source?: import("../shared/protocol.js").UserMessageSource; directTurnSummary?: string },
+  ): {
+    onBeforePromptWrite: () => void;
+    settle: (res?: {
+      queued?: boolean;
+      steered?: boolean;
+      accepted?: boolean;
+      rejected?: boolean;
+      dispatchOutcome?: string;
+    }) => void;
+  } | null {
+    const isOperatorDirect =
+      options?.source?.kind === "human" || typeof options?.directTurnSummary === "string";
+    if (!isOperatorDirect || session.kind === "work" || session.kind === "assistant") return null;
+    const summary = (options?.directTurnSummary ?? input).trim().slice(0, 500);
+    if (!summary) return null;
+    const sourceMessageId = `direct:${randomUUID()}`;
+    let wrote = false;
+    return {
+      onBeforePromptWrite: () => {
+        wrote = true;
+        if (!session.activeAcceptedTurn) {
+          session.activeAcceptedTurn = {
+            kind: "direct",
+            conversationId: `direct:${session.id}`,
+            channel: "",
+            threadId: "",
+            sourceMessageId,
+            summary,
+            startedAt: new Date().toISOString(),
+          };
+        }
+        const resolvedEarlier = this.resolveDirectInterruptedTurnsForSession(session.id);
+        this.saveState();
+        if (resolvedEarlier) this.broadcastSnapshot();
+      },
+      settle: (res) => {
+        if (!wrote) return;
+        const failedBeforeWrite =
+          !res ||
+          res.rejected === true ||
+          ((res.dispatchOutcome === "pre_prompt_failed" || res.accepted === false) &&
+            !res.queued &&
+            !res.steered);
+        if (failedBeforeWrite && session.activeAcceptedTurn?.sourceMessageId === sourceMessageId) {
+          session.activeAcceptedTurn = undefined;
+          this.saveState();
+        }
+      },
+    };
+  }
+
   private recordInterruptedTurnIfNeeded(
     session: AgentSession,
-    opts?: { uncertainDispatch?: boolean },
+    opts?: { uncertainDispatch?: boolean; daemonInterrupted?: boolean; manualInspectOnly?: boolean },
   ): InterruptedTurnRecord | null {
     const activeTurn = session.activeAcceptedTurn;
     if (!activeTurn) return null;
     session.activeAcceptedTurn = undefined;
     if (activeTurn.replied) return null;
+    const isDirect = activeTurn.kind === "direct";
+    const remoteHost = this.isSessionHostLocal(session) ? undefined : session.host;
     const existing = (this.state.interruptedTurns ?? []).find(
       (r) =>
         !r.resolvedAt &&
@@ -5139,6 +5219,15 @@ export class Hq2Daemon {
     );
     if (existing) {
       if (opts?.uncertainDispatch) existing.uncertainDispatch = true;
+      if (opts?.daemonInterrupted) {
+        existing.daemonInterrupted = true;
+        // A recovery turn that hq2d itself cut short (second restart): keep the ONE Activity item
+        // and its claim, and never re-send another recovery prompt automatically.
+        if (activeTurn.recoveryRecordId === existing.id && existing.claimedBySessionId) {
+          existing.recoveryUncertain = true;
+        }
+      }
+      if (opts?.manualInspectOnly || isDirect) existing.manualInspectOnly = true;
       return existing;
     }
 
@@ -5180,6 +5269,7 @@ export class Hq2Daemon {
 
     const record: InterruptedTurnRecord = {
       id: randomUUID(),
+      ...(isDirect ? { kind: "direct" as const } : {}),
       conversationId: activeTurn.conversationId,
       channel: activeTurn.channel,
       threadId: activeTurn.threadId,
@@ -5191,6 +5281,9 @@ export class Hq2Daemon {
       ...(opts?.uncertainDispatch ? { uncertainDispatch: true } : {}),
       ...(toolCallCount !== undefined ? { toolCallCount } : {}),
       ...(lastOutputAt ? { lastOutputAt } : {}),
+      ...(opts?.daemonInterrupted ? { daemonInterrupted: true } : {}),
+      ...(opts?.manualInspectOnly || isDirect ? { manualInspectOnly: true } : {}),
+      ...(remoteHost ? { remoteHost } : {}),
     };
     const list = (this.state.interruptedTurns ??= []);
     list.push(record);
@@ -5206,6 +5299,124 @@ export class Hq2Daemon {
     this.state.interruptedTurns = [...unresolved, ...resolved];
   }
 
+  /** True when `session` runs on this host (not on a remote SSH host). */
+  private isSessionHostLocal(session: Pick<AgentSession, "host">): boolean {
+    return !session.host || session.host === "local" || session.host === this.hostAlias;
+  }
+
+  /**
+   * Batch H N1b: confirmed-completion evidence for an accepted turn that survived a daemon stop.
+   * `replied` is set durably by `markThreadReplyPosted`; for local workspace threads the reply may
+   * have reached `workspace.json` just before hq2d died without `state.json` catching up, so the
+   * local thread is checked for a reply authored by the session at/after the turn started.
+   */
+  private hasConfirmedReplyForAcceptedTurn(session: AgentSession, turn: ActiveAcceptedTurn): boolean {
+    if (turn.replied) return true;
+    if (turn.kind === "direct" || !turn.threadId) return false;
+    const found = this.workspaceStore.findLocalThread(turn.threadId);
+    if (!found) return false;
+    const startedMs = Date.parse(turn.startedAt);
+    const profile = session.boardProfile?.toLowerCase();
+    return found.thread.replies.some((m) => {
+      const local = m as { sessionId?: string };
+      const byThisSession =
+        local.sessionId === session.id ||
+        (Boolean(profile) && m.by?.profile?.toLowerCase() === profile);
+      if (!byThisSession) return false;
+      const createdMs = Date.parse(m.createdAt);
+      return !Number.isFinite(startedMs) || !Number.isFinite(createdMs) || createdMs >= startedMs;
+    });
+  }
+
+  /**
+   * Batch H N1b: settles an accepted turn whose runner is known to be gone (local protocol child
+   * died with hq2d, or a local tmux pane vanished). Confirmed completion clears it with zero
+   * Activity items; otherwise it becomes ONE `interrupted_turn` record (never replayed).
+   * Returns true when state changed.
+   */
+  private settleOrphanedAcceptedTurnOnBoot(session: AgentSession): boolean {
+    const turn = session.activeAcceptedTurn;
+    if (!turn) return false;
+    if (this.hasConfirmedReplyForAcceptedTurn(session, turn)) {
+      session.activeAcceptedTurn = undefined;
+      return true;
+    }
+    this.recordInterruptedTurnIfNeeded(session, { daemonInterrupted: true });
+    return true;
+  }
+
+  /**
+   * Batch H N1b: a direct (operator) turn's interrupted record stays visible until the operator
+   * starts/completes a follow-up turn on that session or resolves it explicitly.
+   */
+  private resolveDirectInterruptedTurnsForSession(sessionId: string): boolean {
+    let changed = false;
+    const now = new Date().toISOString();
+    for (const rec of this.state.interruptedTurns ?? []) {
+      if (!rec.resolvedAt && rec.kind === "direct" && rec.originalSessionId === sessionId) {
+        rec.resolvedAt = now;
+        changed = true;
+      }
+    }
+    if (changed) this.pruneInterruptedTurns();
+    return changed;
+  }
+
+  /** Operator dismissal of an `interrupted_turn` Activity item (Batch H N1b). */
+  resolveInterruptedTurn(recordId: string): { resolved: boolean } {
+    const rec = (this.state.interruptedTurns ?? []).find((r) => r.id === recordId && !r.resolvedAt);
+    if (!rec) return { resolved: false };
+    rec.resolvedAt = new Date().toISOString();
+    rec.recoveryUncertain = undefined;
+    this.pruneInterruptedTurns();
+    this.saveState();
+    this.broadcastSnapshot();
+    return { resolved: true };
+  }
+
+  /**
+   * Batch H N1b (Astra #231): when a remote host's snapshot arrives (e.g. after the local daemon
+   * restarted and reconnected), settle accepted turns this daemon tracks for that host's sessions.
+   * A reply observed => clear with zero Activity items and zero recovery prompts. A crashed/missing
+   * remote session, or a finished one with no reply observed, => ONE inspect-only item; the work
+   * is never offered to a covering teammate (a missing Board reply alone is not evidence).
+   */
+  private reconcileRemoteAcceptedTurns(alias: string, snap: DaemonSnapshot): void {
+    let changed = false;
+    for (const session of this.state.sessions) {
+      if (this.isSessionHostLocal(session) || session.host !== alias) continue;
+      const turn = session.activeAcceptedTurn;
+      if (!turn) continue;
+      if (turn.replied) {
+        session.activeAcceptedTurn = undefined;
+        changed = true;
+        continue;
+      }
+      const remote = (snap.sessions ?? []).find((s) => s.id === session.id);
+      const remoteStatus = remote?.status as string | undefined;
+      if (
+        remote &&
+        (remoteStatus === "working" ||
+          remoteStatus === "waiting_for_input" ||
+          remoteStatus === "needs_permission" ||
+          remoteStatus === "quota_limited")
+      ) {
+        continue; // still running remotely; keep waiting
+      }
+      if (remote?.activeAcceptedTurn?.sourceMessageId === turn.sourceMessageId && remote.activeAcceptedTurn.replied) {
+        session.activeAcceptedTurn = undefined;
+        changed = true;
+        continue;
+      }
+      this.recordInterruptedTurnIfNeeded(session, { daemonInterrupted: true, manualInspectOnly: true });
+      changed = true;
+    }
+    if (changed) {
+      this.saveState();
+      this.broadcastSnapshot();
+    }
+  }
+
   private markThreadReplyPosted(threadId: string, authorSessionId?: string): void {
     const cleanTid = threadId.trim();
     if (!cleanTid) return;
@@ -5213,7 +5424,13 @@ export class Hq2Daemon {
     if (authorSessionId) {
       const session = this.state.sessions.find((s) => s.id === authorSessionId);
       if (session?.activeAcceptedTurn?.threadId === cleanTid) {
-        session.activeAcceptedTurn.replied = true;
+        if (!this.isSessionHostLocal(session)) {
+          // Remote turn (Astra #231): the observed reply is the confirmed completion; nothing
+          // local will ever emit a completion status for it.
+          session.activeAcceptedTurn = undefined;
+        } else {
+          session.activeAcceptedTurn.replied = true;
+        }
         dirty = true;
       }
     }
@@ -5247,9 +5464,13 @@ export class Hq2Daemon {
       ? isSameOwner
         ? `You (${record.originalSessionName}) may have received message ${record.sourceMessageId} in thread ${record.threadId} (${ch}) before losing confirmation and crashing mid-turn.`
         : `Teammate ${record.originalSessionName} may have received message ${record.sourceMessageId} in thread ${record.threadId} (${ch}) before losing confirmation and crashing mid-turn.`
-      : isSameOwner
-        ? `You (${record.originalSessionName}) previously accepted message ${record.sourceMessageId} in thread ${record.threadId} (${ch}) and crashed mid-turn before posting a reply.`
-        : `Teammate ${record.originalSessionName} previously accepted message ${record.sourceMessageId} in thread ${record.threadId} (${ch}) and crashed mid-turn before posting a reply.`;
+      : record.daemonInterrupted
+        ? isSameOwner
+          ? `You (${record.originalSessionName}) previously accepted message ${record.sourceMessageId} in thread ${record.threadId} (${ch}); hq2d stopped mid-turn (restart or crash) before you posted a reply.`
+          : `Teammate ${record.originalSessionName} previously accepted message ${record.sourceMessageId} in thread ${record.threadId} (${ch}); hq2d stopped mid-turn (restart or crash) before a reply was posted.`
+        : isSameOwner
+          ? `You (${record.originalSessionName}) previously accepted message ${record.sourceMessageId} in thread ${record.threadId} (${ch}) and crashed mid-turn before posting a reply.`
+          : `Teammate ${record.originalSessionName} previously accepted message ${record.sourceMessageId} in thread ${record.threadId} (${ch}) and crashed mid-turn before posting a reply.`;
     const progressLine =
       record.toolCallCount !== undefined && record.toolCallCount > 0
         ? record.lastOutputAt
@@ -5400,6 +5621,11 @@ export class Hq2Daemon {
     if (this.isSessionEligibleForInterruptedRecovery(orig)) {
       return orig;
     }
+    // Batch H N1b: a turn cut short by hq2d itself stays with its original owner while that owner
+    // exists — never hand it to a covering teammate just because the owner is momentarily busy.
+    if (record.daemonInterrupted && orig) {
+      return undefined;
+    }
     const convId = record.conversationId;
     if (convId.startsWith("team:") || convId.startsWith("group:")) {
       const details = this.resolvePointPersonForConversation(convId);
@@ -5424,6 +5650,9 @@ export class Hq2Daemon {
 
     for (const record of unresolvedSnapshot) {
       if (record.resolvedAt) continue;
+      // Inspect-only records (direct operator turns, remote turns with unknown outcome) are never
+      // dispatched automatically; the single Activity item waits for the operator (Batch H N1b).
+      if (record.manualInspectOnly) continue;
       if (this.inFlightInterruptedTurnIds.has(record.id)) continue;
       if (
         this.inFlightPromptDispatchKeys.has(
@@ -12637,6 +12866,11 @@ export class Hq2Daemon {
       textOnly?: boolean;
       delivery?: "steer" | "queue";
       source?: import("../shared/protocol.js").UserMessageSource;
+      /**
+       * Internal: marks an operator send (`hq2 send` without a sender session) as a durable direct
+       * turn with this summary. Human composer sends (`source.kind === "human"`) are marked too.
+       */
+      directTurnSummary?: string;
     },
   ): Promise<import("../shared/protocol.js").SendInputResult> {
     const resolved = this.findSession(sessionIdOrName);
@@ -12665,6 +12899,8 @@ export class Hq2Daemon {
     }
     if (resolved.remoteHost) {
       const proxy = this.requireRemoteProxy(resolved.remoteHost);
+      // The remote daemon owns the turn (and its durable `activeAcceptedTurn`), so options —
+      // including `directTurnSummary` — are forwarded as-is.
       const remoteRes = await proxy.call<
         Partial<import("../shared/protocol.js").SendInputResult> | undefined
       >("session.sendInput", {
@@ -12767,12 +13003,18 @@ export class Hq2Daemon {
         });
         this.registerDirectMessageAnalytics(directAnalyticsId, session);
       };
+      // Batch H N1b: an operator direct send that starts a turn is persisted as
+      // `activeAcceptedTurn` (kind "direct") so a daemon restart/crash leaves ONE inspect-only
+      // Activity item instead of silently losing it.
+      const directTurn = this.prepareDirectAcceptedTurn(session, input, options);
       if (session.runtimeMode === "protocol" && this.supportsProtocol(session.harness)) {
         const res = await this.protocolManager.sendMessage(session, input, {
           source: options?.source,
           steerIfBusy,
           analyticsId: directAnalyticsId,
+          ...(directTurn ? { onBeforePromptWrite: directTurn.onBeforePromptWrite } : {}),
         });
+        directTurn?.settle(res);
         if (!res?.rejected) {
           recordHumanDirectSend(res?.steered ? "steered" : res?.queued ? "queued" : "immediate");
         }
@@ -12823,7 +13065,9 @@ export class Hq2Daemon {
             source: options?.source,
             steerIfBusy,
             analyticsId: directAnalyticsId,
+            ...(directTurn ? { onBeforePromptWrite: directTurn.onBeforePromptWrite } : {}),
           });
+          directTurn?.settle(res);
           recordHumanDirectSend(res?.steered ? "steered" : res?.queued ? "queued" : "immediate");
           return {
             delivered: !res?.queued,
@@ -12839,6 +13083,10 @@ export class Hq2Daemon {
       await this.tmux.sendKey(session.tmuxSession, input);
     } else {
       await this.tmux.sendText(session.tmuxSession, input, options?.enter ?? true);
+      if (!isPermissionKey && input.trim().length > 0) {
+        const tmuxDirectTurn = this.prepareDirectAcceptedTurn(session, input, options);
+        tmuxDirectTurn?.onBeforePromptWrite();
+      }
       if (!isPermissionKey && input.trim().length > 0 && options?.source?.kind === "human" && this.isAnalyticsEnabled()) {
         const interactiveAnalyticsId = randomUUID();
         this.trackAnalytics({
@@ -14196,6 +14444,8 @@ export class Hq2Daemon {
         await this.tmux.sendText(session.tmuxSession, promptText, true);
         if (acceptedTurnMeta) {
           session.activeAcceptedTurn = acceptedTurnMeta;
+          // Batch H N1b: persist acceptance immediately so a daemon crash cannot lose it.
+          this.saveState();
         }
       } catch (err) {
         if (tmuxWriteStarted) {
@@ -16044,7 +16294,12 @@ export class Hq2Daemon {
       await proxy.call("session.sendInput", {
         target: recipient.id,
         input: formattedPrompt,
-        options: { literal: true, enter: true },
+        options: {
+          literal: true,
+          enter: true,
+          // Operator sends become a durable direct turn on the remote daemon (Batch H N1b).
+          ...(!sender ? { directTurnSummary: text } : {}),
+        },
       });
       return {
         delivered: true,
@@ -16116,6 +16371,8 @@ export class Hq2Daemon {
         kind: "peer",
         label: sender ? sender.name : "peer",
       },
+      // Operator `hq2 send` (no sender session) is a durable direct turn (Batch H N1b).
+      ...(!sender ? { directTurnSummary: text } : {}),
     });
 
     if (quotaPaused) {
@@ -18462,6 +18719,27 @@ export class Hq2Daemon {
 
       const live = liveByName.get(session.tmuxSession);
 
+      // Batch H N1b: settle accepted turns whose runner could not survive the daemon stop.
+      // - Local protocol sessions: the child runner died with hq2d.
+      // - Local tmux sessions: `tmux -L hq2` survives a daemon restart; only a vanished/dead pane
+      //   means the turn was lost.
+      // - Remote SSH sessions: the remote daemon keeps running the turn; leave it intact until the
+      //   host reconnects (`reconcileRemoteAcceptedTurns`).
+      if (options.isBoot && session.activeAcceptedTurn && this.isSessionHostLocal(session)) {
+        if (session.runtimeMode === "protocol") {
+          const bootClaudeMeta =
+            session.harness === "claude" && claudeLive && session.harnessSessionId
+              ? claudeLive.bySessionId.get(session.harnessSessionId)
+              : undefined;
+          const bootClaudeBusy =
+            bootClaudeMeta?.status === "busy" || bootClaudeMeta?.status === "working";
+          if (!this.protocolManager.isBusy(session.id) && !bootClaudeBusy) {
+            if (this.settleOrphanedAcceptedTurnOnBoot(session)) anyChanged = true;
+          }
+        } else if (!live || live.paneDead) {
+          if (this.settleOrphanedAcceptedTurnOnBoot(session)) anyChanged = true;
+        }
+      }
       // Protocol-mode sessions do not require a live tmux pane — reconcile strictly against
       // live ProtocolSessionManager state + Claude's authoritative live session file.
       if (session.runtimeMode === "protocol") {
@@ -19828,6 +20106,8 @@ export class Hq2Daemon {
         await this.tmux.sendText(session.tmuxSession, promptText, true);
         if (flushAcceptedTurnMeta) {
           session.activeAcceptedTurn = flushAcceptedTurnMeta;
+          // Batch H N1b: persist acceptance immediately so a daemon crash cannot lose it.
+          this.saveState();
         }
       } catch (err) {
         if (tmuxWriteStarted) {
@@ -20832,6 +21112,7 @@ export class Hq2Daemon {
                 textOnly?: boolean;
                 delivery?: "steer" | "queue";
                 source?: import("../shared/protocol.js").UserMessageSource;
+                directTurnSummary?: string;
               }
             | undefined,
         );
@@ -20839,6 +21120,8 @@ export class Hq2Daemon {
       }
       case "session.interrupt":
         return this.interruptSession(String(p.target));
+      case "session.resolveInterruptedTurn":
+        return this.resolveInterruptedTurn(String(p.id ?? ""));
       case "session.steer":
         return this.steerSession(String(p.target), String(p.input ?? ""));
       case "session.respondInteraction":
@@ -21975,6 +22258,7 @@ export class Hq2Daemon {
    */
   private applyRemoteSnapshot(alias: string, snap: DaemonSnapshot): void {
     this.remoteSnapshots.set(alias, snap);
+    this.reconcileRemoteAcceptedTurns(alias, snap);
     const prev =
       this.remoteKnownInteractions.get(alias) ??
       new Map<string, { sessionId: string; interactionId: string }>();
