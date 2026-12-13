@@ -2916,5 +2916,189 @@ describe("A32 Part 1 — Helpers as a team resource (Acceptance Tests 1–6)", (
       }
       expect(issueNoteReplies.at(-1)!.text).toContain(longIssueNote.split("\n").at(-1)!);
     });
+
+    it("A108@1: multi-part helper and issue delivery only marks posted once all parts land, and reconciles missing parts in order without duplicates", async () => {
+      const { chunkBoardMessage } = await import("../src/daemon/board-message-chunking.js");
+      const report = `${"A".repeat(11_000)}FINAL FINDING`;
+      const parts = chunkBoardMessage(report);
+      expect(parts.length).toBe(2);
+
+      for (const destination of ["helper", "issue"] as const) {
+        for (const mode of ["healthy", "null", "throw", "restart-after-first"] as const) {
+          const daemon = Object.create(Hq2Daemon.prototype) as unknown as {
+            inFlightWorkDeliveryLegs: Set<string>;
+            broadcast: () => void;
+            saveState: () => void;
+            log: () => void;
+            boardRouter: {
+              getResolvedTarget: () => { configured: boolean };
+              readThread: () => Promise<{ replies: typeof replies; authoritative: boolean }>;
+              replyToThread: (p: {
+                text: string;
+                labels?: Record<string, string>;
+                idempotencyKey?: string;
+              }) => Promise<(typeof replies)[number] | null>;
+            };
+            workBoardDeliveryKey: (
+              workId: string,
+              passSeq: number,
+              dest: "helper" | "issue",
+            ) => string;
+            deliverDaemonWorkBoardLeg: (
+              ws: unknown,
+              pass: Record<string, unknown>,
+              dest: "helper" | "issue",
+              threadId: string,
+              text: string,
+            ) => Promise<boolean>;
+          };
+          const session = {
+            id: "example-helper",
+            work: { workId: "w-example", helperThreadId: "board-example" },
+          };
+          const pass: Record<string, unknown> = { passSeq: 1 };
+          const deliveryKey = daemon.workBoardDeliveryKey(session.work.workId, 1, destination);
+          const completionField = destination === "helper" ? "resultPostedAt" : "issueNotePostedAt";
+          const attemptedField =
+            destination === "helper" ? "resultPostAttemptedAt" : "issueNoteAttemptedAt";
+          const replies: Array<{
+            id: string;
+            text: string;
+            labels?: Record<string, string>;
+            by: { profile: string };
+            channel: string;
+          }> = [];
+          const byKey = new Map<string, (typeof replies)[number]>();
+          let attempts = 0;
+
+          const accept = (
+            text: string,
+            labels?: Record<string, string>,
+            key?: string,
+          ) => {
+            if (key && byKey.has(key)) return byKey.get(key)!;
+            const msg = {
+              id: `msg-${replies.length + 1}`,
+              text,
+              labels,
+              by: { profile: "hq2" },
+              channel: "team-helpers",
+            };
+            replies.push(msg);
+            if (key) byKey.set(key, msg);
+            return msg;
+          };
+
+          Object.assign(daemon, {
+            inFlightWorkDeliveryLegs: new Set<string>(),
+            broadcast() {},
+            saveState() {},
+            log() {},
+            boardRouter: {
+              getResolvedTarget: () => ({ configured: true }),
+              readThread: async () => ({ replies, authoritative: true }),
+              replyToThread: async ({
+                text,
+                labels,
+                idempotencyKey,
+              }: {
+                text: string;
+                labels?: Record<string, string>;
+                idempotencyKey?: string;
+              }) => {
+                attempts += 1;
+                if (attempts === 2 && mode === "null") return null;
+                if (attempts === 2 && mode === "throw") {
+                  throw new Error("simulated service outage");
+                }
+                return accept(text, labels, idempotencyKey);
+              },
+            },
+          });
+
+          if (mode === "restart-after-first") {
+            accept(parts[0]!, { work_delivery: deliveryKey }, deliveryKey);
+            pass[attemptedField] = new Date().toISOString();
+          }
+
+          await daemon.deliverDaemonWorkBoardLeg(session, pass, destination, "board-example", report);
+          if (mode === "null" || mode === "throw") {
+            expect(pass[completionField]).toBeUndefined();
+            expect(replies).toHaveLength(1);
+          }
+
+          await daemon.deliverDaemonWorkBoardLeg(session, pass, destination, "board-example", report);
+          expect(pass[completionField]).toBeTruthy();
+          expect(replies).toHaveLength(parts.length);
+          expect(replies.map((r) => r.text)).toEqual(parts);
+          expect(replies[0]!.labels?.work_delivery).toBe(deliveryKey);
+          expect(replies[1]!.labels?.work_delivery).toBe(`${deliveryKey}:part2`);
+        }
+      }
+
+      // 3-part report: failure on part 2 stops immediately so part 3 is never posted before part 2
+      const report3 = `${"B".repeat(20_500)}TAIL-3`;
+      const parts3 = chunkBoardMessage(report3);
+      expect(parts3.length).toBeGreaterThanOrEqual(3);
+      const daemon3 = Object.create(Hq2Daemon.prototype) as unknown as {
+        inFlightWorkDeliveryLegs: Set<string>;
+        broadcast: () => void;
+        saveState: () => void;
+        log: () => void;
+        boardRouter: unknown;
+        deliverDaemonWorkBoardLeg: (
+          ws: unknown,
+          pass: Record<string, unknown>,
+          dest: "helper" | "issue",
+          threadId: string,
+          text: string,
+        ) => Promise<boolean>;
+      };
+      const replies3: Array<{
+        id: string;
+        text: string;
+        labels?: Record<string, string>;
+        by: { profile: string };
+        channel: string;
+      }> = [];
+      let attempts3 = 0;
+      Object.assign(daemon3, {
+        inFlightWorkDeliveryLegs: new Set<string>(),
+        broadcast() {},
+        saveState() {},
+        log() {},
+        boardRouter: {
+          getResolvedTarget: () => ({ configured: true }),
+          readThread: async () => ({ replies: replies3, authoritative: true }),
+          replyToThread: async ({
+            text,
+            labels,
+          }: {
+            text: string;
+            labels?: Record<string, string>;
+          }) => {
+            attempts3 += 1;
+            if (attempts3 === 2) return null;
+            const msg = {
+              id: `msg3-${replies3.length + 1}`,
+              text,
+              labels,
+              by: { profile: "hq2" },
+              channel: "team-helpers",
+            };
+            replies3.push(msg);
+            return msg;
+          },
+        },
+      });
+      const pass3: Record<string, unknown> = { passSeq: 1 };
+      const sess3 = { id: "h3", work: { workId: "w3", helperThreadId: "board-3" } };
+      await daemon3.deliverDaemonWorkBoardLeg(sess3, pass3, "helper", "board-3", report3);
+      expect(pass3.resultPostedAt).toBeUndefined();
+      expect(replies3).toHaveLength(1);
+      await daemon3.deliverDaemonWorkBoardLeg(sess3, pass3, "helper", "board-3", report3);
+      expect(pass3.resultPostedAt).toBeTruthy();
+      expect(replies3.map((r) => r.text)).toEqual(parts3);
+    });
   });
 });

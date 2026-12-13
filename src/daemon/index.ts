@@ -10897,6 +10897,23 @@ export class Hq2Daemon {
     return { helperChannel, helperThreadId };
   }
 
+  private partDeliveryKey(baseKey: string | undefined, partIndex: number): string | undefined {
+    if (!baseKey) return undefined;
+    return partIndex === 0 ? baseKey : `${baseKey}:part${partIndex + 1}`;
+  }
+
+  private partDeliveryLabels(
+    baseLabels: Record<string, string> | undefined,
+    partIndex: number,
+  ): Record<string, string> | undefined {
+    if (!baseLabels) return undefined;
+    if (partIndex === 0 || !baseLabels.work_delivery) return baseLabels;
+    return {
+      ...baseLabels,
+      work_delivery: `${baseLabels.work_delivery}:part${partIndex + 1}`,
+    };
+  }
+
   private async postHelperThreadReply(
     workSession: AgentSession,
     text: string,
@@ -10906,6 +10923,7 @@ export class Hq2Daemon {
       sessionId?: string;
       idempotencyKey?: string;
       labels?: Record<string, string>;
+      skipPartIndices?: ReadonlySet<number>;
     },
   ): Promise<BoardMessage | null> {
     const helperThreadId = workSession.work?.helperThreadId;
@@ -10930,68 +10948,51 @@ export class Hq2Daemon {
     if (!this.boardRouter.getResolvedTarget().configured) return null;
 
     const chunks = chunkBoardMessage(text);
-    let firstMsg: BoardMessage | null = null;
-    try {
-      firstMsg = await this.boardRouter.replyToThread({
-        threadId: helperThreadId,
-        text: chunks[0]!,
-        asProfile,
-        idempotencyKey: options?.idempotencyKey,
-        labels: options?.labels,
-      });
-      if (firstMsg) {
-        this.broadcast({
-          type: "board.activity",
-          channel: firstMsg.channel || workSession.work?.helperChannel || "",
-          threadId: helperThreadId,
-        });
-      }
-    } catch (err) {
-      this.log(
-        "warn",
-        `Failed to post reply to helper thread ${helperThreadId}: ${err instanceof Error ? err.message : String(err)}`,
-      );
-      return null;
-    }
-
-    if (!firstMsg || chunks.length <= 1) {
-      return firstMsg;
-    }
-
+    let firstReceipt: BoardMessage | null = null;
     let recordedAny = false;
-    if (workSession.work && firstMsg.id) {
-      this.recordAcceptedBoardMessageId(workSession.work, firstMsg.id);
-      recordedAny = true;
-    }
+    let allDelivered = true;
 
-    for (let i = 1; i < chunks.length; i++) {
+    for (let i = 0; i < chunks.length; i++) {
+      if (options?.skipPartIndices?.has(i)) continue;
       const partNum = i + 1;
+      const partProfile = i === 0 ? asProfile : "hq2";
       try {
         const reply = await this.boardRouter.replyToThread({
           threadId: helperThreadId,
           text: chunks[i]!,
-          asProfile: "hq2",
-          idempotencyKey: options?.idempotencyKey
-            ? `${options.idempotencyKey}:part${partNum}`
-            : undefined,
-          labels: options?.labels,
+          asProfile: partProfile,
+          idempotencyKey: this.partDeliveryKey(options?.idempotencyKey, i),
+          labels: this.partDeliveryLabels(options?.labels, i),
         });
-        if (reply) {
-          this.broadcast({
-            type: "board.activity",
-            channel: reply.channel || workSession.work?.helperChannel || "",
-            threadId: helperThreadId,
-          });
-          if (workSession.work && reply.id) {
-            this.recordAcceptedBoardMessageId(workSession.work, reply.id);
-            recordedAny = true;
+        if (!reply) {
+          allDelivered = false;
+          if (chunks.length > 1) {
+            this.log(
+              "warn",
+              `Failed to post reply chunk ${partNum}/${chunks.length} to helper thread ${helperThreadId}: empty Board response`,
+            );
           }
+          break;
+        }
+        if (!firstReceipt) firstReceipt = reply;
+        this.broadcast({
+          type: "board.activity",
+          channel: reply.channel || workSession.work?.helperChannel || "",
+          threadId: helperThreadId,
+        });
+        if (chunks.length > 1 && workSession.work && reply.id) {
+          this.recordAcceptedBoardMessageId(workSession.work, reply.id);
+          recordedAny = true;
         }
       } catch (err) {
+        allDelivered = false;
         this.log(
           "warn",
-          `Failed to post reply chunk ${partNum}/${chunks.length} to helper thread ${helperThreadId}: ${err instanceof Error ? err.message : String(err)}`,
+          chunks.length > 1
+            ? `Failed to post reply chunk ${partNum}/${chunks.length} to helper thread ${helperThreadId}: ${err instanceof Error ? err.message : String(err)}`
+            : `Failed to post reply to helper thread ${helperThreadId}: ${err instanceof Error ? err.message : String(err)}`,
         );
+        break;
       }
     }
 
@@ -10999,7 +11000,7 @@ export class Hq2Daemon {
       this.saveState();
     }
 
-    return firstMsg;
+    return allDelivered ? firstReceipt : null;
   }
 
   private async postIssueThreadNote(
@@ -11008,6 +11009,7 @@ export class Hq2Daemon {
     options?: {
       idempotencyKey?: string;
       labels?: Record<string, string>;
+      skipPartIndices?: ReadonlySet<number>;
     },
   ): Promise<BoardMessage | null> {
     if (!issueThreadId) return null;
@@ -11029,54 +11031,45 @@ export class Hq2Daemon {
     if (!this.boardRouter.getResolvedTarget().configured) return null;
 
     const chunks = chunkBoardMessage(text);
-    let firstMsg: BoardMessage | null = null;
-    try {
-      firstMsg = await this.boardRouter.replyToThread({
-        threadId: issueThreadId,
-        text: chunks[0]!,
-        asProfile: "hq2",
-        idempotencyKey: options?.idempotencyKey,
-        labels: options?.labels,
-      });
-      if (firstMsg) {
-        this.broadcast({ type: "board.activity", channel: firstMsg.channel, threadId: issueThreadId });
-      }
-    } catch (err) {
-      this.log(
-        "warn",
-        `Failed to post helper note to issue thread ${issueThreadId}: ${err instanceof Error ? err.message : String(err)}`,
-      );
-      return null;
-    }
+    let firstReceipt: BoardMessage | null = null;
+    let allDelivered = true;
 
-    if (!firstMsg || chunks.length <= 1) {
-      return firstMsg;
-    }
-
-    for (let i = 1; i < chunks.length; i++) {
+    for (let i = 0; i < chunks.length; i++) {
+      if (options?.skipPartIndices?.has(i)) continue;
       const partNum = i + 1;
       try {
         const reply = await this.boardRouter.replyToThread({
           threadId: issueThreadId,
           text: chunks[i]!,
           asProfile: "hq2",
-          idempotencyKey: options?.idempotencyKey
-            ? `${options.idempotencyKey}:part${partNum}`
-            : undefined,
-          labels: options?.labels,
+          idempotencyKey: this.partDeliveryKey(options?.idempotencyKey, i),
+          labels: this.partDeliveryLabels(options?.labels, i),
         });
-        if (reply) {
-          this.broadcast({ type: "board.activity", channel: reply.channel, threadId: issueThreadId });
+        if (!reply) {
+          allDelivered = false;
+          if (chunks.length > 1) {
+            this.log(
+              "warn",
+              `Failed to post helper note chunk ${partNum}/${chunks.length} to issue thread ${issueThreadId}: empty Board response`,
+            );
+          }
+          break;
         }
+        if (!firstReceipt) firstReceipt = reply;
+        this.broadcast({ type: "board.activity", channel: reply.channel, threadId: issueThreadId });
       } catch (err) {
+        allDelivered = false;
         this.log(
           "warn",
-          `Failed to post helper note chunk ${partNum}/${chunks.length} to issue thread ${issueThreadId}: ${err instanceof Error ? err.message : String(err)}`,
+          chunks.length > 1
+            ? `Failed to post helper note chunk ${partNum}/${chunks.length} to issue thread ${issueThreadId}: ${err instanceof Error ? err.message : String(err)}`
+            : `Failed to post helper note to issue thread ${issueThreadId}: ${err instanceof Error ? err.message : String(err)}`,
         );
+        break;
       }
     }
 
-    return firstMsg;
+    return allDelivered ? firstReceipt : null;
   }
 
   private workBoardDeliveryKey(
@@ -11091,33 +11084,82 @@ export class Hq2Daemon {
     threadId: string,
     expectedText: string,
     deliveryKey: string,
-  ): Promise<"found" | "missing" | "uncertain"> {
+  ): Promise<
+    | { status: "found" }
+    | { status: "missing"; presentPartIndices: Set<number> }
+    | { status: "uncertain" }
+  > {
     const normalizedExpected = expectedText.trim();
-    const normalizedFirstChunk = chunkBoardMessage(expectedText)[0]?.trim();
-    const matches = (reply: BoardMessage): boolean => {
-      if (reply.by?.profile?.trim().toLowerCase() !== "hq2") return false;
-      if (reply.labels?.work_delivery === deliveryKey) return true;
-      const replyTrimmed = reply.text.trim();
-      return replyTrimmed === normalizedExpected || replyTrimmed === normalizedFirstChunk;
-    };
-
     if (threadId.startsWith("local_")) {
       const found = this.workspaceStore.findLocalThread(threadId);
-      if (!found) return "uncertain";
-      return found.thread.replies.some(matches) ? "found" : "missing";
+      if (!found) return { status: "uncertain" };
+      const matchesLocal = (reply: BoardMessage): boolean => {
+        if (reply.by?.profile?.trim().toLowerCase() !== "hq2") return false;
+        if (reply.labels?.work_delivery === deliveryKey) return true;
+        return reply.text.trim() === normalizedExpected;
+      };
+      return found.thread.replies.some(matchesLocal)
+        ? { status: "found" }
+        : { status: "missing", presentPartIndices: new Set<number>() };
     }
 
     if (!this.boardRouter.getResolvedTarget().configured) {
-      return "uncertain";
+      return { status: "uncertain" };
     }
 
+    let live: Awaited<ReturnType<BoardRouter["readThread"]>>;
     try {
-      const live = await this.boardRouter.readThread(threadId, { authoritative: true });
-      if (!live) return "uncertain";
-      return live.replies.some(matches) ? "found" : "missing";
+      live = await this.boardRouter.readThread(threadId, { authoritative: true });
     } catch {
-      return "uncertain";
+      return { status: "uncertain" };
     }
+    if (!live || live.authoritative === false) {
+      return { status: "uncertain" };
+    }
+
+    const chunks = chunkBoardMessage(expectedText);
+    const presentPartIndices = new Set<number>();
+    const matchesPart = (reply: BoardMessage, partIndex: number): boolean => {
+      if (reply.by?.profile?.trim().toLowerCase() !== "hq2") return false;
+      const expectedPartKey = this.partDeliveryKey(deliveryKey, partIndex);
+      const replyDeliveryLabel = reply.labels?.work_delivery;
+      if (replyDeliveryLabel) {
+        if (replyDeliveryLabel === expectedPartKey) return true;
+        if (partIndex === 0 && chunks.length > 1 && replyDeliveryLabel === `${deliveryKey}:part1`) {
+          return true;
+        }
+        // Backward compatibility: a pre-fix daemon may have posted part 2+ with the bare
+        // `deliveryKey` label; only match partIndex >= 1 when the exact chunk text also matches
+        // (never let part 1's shared label falsely satisfy part 2+).
+        if (
+          partIndex >= 1 &&
+          replyDeliveryLabel === deliveryKey &&
+          reply.text.trim() === chunks[partIndex]!.trim()
+        ) {
+          return true;
+        }
+        return false;
+      }
+      const replyTrimmed = reply.text.trim();
+      if (chunks.length === 1) {
+        return replyTrimmed === normalizedExpected;
+      }
+      return replyTrimmed === chunks[partIndex]!.trim();
+    };
+
+    for (let i = 0; i < chunks.length; i++) {
+      if (live.replies.some((reply) => matchesPart(reply, i))) {
+        presentPartIndices.add(i);
+      }
+    }
+
+    if (presentPartIndices.size === chunks.length) {
+      return { status: "found" };
+    }
+    if (live.hasMore || live.truncated) {
+      return { status: "uncertain" };
+    }
+    return { status: "missing", presentPartIndices };
   }
 
   private async deliverDaemonWorkBoardLeg(
@@ -11153,9 +11195,10 @@ export class Hq2Daemon {
         isHelper ? passRecord.resultPostAttemptedAt : passRecord.issueNoteAttemptedAt,
       );
 
+      let skipPartIndices: Set<number> | undefined;
       if (previouslyAttempted || options?.reconcileFirst || threadId.startsWith("local_")) {
-        const status = await this.reconcileDaemonThreadDelivery(threadId, text, deliveryKey);
-        if (status === "found") {
+        const reconciled = await this.reconcileDaemonThreadDelivery(threadId, text, deliveryKey);
+        if (reconciled.status === "found") {
           const nowIso = new Date().toISOString();
           if (isHelper) {
             passRecord.resultPostedAt = nowIso;
@@ -11165,8 +11208,11 @@ export class Hq2Daemon {
           this.saveState();
           return true;
         }
-        if (status === "uncertain") {
+        if (reconciled.status === "uncertain") {
           return false;
+        }
+        if (reconciled.presentPartIndices.size > 0) {
+          skipPartIndices = reconciled.presentPartIndices;
         }
       }
 
@@ -11181,6 +11227,7 @@ export class Hq2Daemon {
       const deliveryOpts = {
         idempotencyKey: deliveryKey,
         labels: { work_delivery: deliveryKey },
+        ...(skipPartIndices ? { skipPartIndices } : {}),
       };
       const posted = isHelper
         ? await this.postHelperThreadReply(ws, text, deliveryOpts)
