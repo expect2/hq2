@@ -1397,18 +1397,42 @@ export class ProtocolSessionManager {
    * to a non-protocol interactive tmux session once it becomes idle and detached).
    */
   takeQueuedPrompts(sessionId: string): QueuedPrompt[] {
+    const items = this.takeQueuedPromptsSilent(sessionId);
+    if (items.length > 0) {
+      this.hooks.onQueueChanged(sessionId, 0);
+    }
+    return items;
+  }
+
+  /**
+   * Removes and returns all queued prompts WITHOUT firing `onQueueChanged`, so callers can
+   * atomically persist queue removal and ownership transfer (`activeAcceptedTurn`) in one
+   * `saveState()` commit (A105@4).
+   */
+  takeQueuedPromptsSilent(sessionId: string): QueuedPrompt[] {
     const entry = this.entries.get(sessionId);
     if (!entry || entry.queue.length === 0) return [];
-    const items = entry.queue
+    return entry.queue
       .splice(0, entry.queue.length)
-      .map(({ text, source, queuedAt, directTurn }) => ({
+      .map(({ text, source, queuedAt, preserveAcrossRestart, directTurn }) => ({
         text,
         source,
         queuedAt,
+        ...(preserveAcrossRestart ? { preserveAcrossRestart: true } : {}),
         ...(directTurn ? { directTurn: { ...directTurn } } : {}),
       }));
-    this.hooks.onQueueChanged(sessionId, 0);
-    return items;
+  }
+
+  /**
+   * Restores a batch back to the front of a session's queue ahead of any newly arrived
+   * messages WITHOUT firing `onQueueChanged`, used to roll back a definite pre-write refusal
+   * atomically in a single `saveState()` commit (A105@4).
+   */
+  prependQueuedPromptsSilent(sessionId: string, items: QueuedPrompt[]): void {
+    if (items.length === 0) return;
+    const entry = this.entries.get(sessionId);
+    if (!entry) return;
+    entry.queue.unshift(...items.map((q) => ({ ...q })));
   }
 
   /**

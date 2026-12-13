@@ -19468,14 +19468,18 @@ export class Hq2Daemon {
     return renderedBatch;
   }
 
-  private persistProtocolQueue(sessionId: string): void {
-    // Restore writes every queue back once it has finished, not once per session.
-    if (this.restoringQueues) return;
+  private syncProtocolQueueInState(sessionId: string): void {
     const queue = this.protocolManager.getQueueSnapshot(sessionId);
     const queues = { ...(this.state.protocolQueues ?? {}) };
     if (queue.length > 0) queues[sessionId] = queue;
     else delete queues[sessionId];
     this.state.protocolQueues = Object.keys(queues).length > 0 ? queues : undefined;
+  }
+
+  private persistProtocolQueue(sessionId: string): void {
+    // Restore writes every queue back once it has finished, not once per session.
+    if (this.restoringQueues) return;
+    this.syncProtocolQueueInState(sessionId);
     this.saveState();
   }
 
@@ -19922,7 +19926,7 @@ export class Hq2Daemon {
             await this.protocolManager.drainQueue(session.id);
             return true;
           }
-          const queuedPrompts = this.protocolManager.takeQueuedPrompts(session.id);
+          const queuedPrompts = this.protocolManager.takeQueuedPromptsSilent(session.id);
           if (queuedPrompts.length > 0) {
             const combined = queuedPrompts.map((q) => q.text).join("\n\n");
             const directPrompts = queuedPrompts.filter(
@@ -19955,16 +19959,49 @@ export class Hq2Daemon {
                   summary,
                   startedAt: new Date().toISOString(),
                 };
-                this.saveState();
                 recordedDirectTurn = true;
               }
             }
+            // A105@4: atomically persist queue removal AND ownership transfer (`activeAcceptedTurn`)
+            // in ONE `saveState()` commit before writing any bytes to tmux so a crash at the first
+            // on-disk checkpoint never drops the batch.
+            session.queuedMessagesCount = this.protocolManager.getQueuedCount(session.id);
+            this.syncProtocolQueueInState(session.id);
+            this.saveState();
             try {
               await this.tmux.sendText(session.tmuxSession, combined, true);
             } catch (err) {
-              if (recordedDirectTurn) {
-                session.activeAcceptedTurn = prevActiveTurn;
+              const stage =
+                err && typeof err === "object"
+                  ? (err as { tmuxSendStage?: string }).tmuxSendStage
+                  : undefined;
+              const errMsg = err instanceof Error ? err.message : String(err);
+              const isDefinitePreWrite =
+                stage === "literal" &&
+                /can't find (pane|session|window)|no server running|session not found|no such|ENOENT|refused/i.test(
+                  errMsg,
+                );
+              if (isDefinitePreWrite) {
+                // Definite pre-write refusal (zero bytes reached pane): atomically restore the
+                // batch ahead of any new arrivals and clear the tentative active turn so retry works.
+                this.protocolManager.prependQueuedPromptsSilent(session.id, queuedPrompts);
+                session.queuedMessagesCount = this.protocolManager.getQueuedCount(session.id);
+                this.syncProtocolQueueInState(session.id);
+                if (recordedDirectTurn) {
+                  session.activeAcceptedTurn = prevActiveTurn;
+                }
                 this.saveState();
+                this.broadcast({ type: "session.updated", session });
+              } else if (recordedDirectTurn) {
+                // Ambiguous submission (e.g. text reached pane and Enter ack was lost): keep the
+                // queue emptied (zero automatic replays) and surface ONE inspectable record.
+                this.recordInterruptedTurnIfNeeded(session, {
+                  uncertainDispatch: true,
+                  manualInspectOnly: true,
+                });
+                this.saveState();
+                this.broadcast({ type: "session.updated", session });
+                this.broadcastSnapshot();
               }
               throw err;
             }

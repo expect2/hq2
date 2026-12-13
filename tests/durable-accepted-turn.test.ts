@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BoardRouter } from "../src/daemon/board-router.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import type { SpawnProcessFn } from "../src/daemon/protocol/types.js";
-import type { TmuxController } from "../src/daemon/tmux.js";
+import { TmuxController } from "../src/daemon/tmux.js";
 import type {
   ActiveAcceptedTurn,
   AgentSession,
@@ -962,6 +962,122 @@ describe("Batch H N1b — durable accepted-turn recovery across daemon restart",
       await next.start({ listenSocket: false });
       const open = (next.getSnapshot().interruptedTurns ?? []).filter((r) => !r.resolvedAt);
       expect(open.map((r) => r.summary)).toEqual(["Summarize the April budget"]);
+    });
+
+    it("A105@4: interactive tmux handoff persists queue removal + ownership transfer atomically across success, first checkpoint, pre-write refusal, and ambiguous Enter", async () => {
+      for (const mode of ["success", "checkpoint", "refused", "enter-unknown"] as const) {
+        const home = makeTempHome(`hq2-n1b-tmux-handoff-${mode}-`);
+        const tmux = makeFakeTmux();
+        vi.spyOn(tmux, "hasSession").mockResolvedValue(true);
+        const daemon = new Hq2Daemon({
+          hq2Home: home,
+          tmux,
+          boardRouter: new BoardRouter({
+            boardConfig: undefined,
+            runner: async () => ({ stdout: JSON.stringify({ messages: [] }), stderr: "" }),
+            useDirectHttp: false,
+          }),
+          enableBoardPolling: false,
+          enablePlugins: false,
+          installGlobalHooks: false,
+          watchdogIntervalMs: 60_000,
+          harnessRefreshIntervalMs: 0,
+        });
+        cleanups.push(() => daemon.shutdown({ stopSessions: true }));
+        await daemon.start({ listenSocket: false });
+
+        const owner = await daemon.createSession({ name: "reader", harness: "claude", cwd: home });
+        const live = (await daemon.prepareAttachSession(owner.id)).session;
+        live.status = "working";
+        live.attachedClients = 1;
+        live.harnessSessionId = undefined;
+
+        const jobs = ["Summarize March", "Summarize April"];
+        for (const text of jobs) {
+          const res = await daemon.sendInputToSession(owner.id, text, {
+            source: { kind: "human" },
+            enter: true,
+          });
+          expect(res.queued).toBe(true);
+        }
+
+        const durable = () => {
+          const disk = readDiskState(home);
+          return {
+            queued: (disk.protocolQueues?.[owner.id] ?? []).map((x) => x.text),
+            active: disk.sessions.find((s) => s.id === owner.id)?.activeAcceptedTurn?.summary ?? null,
+            open: (disk.interruptedTurns ?? []).filter((r) => !r.resolvedAt).map((r) => r.summary),
+          };
+        };
+
+        live.status = "completed";
+        live.attachedClients = 0;
+
+        let typed = 0;
+        const transport = Object.create(TmuxController.prototype) as TmuxController & {
+          run: (args: string[]) => Promise<string>;
+        };
+        transport.run = async (args: string[]) => {
+          if (args.includes("-l")) {
+            if (mode === "refused") throw new Error("can't find pane");
+            typed += 1;
+          } else if (mode === "enter-unknown") {
+            throw new Error("lost acknowledgement after submitting Enter");
+          }
+          return "";
+        };
+        vi.spyOn(tmux, "sendText").mockImplementation((name, text, enter) =>
+          transport.sendText(name, text, enter, { enterDelayMs: 0 }),
+        );
+
+        const initialCheckpoint = readFileSync(join(home, "state.json"), "utf8");
+        let firstCheckpoint: string | undefined;
+        const saver = daemon as unknown as { saveState: () => void };
+        const realSave = saver.saveState.bind(daemon);
+        const saveSpy = vi.spyOn(saver, "saveState").mockImplementation(() => {
+          realSave();
+          if (typed === 0 && !firstCheckpoint) {
+            firstCheckpoint = readFileSync(join(home, "state.json"), "utf8");
+          }
+        });
+
+        await daemon.flushQueuedWakeups(owner.id).catch(() => false);
+        saveSpy.mockRestore();
+
+        const diskAfterFlush = durable();
+        await daemon.shutdown();
+        if (mode === "checkpoint") {
+          writeFileSync(join(home, "state.json"), firstCheckpoint ?? initialCheckpoint, "utf8");
+        }
+
+        const next = new Hq2Daemon({
+          hq2Home: home,
+          tmux: makeFakeTmux(),
+          enableBoardPolling: false,
+          enablePlugins: false,
+          installGlobalHooks: false,
+          harnessRefreshIntervalMs: 0,
+        });
+        cleanups.push(() => next.shutdown());
+        await next.start({ listenSocket: false });
+        const afterBoot = durable();
+
+        const represented = (cur: ReturnType<typeof durable>) =>
+          jobs.every((job) =>
+            [...cur.queued, cur.active, ...cur.open].some(
+              (v) => typeof v === "string" && v.includes(job),
+            ),
+          );
+        expect(represented(diskAfterFlush)).toBe(true);
+        expect(represented(afterBoot)).toBe(true);
+        if (mode === "refused") {
+          expect(afterBoot.queued).toEqual(jobs);
+        }
+        if (mode === "enter-unknown") {
+          expect(afterBoot.queued).toEqual([]);
+          expect(afterBoot.open).toHaveLength(1);
+        }
+      }
     });
   });
 });

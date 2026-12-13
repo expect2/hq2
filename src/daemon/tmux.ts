@@ -246,14 +246,28 @@ export class TmuxController {
     options?: { enterDelayMs?: number },
   ): Promise<void> {
     if (text.length > 0) {
-      await this.run(["send-keys", "-t", name, "-l", text]);
+      try {
+        await this.run(["send-keys", "-t", name, "-l", text]);
+      } catch (err) {
+        if (err && typeof err === "object") {
+          (err as { tmuxSendStage?: "literal" | "enter" }).tmuxSendStage = "literal";
+        }
+        throw err;
+      }
     }
     if (pressEnter) {
       const delayMs = options?.enterDelayMs ?? (text.length > 1 ? 250 : 0);
       if (delayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
-      await this.run(["send-keys", "-t", name, "Enter"]);
+      try {
+        await this.run(["send-keys", "-t", name, "Enter"]);
+      } catch (err) {
+        if (err && typeof err === "object") {
+          (err as { tmuxSendStage?: "literal" | "enter" }).tmuxSendStage = "enter";
+        }
+        throw err;
+      }
     }
   }
 

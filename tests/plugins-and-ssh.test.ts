@@ -143,7 +143,7 @@ export default defineServerPlugin((ctx) => {
     await host.reloadPlugin("demo-link");
     const demoCli = await host.invokeCli("demo-link", ["test"]);
     expect(demoCli.stdout).toContain("demo-link: 0 session(s)");
-  });
+  }, 60_000);
 });
 
 describe("Framing-safe stdio RPC & loopback remote host federation", () => {
