@@ -1019,7 +1019,11 @@ describe("Batch H N1b — durable accepted-turn recovery across daemon restart",
         };
         transport.run = async (args: string[]) => {
           if (args.includes("-l")) {
-            if (mode === "refused") throw new Error("can't find pane");
+            if (mode === "refused") {
+              const err = new Error("can't find pane") as Error & { tmuxStderr?: string };
+              err.tmuxStderr = "can't find pane";
+              throw err;
+            }
             typed += 1;
           } else if (mode === "enter-unknown") {
             throw new Error("lost acknowledgement after submitting Enter");
@@ -1081,7 +1085,7 @@ describe("Batch H N1b — durable accepted-turn recovery across daemon restart",
     });
 
     it("A105@5 #1 & #2 + Fable #260 #2: ignores user prompt wording when classifying tmux errors, gives every combined message a fair summary share, and preserves restoredFromBoot across silent requeues", async () => {
-      for (const mode of ["ordinary-wording", "long-first"] as const) {
+      for (const mode of ["ordinary-wording", "long-first", "empty-stderr-multiline"] as const) {
         const home = makeTempHome(`hq2-n1b-tmux-ack-${mode}-`);
         const tmux = makeFakeTmux();
         vi.spyOn(tmux, "hasSession").mockResolvedValue(true);
@@ -1111,7 +1115,9 @@ describe("Batch H N1b — durable accepted-turn recovery across daemon restart",
         const first =
           mode === "ordinary-wording"
             ? "Explain why the meeting request was refused with no such target"
-            : `March ${"meeting notes ".repeat(45)}`;
+            : mode === "empty-stderr-multiline"
+              ? "Explain the tmux error: can't find pane"
+              : `March ${"meeting notes ".repeat(45)}`;
         const second = "Schedule the April meeting";
         for (const text of [first, second]) {
           expect(
@@ -1124,16 +1130,19 @@ describe("Batch H N1b — durable accepted-turn recovery across daemon restart",
         live.attachedClients = 0;
 
         // Simulate TmuxController.run wrapping the literal prompt in its formatted Error message
-        // while `tmuxStderr` only says "acknowledgement lost".
+        // (including empty stderr with multiline prompt text containing "can't find pane"; A105@6).
         const transport = Object.create(TmuxController.prototype) as TmuxController & {
           run: (args: string[]) => Promise<string>;
         };
         transport.run = async (args: string[]) => {
-          const err = new Error(`tmux -L private ${args.join(" ")} failed: acknowledgement lost`) as Error & {
+          const stderr = mode === "empty-stderr-multiline" ? "" : "acknowledgement lost";
+          const err = new Error(
+            `tmux -L private ${args.join(" ")} failed: ${stderr || "Command failed"}`,
+          ) as Error & {
             tmuxStderr?: string;
             tmuxCode?: number;
           };
-          err.tmuxStderr = "acknowledgement lost";
+          err.tmuxStderr = stderr;
           err.tmuxCode = 1;
           throw err;
         };

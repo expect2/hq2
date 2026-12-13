@@ -108,8 +108,8 @@ export class TmuxController {
       const rawStderr = typeof e.stderr === "string" ? e.stderr.trim() : "";
       const error = new Error(
         `tmux ${fullArgs.join(" ")} failed: ${(rawStderr || e.message || String(err)).trim()}`,
-      ) as Error & { tmuxStderr?: string; tmuxCode?: string | number };
-      if (rawStderr) error.tmuxStderr = rawStderr;
+      ) as Error & { tmuxStderr: string; tmuxCode?: string | number };
+      error.tmuxStderr = rawStderr;
       if (e.code !== undefined) error.tmuxCode = e.code;
       throw error;
     }

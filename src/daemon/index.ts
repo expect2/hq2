@@ -20023,26 +20023,19 @@ export class Hq2Daemon {
                 typeof err === "object" &&
                 typeof (err as { tmuxStderr?: unknown }).tmuxStderr === "string"
                   ? (err as { tmuxStderr: string }).tmuxStderr
-                  : undefined;
+                  : "";
               const tmuxCode =
                 err && typeof err === "object"
                   ? (err as { tmuxCode?: string | number }).tmuxCode
                   : undefined;
-              // A105@5 #1 / Fable #262: classify definite pre-write refusal strictly from structured
-              // tmux stderr or ENOENT process code — NEVER scan `tmux ... failed:` argv strings
-              // (which embed user prompt text) and NEVER match bare "refused" / "no such".
-              const rawErrMsg = err instanceof Error ? err.message : String(err);
-              const diagnosticText =
-                tmuxStderr !== undefined
-                  ? tmuxStderr
-                  : /^tmux\s+.*\s+failed:/i.test(rawErrMsg)
-                    ? ""
-                    : rawErrMsg;
+              // A105@6 / Fable #268: classify definite pre-write refusal strictly from structured
+              // `tmuxStderr` or `tmuxCode === "ENOENT"` — NEVER inspect `err.message` (which may
+              // contain user prompt text). Empty or missing `tmuxStderr` stays inspect-only.
               const isDefinitePreWrite =
                 stage === "literal" &&
                 (tmuxCode === "ENOENT" ||
                   /can't find (?:pane|session|window)|no server running on|error connecting to .*\((?:No such file or directory|Connection refused)\)|session not found/i.test(
-                    diagnosticText,
+                    tmuxStderr,
                   ));
               if (isDefinitePreWrite) {
                 // Definite pre-write refusal (zero bytes reached pane): atomically restore the
