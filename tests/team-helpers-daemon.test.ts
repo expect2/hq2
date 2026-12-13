@@ -3100,5 +3100,122 @@ describe("A32 Part 1 — Helpers as a team resource (Acceptance Tests 1–6)", (
       expect(pass3.resultPostedAt).toBeTruthy();
       expect(replies3.map((r) => r.text)).toEqual(parts3);
     });
+
+    it("A108@2: production BoardRouter receipt lookup matches work_delivery strictly when consecutive passes share identical tail text", async () => {
+      const { chunkBoardMessage } = await import("../src/daemon/board-message-chunking.js");
+      const uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+      const threadId = `msg_${uuid}_1`;
+      const makeReport = (passNum: number) =>
+        `Helper report for pass ${passNum}\n${"x".repeat(10_200)}\nAll checks passed.`;
+      const previous = chunkBoardMessage(makeReport(1));
+      const current = chunkBoardMessage(makeReport(2));
+      expect(current.length).toBe(2);
+      expect(current[1]).toBe(previous[1]);
+      expect(current[0]).not.toBe(previous[0]);
+
+      for (const mode of ["healthy", "unwritten", "written-ack-lost"] as const) {
+        const d = Object.create(Hq2Daemon.prototype) as unknown as {
+          boardRouter: BoardRouter;
+          inFlightWorkDeliveryLegs: Set<string>;
+          log: () => void;
+          broadcast: () => void;
+          saveState: () => void;
+          workBoardDeliveryKey: (
+            workId: string,
+            passSeq: number,
+            dest: "helper" | "issue",
+          ) => string;
+          deliverDaemonWorkBoardLeg: (
+            ws: unknown,
+            pass: Record<string, unknown>,
+            dest: "helper" | "issue",
+            tId: string,
+            text: string,
+          ) => Promise<boolean>;
+        };
+        const key = d.workBoardDeliveryKey("w-demo", 2, "helper");
+        const oldKey = d.workBoardDeliveryKey("w-demo", 1, "helper");
+        const rows: Array<{
+          id: string;
+          sequence: number;
+          text: string;
+          channel: string;
+          by: { profile: string };
+          createdAt: string;
+          labels: Record<string, string>;
+          threadId?: string;
+          parentId?: string;
+        }> = [];
+        const add = (text: string, label?: string) => {
+          const sequence = rows.length + 1;
+          const row = {
+            id: `msg_${uuid}_${sequence}`,
+            sequence,
+            text,
+            channel: "hq/demo",
+            by: { profile: "hq2" },
+            createdAt: new Date(1_700_000_000_000 + 1_000 * sequence).toISOString(),
+            labels: (label ? { work_delivery: label } : {}) as Record<string, string>,
+            ...(sequence > 1 ? { threadId, parentId: threadId } : {}),
+          };
+          rows.push(row);
+          return row;
+        };
+        add("Demo helper thread");
+        add(previous[0]!, oldKey);
+        add(previous[1]!, `${oldKey}:part2`);
+
+        const router = new BoardRouter({
+          boardConfig: {
+            url: "https://api.vercel.com/v1/messageboard/boards/brd_11111111-1111-1111-1111-111111111111?teamId=team_fixture",
+          },
+          useDirectHttp: true,
+          tokenProvider: () => "fixture",
+          fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+            const path = new URL(String(input)).pathname;
+            if (init?.method === "POST") {
+              const { text, labels } = JSON.parse(String(init.body)) as {
+                text: string;
+                labels: Record<string, string>;
+              };
+              const isLast = labels.work_delivery === `${key}:part2`;
+              if (isLast && mode === "unwritten") return new Response("{}", { status: 503 });
+              const row = add(text, labels.work_delivery);
+              if (isLast && mode === "written-ack-lost") return new Response("{}", { status: 503 });
+              return Response.json({ message: row });
+            }
+            if (path.endsWith("/messages")) return Response.json({ messages: rows, cursor: null });
+            if (path.endsWith("/channels")) {
+              return Response.json({ channels: [{ id: "C", name: "hq/demo" }] });
+            }
+            return Response.json({ thread: { channelId: "C", messageCount: rows.length } });
+          }) as typeof fetch,
+          runner: async (_cmd, args) => {
+            if (args[1] !== "reply") throw new Error("unexpected CLI call");
+            const label = args[args.indexOf("--label") + 1]!.split("=")[1]!;
+            const found = rows.find((r) => r.labels.work_delivery === label);
+            return { stdout: JSON.stringify({ message: found ?? add(args[3]!, label) }), stderr: "" };
+          },
+        });
+        Object.assign(d, {
+          boardRouter: router,
+          inFlightWorkDeliveryLegs: new Set<string>(),
+          log() {},
+          broadcast() {},
+          saveState() {},
+        });
+        const session = { id: "example", work: { workId: "w-demo", helperThreadId: threadId } };
+        const pass: Record<string, unknown> = { passSeq: 2 };
+        for (let i = 0; i < 2; i++) {
+          await d.deliverDaemonWorkBoardLeg(session, pass, "helper", threadId, makeReport(2));
+        }
+        const posted = rows.filter(
+          (r) => r.labels.work_delivery === key || r.labels.work_delivery === `${key}:part2`,
+        );
+        expect(pass.resultPostedAt).toBeTruthy();
+        expect(posted).toHaveLength(current.length);
+        expect(posted.map((r) => r.text)).toEqual(current);
+      }
+    });
   });
 });

@@ -1129,7 +1129,11 @@ export class BoardRouter {
                 // Match strictly by slack_source so two intentional Slack messages with identical text stay distinct.
                 return r.labels?.slack_source === slackSource;
               }
-              if (deliveryLabel && r.labels?.work_delivery === deliveryLabel) return true;
+              if (deliveryLabel) {
+                // Match strictly by work_delivery so consecutive passes/parts with identical text
+                // never alias an earlier pass's receipt after a 503 before write (A108@2).
+                return r.labels?.work_delivery === deliveryLabel;
+              }
               if (
                 params.labels?.hq2_page_notice === "first_draft" &&
                 params.labels?.hq2_page_id &&
