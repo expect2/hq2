@@ -2581,6 +2581,10 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
         });
 
       let totalFrames = 0;
+      // Batch H N1b: a turn accepted before the crash is now surfaced as ONE interrupted turn and
+      // its owner gets ONE inspect-first recovery handoff (which names the message id). That is
+      // not a duplicate delivery of the held message, so it is counted separately.
+      let recoveryFrames = 0;
       let capturedStateAtCrash: string | null = null;
       let watchingHeldMsgId: string | null = null;
 
@@ -2589,6 +2593,10 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
         child.stdin.on("data", (chunk: Buffer) => {
           const text = chunk.toString();
           if (watchingHeldMsgId && text.includes(watchingHeldMsgId)) {
+            if (text.includes("[hq2 mid-turn crash recovery handoff]")) {
+              recoveryFrames += 1;
+              return;
+            }
             totalFrames += 1;
             if (mode === "restart-at-write" && capturedStateAtCrash === null) {
               // Snapshot state.json RIGHT AT native stdin write (BEFORE sendMessage returns / BEFORE recordBoardWakeupObserved)
@@ -2689,6 +2697,11 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
 
       // In BOTH crash boundaries, native protocol child received EXACTLY 1 frame (zero duplicate!)
       expect(totalFrames).toBe(1);
+      // ...and at most ONE inspect-first recovery handoff for the interrupted accepted turn.
+      expect(recoveryFrames).toBeLessThanOrEqual(1);
+      expect(
+        (d2.getSnapshot().interruptedTurns ?? []).filter((r) => r.sourceMessageId === held!.id).length,
+      ).toBeLessThanOrEqual(1);
       const afterRestartState = JSON.parse(
         readFileSync(join(restartHome, "state.json"), "utf8"),
       ) as { deferredChatterWakeups?: unknown[] };
@@ -2771,6 +2784,7 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
         });
 
       let totalFrames = 0;
+      let recoveryFrames = 0;
       let watchingHeldMsgId: string | null = null;
       let isRestartPhase = false;
 
@@ -2803,6 +2817,12 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
           child.stdin.on("data", (chunk: Buffer) => {
             const text = chunk.toString();
             if (watchingHeldMsgId && text.includes(watchingHeldMsgId)) {
+              // Batch H N1b: the inspect-first recovery handoff for the turn that was accepted
+              // before the restart is not a re-delivery of the held message.
+              if (text.includes("[hq2 mid-turn crash recovery handoff]")) {
+                recoveryFrames += 1;
+                return;
+              }
               totalFrames += 1;
             }
           });
@@ -2905,6 +2925,12 @@ describe("Per-message chatter breaker, resets on progress & structured board.wak
         expect(itemsBeforeFlush).toHaveLength(0);
         expect(itemsAfterFlush).toHaveLength(0);
         expect(totalFrames).toBe(1);
+        // The accepted turn was still running at the crash: ONE interrupted turn, at most ONE
+        // inspect-first recovery handoff, zero re-deliveries (Batch H N1b).
+        expect(recoveryFrames).toBeLessThanOrEqual(1);
+        expect(
+          (d2.getSnapshot().interruptedTurns ?? []).filter((r) => r.sourceMessageId === held!.id),
+        ).toHaveLength(1);
       } else {
         // Both lost-before-reader (0 frames) and lost-after-reader (1 frame) MUST surface 1 uncertain Activity item
         // BOTH before and after flushDeferredChatterWakeups, and deliver 0 additional frames on restart!
