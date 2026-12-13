@@ -1275,13 +1275,14 @@ export class Hq2Daemon {
           if (status === "crashed") {
             createdInterruptedTurn = Boolean(this.recordInterruptedTurnIfNeeded(s));
           } else if (status === "completed" || status === "stopped") {
-            const completedDirectTurn = s.activeAcceptedTurn?.kind === "direct";
+            const completedOperatorFollowUp =
+              s.activeAcceptedTurn?.kind === "direct" && !s.activeAcceptedTurn.restoredFromBoot;
             s.activeAcceptedTurn = undefined;
             // An operator follow-up turn finishing on this session settles any earlier interrupted
-            // direct turn (Board/peer turns never do).
+            // direct turn (Board/peer turns and pre-restart queued turns auto-drained on boot never do; A105@3 #1).
             if (
               status === "completed" &&
-              completedDirectTurn &&
+              completedOperatorFollowUp &&
               this.resolveDirectInterruptedTurnsForSession(s.id)
             ) {
               createdInterruptedTurn = true; // snapshot refresh drops the resolved Activity item
@@ -1351,9 +1352,15 @@ export class Hq2Daemon {
               sourceMessageId,
               summary,
               startedAt: new Date().toISOString(),
+              ...(item.restoredFromBoot ? { restoredFromBoot: true } : {}),
             };
           }
-          const resolvedEarlier = this.resolveDirectInterruptedTurnsForSession(s.id);
+          // A105@3 #1: a queue item persisted before a daemon restart (`restoredFromBoot`)
+          // auto-draining on boot is NOT an operator follow-up and MUST NOT resolve an earlier
+          // interrupted direct turn on this session.
+          const resolvedEarlier = item.restoredFromBoot
+            ? false
+            : this.resolveDirectInterruptedTurnsForSession(s.id);
           this.saveState();
           if (resolvedEarlier) this.broadcastSnapshot();
         },
@@ -19918,7 +19925,49 @@ export class Hq2Daemon {
           const queuedPrompts = this.protocolManager.takeQueuedPrompts(session.id);
           if (queuedPrompts.length > 0) {
             const combined = queuedPrompts.map((q) => q.text).join("\n\n");
-            await this.tmux.sendText(session.tmuxSession, combined, true);
+            const directPrompts = queuedPrompts.filter(
+              (q) => Boolean(q.directTurn) || q.source?.kind === "human",
+            );
+            const prevActiveTurn = session.activeAcceptedTurn;
+            let recordedDirectTurn = false;
+            if (
+              directPrompts.length > 0 &&
+              !session.activeAcceptedTurn &&
+              session.kind !== "work" &&
+              session.kind !== "assistant"
+            ) {
+              const firstDirect = directPrompts[0]!;
+              const summary =
+                directPrompts.length === 1
+                  ? (firstDirect.directTurn?.summary ?? firstDirect.text).trim().slice(0, 500)
+                  : directPrompts
+                      .map((q) => (q.directTurn?.summary ?? q.text).trim())
+                      .filter(Boolean)
+                      .join("\n\n")
+                      .slice(0, 500);
+              if (summary) {
+                session.activeAcceptedTurn = {
+                  kind: "direct",
+                  conversationId: `direct:${session.id}`,
+                  channel: "",
+                  threadId: "",
+                  sourceMessageId: firstDirect.directTurn?.sourceMessageId ?? `direct:${randomUUID()}`,
+                  summary,
+                  startedAt: new Date().toISOString(),
+                };
+                this.saveState();
+                recordedDirectTurn = true;
+              }
+            }
+            try {
+              await this.tmux.sendText(session.tmuxSession, combined, true);
+            } catch (err) {
+              if (recordedDirectTurn) {
+                session.activeAcceptedTurn = prevActiveTurn;
+                this.saveState();
+              }
+              throw err;
+            }
             session.status = "working";
             session.lastActivityAt = new Date().toISOString();
             this.saveState();

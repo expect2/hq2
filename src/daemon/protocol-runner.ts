@@ -68,6 +68,7 @@ export interface ProtocolRunnerHooks {
       text: string;
       source?: UserMessageSource;
       directTurn?: { sourceMessageId: string; summary: string };
+      restoredFromBoot?: boolean;
     },
   ): void;
   /** Called once a queued direct prompt dispatch settles so pre-prompt failures can undo its checkpoint. */
@@ -161,7 +162,9 @@ interface ProtocolRuntimeEntry {
   nextSteerSeq: number;
   /** True while the next turn is being assembled (board notes are being collected). */
   draining: boolean;
-  queue: Array<QueuedPrompt & { steerOrder?: number; sourceMessageId?: string }>;
+  queue: Array<
+    QueuedPrompt & { steerOrder?: number; sourceMessageId?: string; restoredFromBoot?: boolean }
+  >;
   /** Source message ID currently executing on a private assignment runtime, if any. */
   activeSourceMessageId?: string;
   /** Source message IDs already dispatched on this private assignment runtime during this daemon lifetime. */
@@ -1303,7 +1306,7 @@ export class ProtocolSessionManager {
     const valid = items.filter((q) => typeof q?.text === "string" && q.text.trim().length > 0);
     if (valid.length === 0) return;
     const entry = this.getOrCreateEntry(session);
-    entry.queue.push(...valid.map((q) => ({ ...q })));
+    entry.queue.push(...valid.map((q) => ({ ...q, restoredFromBoot: true })));
     this.hooks.onQueueChanged(session.id, entry.queue.length);
   }
 

@@ -89,8 +89,10 @@ export interface ActiveAcceptedTurn {
   startedAt: string;
   /** True once the session has posted a reply in `threadId` during this turn. */
   replied?: boolean;
-  /** Set when this turn is a recovery handoff for an `InterruptedTurnRecord`. */
+  /** Set when this turn is itself a recovery handoff for an `InterruptedTurnRecord`. */
   recoveryRecordId?: string;
+  /** True when this turn was auto-drained from a pre-restart queue (not a post-restart operator follow-up; A105@3 #1). */
+  restoredFromBoot?: boolean;
 }
 
 export interface InterruptedTurnRecord {

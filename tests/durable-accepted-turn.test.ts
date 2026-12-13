@@ -838,5 +838,130 @@ describe("Batch H N1b — durable accepted-turn recovery across daemon restart",
         expect(records).toHaveLength(finished ? 0 : 1);
       }
     });
+
+    it("A105@3 #1: pre-restart queued direct turn auto-draining on boot keeps earlier interrupted direct turn visible through dispatch and completion, whereas a post-restart operator follow-up resolves it", async () => {
+      for (const timing of ["before", "after"] as const) {
+        const home = makeTempHome(`hq2-n1b-queue-restart-${timing}-`);
+        const makeHarness = () => {
+          const children = new Map<string, FakeProtocolChild>();
+          const spawnProtocolProcess: SpawnProcessFn = (_bin, _args, opts) => {
+            const sid = opts.env.HQ2_SESSION_ID ?? "unknown";
+            const child = new FakeProtocolChild();
+            children.set(sid, child);
+            return child as unknown as ChildProcess;
+          };
+          const daemon = new Hq2Daemon({
+            hq2Home: home,
+            tmux: makeFakeTmux(),
+            boardRouter: new BoardRouter({
+              boardConfig: undefined,
+              runner: async () => ({ stdout: JSON.stringify({ messages: [] }), stderr: "" }),
+              useDirectHttp: false,
+            }),
+            enableBoardPolling: false,
+            enablePlugins: false,
+            installGlobalHooks: false,
+            watchdogIntervalMs: 60_000,
+            harnessRefreshIntervalMs: 0,
+            spawnProtocolProcess,
+          });
+          cleanups.push(() => daemon.shutdown({ stopSessions: true }));
+          return { daemon, children };
+        };
+
+        const first = makeHarness();
+        await first.daemon.start({ listenSocket: false });
+        const owner = await first.daemon.createSession({ name: "reader", harness: "claude", cwd: home });
+        const opts = { source: { kind: "human" as const }, delivery: "queue" as const };
+        await first.daemon.sendInputToSession(owner.id, "Finish the March audit", opts);
+        if (timing === "before") {
+          expect(
+            (await first.daemon.sendInputToSession(owner.id, "Summarize the April budget", opts))
+              .queued,
+          ).toBe(true);
+        }
+        await first.daemon.shutdown();
+
+        const next = makeHarness();
+        await next.daemon.start({ listenSocket: false });
+        const unresolved = () =>
+          (next.daemon.getSnapshot().interruptedTurns ?? [])
+            .filter((r) => !r.resolvedAt)
+            .map((r) => r.summary);
+
+        if (timing === "after") {
+          expect(unresolved()).toEqual(["Finish the March audit"]);
+          await next.daemon.sendInputToSession(owner.id, "Inspect the interrupted March audit", opts);
+        }
+        const wanted = timing === "before" ? "April budget" : "interrupted March";
+        await vi.waitFor(() =>
+          expect(
+            next.children.get(owner.id)?.stdinLines.some((line) => line.includes(wanted)),
+          ).toBe(true),
+        );
+        const expected = timing === "before" ? ["Finish the March audit"] : [];
+        expect(unresolved()).toEqual(expected);
+
+        next.children
+          .get(owner.id)!
+          .emitJson({ type: "result", subtype: "success", result: "Second turn complete" });
+        await vi.waitFor(() => expect(next.daemon.protocolManager.isBusy(owner.id)).toBe(false));
+        expect(unresolved()).toEqual(expected);
+      }
+    });
+
+    it("A105@3 #2: interactive direct message queued while attached and flushed via tmux fallback records activeAcceptedTurn", async () => {
+      const home = makeTempHome("hq2-n1b-tmux-fallback-queue-");
+      const tmux = makeFakeTmux();
+      vi.spyOn(tmux, "hasSession").mockResolvedValue(true);
+      const written = vi.spyOn(tmux, "sendText");
+      const daemon = new Hq2Daemon({
+        hq2Home: home,
+        tmux,
+        boardRouter: new BoardRouter({
+          boardConfig: undefined,
+          runner: async () => ({ stdout: JSON.stringify({ messages: [] }), stderr: "" }),
+          useDirectHttp: false,
+        }),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        harnessRefreshIntervalMs: 0,
+      });
+      cleanups.push(() => daemon.shutdown({ stopSessions: true }));
+      await daemon.start({ listenSocket: false });
+
+      const owner = await daemon.createSession({ name: "reader", harness: "claude", cwd: home });
+      const live = (await daemon.prepareAttachSession(owner.id)).session;
+      live.status = "working";
+      live.attachedClients = 1;
+      live.harnessSessionId = undefined;
+
+      const receipt = await daemon.sendInputToSession(owner.id, "Summarize the April budget", {
+        source: { kind: "human" },
+        enter: true,
+      });
+      expect(receipt.queued).toBe(true);
+
+      live.status = "completed";
+      live.attachedClients = 0;
+      expect(await daemon.flushQueuedWakeups(owner.id)).toBe(true);
+      expect(written.mock.calls.filter((c) => c[1] === "Summarize the April budget")).toHaveLength(1);
+
+      await daemon.shutdown();
+      const next = new Hq2Daemon({
+        hq2Home: home,
+        tmux: makeFakeTmux(),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        harnessRefreshIntervalMs: 0,
+      });
+      cleanups.push(() => next.shutdown());
+      await next.start({ listenSocket: false });
+      const open = (next.getSnapshot().interruptedTurns ?? []).filter((r) => !r.resolvedAt);
+      expect(open.map((r) => r.summary)).toEqual(["Summarize the April budget"]);
+    });
   });
 });
