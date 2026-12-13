@@ -1130,9 +1130,10 @@ export class BoardRouter {
                 return r.labels?.slack_source === slackSource;
               }
               if (deliveryLabel) {
-                // Match strictly by work_delivery so consecutive passes/parts with identical text
-                // never alias an earlier pass's receipt after a 503 before write (A108@2).
-                return r.labels?.work_delivery === deliveryLabel;
+                // Match strictly by work_delivery AND exact text so neither a different pass
+                // (A108@2) nor a legacy shared-key continuation part (e.g. legacy part 2 with bare
+                // `deliveryKey`, A108@5) can alias this write's receipt after a 503 before write.
+                return r.labels?.work_delivery === deliveryLabel && r.text.trim() === text;
               }
               if (
                 params.labels?.hq2_page_notice === "first_draft" &&
