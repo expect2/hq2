@@ -5495,6 +5495,7 @@ export class Hq2Daemon {
     if (activeTurn.replied) return null;
     const isDirect = activeTurn.kind === "direct";
     const remoteHost = this.isSessionHostLocal(session) ? undefined : session.host;
+    const latestSourceMessageId = this.getLatestAcceptedInputId(activeTurn);
     const existing = (this.state.interruptedTurns ?? []).find(
       (r) =>
         !r.resolvedAt &&
@@ -5502,6 +5503,10 @@ export class Hq2Daemon {
         r.sourceMessageId === activeTurn.sourceMessageId,
     );
     if (existing) {
+      if (latestSourceMessageId !== activeTurn.sourceMessageId) {
+        existing.latestSourceMessageId = latestSourceMessageId;
+        existing.summary = activeTurn.summary;
+      }
       if (opts?.uncertainDispatch) existing.uncertainDispatch = true;
       if (opts?.daemonInterrupted) {
         existing.daemonInterrupted = true;
@@ -5558,6 +5563,9 @@ export class Hq2Daemon {
       channel: activeTurn.channel,
       threadId: activeTurn.threadId,
       sourceMessageId: activeTurn.sourceMessageId,
+      ...(latestSourceMessageId !== activeTurn.sourceMessageId
+        ? { latestSourceMessageId }
+        : {}),
       originalSessionId: session.id,
       originalSessionName: session.name,
       summary: activeTurn.summary,
@@ -5745,16 +5753,16 @@ export class Hq2Daemon {
   private markThreadReplyPosted(
     threadId: string,
     authorSessionId?: string,
-    opts?: { coveredInputId?: string | null },
+    opts?: { coveredInputId?: string | null; preExistingInterruptedIds?: Set<string> },
   ): void {
     const cleanTid = threadId.trim();
     if (!cleanTid) return;
     let dirty = false;
+    const hasBoundInput = Boolean(opts && "coveredInputId" in opts);
     if (authorSessionId) {
       const session = this.state.sessions.find((s) => s.id === authorSessionId);
       const turn = session?.activeAcceptedTurn;
       if (session && turn?.threadId === cleanTid) {
-        const hasBoundInput = Boolean(opts && "coveredInputId" in opts);
         const latestInputId = this.getLatestAcceptedInputId(turn);
         if (!hasBoundInput || opts?.coveredInputId === latestInputId) {
           if (!this.isSessionHostLocal(session)) {
@@ -5789,11 +5797,22 @@ export class Hq2Daemon {
       if (!rec.resolvedAt && rec.threadId === cleanTid) {
         // Only the turn's active owner (claimed recovery owner, or original owner if unclaimed)
         // resolves the interrupted turn; unrelated peer comments must NEVER clear it (A102@1).
+        // When a hosted reply's ack arrives late after a native exit, only settle records that
+        // already existed when the reply began OR whose latest accepted input matches what this
+        // reply covered (A106@4).
         const expectedOwnerId = rec.claimedBySessionId ?? rec.originalSessionId;
         if (authorSessionId && authorSessionId === expectedOwnerId) {
-          rec.resolvedAt = now;
-          rec.recoveryUncertain = undefined;
-          dirty = true;
+          const recLatestInputId = rec.latestSourceMessageId ?? rec.sourceMessageId;
+          const coversRecord =
+            !hasBoundInput ||
+            Boolean(opts?.preExistingInterruptedIds?.has(rec.id)) ||
+            (typeof opts?.coveredInputId === "string" &&
+              opts.coveredInputId === recLatestInputId);
+          if (coversRecord) {
+            rec.resolvedAt = now;
+            rec.recoveryUncertain = undefined;
+            dirty = true;
+          }
         }
       }
     }
@@ -17820,11 +17839,17 @@ export class Hq2Daemon {
           (s) => s.boardProfile?.toLowerCase() === cleanProfile.toLowerCase(),
         )
       : undefined;
+    const cleanTidForCover = threadId.trim();
     const coveredInputId: string | null | undefined = preReplyAuthorSession
-      ? preReplyAuthorSession.activeAcceptedTurn?.threadId === threadId.trim()
+      ? preReplyAuthorSession.activeAcceptedTurn?.threadId === cleanTidForCover
         ? this.getLatestAcceptedInputId(preReplyAuthorSession.activeAcceptedTurn)
         : null
       : undefined;
+    const preExistingInterruptedIds = new Set(
+      (this.state.interruptedTurns ?? [])
+        .filter((r) => !r.resolvedAt && r.threadId === cleanTidForCover)
+        .map((r) => r.id),
+    );
 
     if (!this.boardRouter.hasThreadParticipants(threadId)) {
       await this.boardRouter.readThread(threadId, { tail: 20 }).catch(() => null);
@@ -17856,7 +17881,9 @@ export class Hq2Daemon {
         this.markThreadReplyPosted(
           threadId,
           authorSession.id,
-          coveredInputId !== undefined ? { coveredInputId } : undefined,
+          coveredInputId !== undefined
+            ? { coveredInputId, preExistingInterruptedIds }
+            : undefined,
         );
       }
       this.recordThreadDeliveryAnalytics(threadId, hq2Delivery, {

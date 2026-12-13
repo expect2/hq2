@@ -1891,5 +1891,147 @@ describe("Batch H N1b — durable accepted-turn recovery across daemon restart",
       expect(overlapWires[before]).toMatch(/interrupted/i);
       expect(overlapWires[before + 1]).toBe("Start the June inventory.");
     });
+
+    it("A106@4: stale hosted reply ack after native agent exit keeps interrupted April item open, while current-reply and owner-after-exit close it", async () => {
+      for (const mode of ["stale-ack", "current-reply", "owner-after-exit"] as const) {
+        const home = makeTempHome(`hq2-a106v4-${mode}-`);
+        let activeChild!: EventEmitter & { exitCode: number | null; killed: boolean; kill: () => boolean };
+        const makeChild = () => {
+          const child = new EventEmitter() as EventEmitter & {
+            stdin: PassThrough;
+            stdout: PassThrough;
+            stderr: PassThrough;
+            pid: number;
+            exitCode: number | null;
+            killed: boolean;
+            kill: () => boolean;
+          };
+          child.stdin = new PassThrough();
+          child.stdout = new PassThrough();
+          child.stderr = new PassThrough();
+          child.pid = 48484;
+          child.exitCode = null;
+          child.killed = false;
+          child.kill = () => {
+            child.exitCode = 0;
+            child.killed = true;
+            child.emit("close", 0, null);
+            return true;
+          };
+          activeChild = child;
+          return child as unknown as ChildProcess;
+        };
+
+        const daemon = new Hq2Daemon({
+          hq2Home: home,
+          tmux: makeFakeTmux(),
+          boardRouter: new BoardRouter({
+            boardConfig: undefined,
+            useDirectHttp: false,
+            runner: async () => ({ stdout: '{"messages":[]}', stderr: "" }),
+          }),
+          enableBoardPolling: false,
+          enablePlugins: false,
+          installGlobalHooks: false,
+          watchdogIntervalMs: 60_000,
+          harnessRefreshIntervalMs: 0,
+          spawnProtocolProcess: (() => makeChild()) as unknown as SpawnProcessFn,
+        });
+        await daemon.start({ listenSocket: false });
+        cleanups.push(() => daemon.shutdown());
+
+        const owner = await daemon.createSession({ name: "reader", harness: "claude", cwd: home });
+        const threadId = `hosted-exit-${mode}`;
+        const channel = "hq/test-exit";
+        const sendWake = (id: string, text: string) => {
+          const createdAt = new Date().toISOString();
+          return daemon.sendWakeupToSession(
+            owner.id,
+            {
+              id: `wake-${id}`,
+              messageId: id,
+              channel,
+              threadId,
+              reason: "mention",
+              isHuman: true,
+              author: "operator",
+              receivedAt: createdAt,
+              summary: text,
+              messages: [{ id, author: "operator", text, createdAt }],
+            },
+            text,
+          );
+        };
+        expect((await sendWake("m1", "March inventory")).delivered).toBe(true);
+
+        let posted!: () => void;
+        let releaseAck!: () => void;
+        const postedP = new Promise<void>((r) => {
+          posted = r;
+        });
+        const ackP = new Promise<void>((r) => {
+          releaseAck = r;
+        });
+        daemon.boardRouter.hasThreadParticipants = () => true;
+        daemon.boardRouter.replyToThread = async (params) => {
+          posted();
+          await ackP;
+          return {
+            id: "owner-reply",
+            channel,
+            threadId,
+            parentId: threadId,
+            text: params.text,
+            createdAt: new Date().toISOString(),
+            by: { name: "reader", profile: owner.boardProfile },
+          };
+        };
+
+        let pending: Promise<unknown> | undefined;
+        if (mode === "stale-ack") {
+          pending = daemon.replyBoardThread(threadId, "March answer.", {
+            asProfile: owner.boardProfile,
+          });
+          await postedP;
+        }
+        expect((await sendWake("m2", "April forecast")).steered).toBe(true);
+        if (mode === "current-reply") {
+          pending = daemon.replyBoardThread(threadId, "April answer.", {
+            asProfile: owner.boardProfile,
+          });
+          await postedP;
+        }
+
+        // Native child exits while daemon stays alive
+        activeChild.exitCode = 1;
+        activeChild.emit("exit", 1, null);
+        activeChild.emit("close", 1, null);
+        const openNow = () =>
+          (daemon.getSnapshot().interruptedTurns ?? []).filter(
+            (r) => !r.resolvedAt && r.threadId === threadId,
+          );
+        for (let i = 0; i < 100 && openNow().length === 0; i++) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        expect(openNow()).toHaveLength(1);
+        expect(openNow()[0]!.summary).toContain("April forecast");
+
+        if (mode === "owner-after-exit") {
+          pending = daemon.replyBoardThread(threadId, "Recovery answer.", {
+            asProfile: owner.boardProfile,
+          });
+          await postedP;
+        }
+        releaseAck();
+        await pending;
+
+        if (mode === "stale-ack") {
+          expect(openNow()).toHaveLength(1);
+          expect(openNow()[0]!.summary).toContain("April forecast");
+        } else {
+          expect(openNow()).toHaveLength(0);
+        }
+      }
+    });
   });
 });

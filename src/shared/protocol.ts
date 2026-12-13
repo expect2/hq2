@@ -114,6 +114,8 @@ export interface InterruptedTurnRecord {
   channel: string;
   threadId: string;
   sourceMessageId: string;
+  /** Latest accepted input ID (initial or latest steer) on the interrupted turn (Batch I A106@4). */
+  latestSourceMessageId?: string;
   originalSessionId: string;
   originalSessionName: string;
   summary: string;
