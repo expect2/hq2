@@ -61,6 +61,16 @@ export interface ProtocolRunnerHooks {
   onSessionPersisted(sessionId: string): void;
   onStatusChange(sessionId: string, status: SessionRuntimeStatus, detail?: string): void;
   onQueueChanged(sessionId: string, queuedCount: number): void;
+  /** Optional transform applied right before dispatching a non-restored queued direct prompt (Batch I R25). */
+  formatQueuedDirectPrompt?(
+    sessionId: string,
+    item: {
+      text: string;
+      source?: UserMessageSource;
+      directTurn?: { sourceMessageId: string; summary: string };
+      restoredFromBoot?: boolean;
+    },
+  ): string;
   /** Called right before a queued direct (non-Board) prompt is written to the native runner (Batch H N1b / A105@2). */
   onBeforeQueuedDirectPromptWrite?(
     sessionId: string,
@@ -1566,6 +1576,8 @@ export class ProtocolSessionManager {
       steerIfBusy?: boolean;
       analyticsId?: string;
       onBeforePromptWrite?: () => void;
+      onSteerRollback?: () => void;
+      formatFreshTurnPrompt?: (text: string) => string;
       directTurn?: { sourceMessageId: string; summary: string };
     },
   ): Promise<{
@@ -1617,6 +1629,7 @@ export class ProtocolSessionManager {
         };
       }
       if (outcome.status === "rejected") {
+        options?.onSteerRollback?.();
         // Correction was explicitly rejected with a non-overlap error (already surfaced in transcript):
         // do NOT emit a success receipt and do NOT queue it for replay.
         return {
@@ -1627,6 +1640,9 @@ export class ProtocolSessionManager {
           ...(outcome.error ? { error: outcome.error } : {}),
         };
       }
+      // Definite pre-write refusal / overlap (`"queue"`): roll back any pre-write steer attachment
+      // before queueing or falling through to a fresh turn dispatch.
+      options?.onSteerRollback?.();
     }
 
     if (
@@ -1649,9 +1665,12 @@ export class ProtocolSessionManager {
       return { queued: true, steered: false };
     }
 
+    const dispatchText = options?.formatFreshTurnPrompt
+      ? options.formatFreshTurnPrompt(trimmed)
+      : trimmed;
     const dispatchOutcome = await this.dispatchTurn(
       entry,
-      trimmed,
+      dispatchText,
       options?.source,
       options?.analyticsId ? [options.analyticsId] : [],
       options?.onBeforePromptWrite,
@@ -1697,8 +1716,22 @@ export class ProtocolSessionManager {
   async steerTurn(
     session: AgentSession,
     prompt: string,
-    options?: { source?: UserMessageSource; analyticsId?: string },
-  ): Promise<{ steered: boolean; queued: boolean }> {
+    options?: {
+      source?: UserMessageSource;
+      analyticsId?: string;
+      onBeforePromptWrite?: () => void;
+      onSteerRollback?: () => void;
+      formatFreshTurnPrompt?: (text: string) => string;
+      directTurn?: { sourceMessageId: string; summary: string };
+    },
+  ): Promise<{
+    steered: boolean;
+    queued: boolean;
+    accepted?: boolean;
+    dispatchOutcome?: ProtocolDispatchOutcome;
+    rejected?: boolean;
+    error?: string;
+  }> {
     const trimmed = prompt.trim();
     if (!trimmed) return { steered: false, queued: false };
 
@@ -1710,6 +1743,7 @@ export class ProtocolSessionManager {
         source: options?.source,
         queuedAt: new Date().toISOString(),
         ...(options?.analyticsId ? { analyticsId: options.analyticsId } : {}),
+        ...(options?.directTurn ? { directTurn: { ...options.directTurn } } : {}),
       });
       this.hooks.onQueueChanged(session.id, entry.queue.length);
       return { steered: false, queued: true };
@@ -1720,28 +1754,69 @@ export class ProtocolSessionManager {
         source: options?.source,
         queuedAt: new Date().toISOString(),
         ...(options?.analyticsId ? { analyticsId: options.analyticsId } : {}),
+        ...(options?.directTurn ? { directTurn: { ...options.directTurn } } : {}),
       });
       this.hooks.onQueueChanged(session.id, entry.queue.length);
       return { steered: false, queued: true };
     }
     if (!entry.busy) {
-      await this.dispatchTurn(
+      const dispatchText = options?.formatFreshTurnPrompt
+        ? options.formatFreshTurnPrompt(trimmed)
+        : trimmed;
+      const outcome = await this.dispatchTurn(
         entry,
-        trimmed,
+        dispatchText,
         options?.source,
         options?.analyticsId ? [options.analyticsId] : [],
+        options?.onBeforePromptWrite,
       );
-      return { steered: true, queued: false };
+      if (outcome === "pre_prompt_failed") {
+        return {
+          steered: false,
+          queued: false,
+          accepted: false,
+          dispatchOutcome: "pre_prompt_failed",
+        };
+      }
+      if (outcome === "uncertain") {
+        return {
+          steered: false,
+          queued: false,
+          dispatchOutcome: "uncertain",
+        };
+      }
+      return { steered: true, queued: false, dispatchOutcome: "accepted" };
     }
 
     if (entry.driver?.supportsSteer && entry.driver.steerTurn) {
-      const ok = await this.tryNativeSteer(session, trimmed, {
+      const outcome = await this.tryNativeSteerOutcome(session, trimmed, {
         source: options?.source,
         analyticsId: options?.analyticsId,
+        onBeforePromptWrite: options?.onBeforePromptWrite,
       });
-      if (ok) {
+      if (outcome.status === "steered") {
         return { steered: true, queued: false };
       }
+      if (outcome.status === "uncertain") {
+        // Steer frame/RPC was already written before transport dropped: NEVER enqueue a duplicate!
+        return {
+          steered: false,
+          queued: false,
+          dispatchOutcome: "uncertain",
+          ...(outcome.error ? { error: outcome.error } : {}),
+        };
+      }
+      if (outcome.status === "rejected") {
+        options?.onSteerRollback?.();
+        return {
+          steered: false,
+          queued: false,
+          accepted: false,
+          rejected: true,
+          ...(outcome.error ? { error: outcome.error } : {}),
+        };
+      }
+      options?.onSteerRollback?.();
     }
 
     // Fallback: interrupt active turn and front-load steering prompt so it executes next
@@ -1750,6 +1825,7 @@ export class ProtocolSessionManager {
       source: options?.source,
       queuedAt: new Date().toISOString(),
       ...(options?.analyticsId ? { analyticsId: options.analyticsId } : {}),
+      ...(options?.directTurn ? { directTurn: { ...options.directTurn } } : {}),
     });
     this.hooks.onQueueChanged(session.id, entry.queue.length);
     if (entry.driver?.interruptTurn) {
@@ -3101,13 +3177,17 @@ export class ProtocolSessionManager {
       entry.queue.shift();
       this.emitQueueChanged(entry);
       const isDirectHuman = Boolean(head.directTurn || head.source?.kind === "human");
+      const dispatchText =
+        isDirectHuman && !head.restoredFromBoot && this.hooks.formatQueuedDirectPrompt
+          ? this.hooks.formatQueuedDirectPrompt(entry.sessionId, head)
+          : head.text;
       const beforeWrite =
         isDirectHuman && this.hooks.onBeforeQueuedDirectPromptWrite
           ? () => this.hooks.onBeforeQueuedDirectPromptWrite!(entry.sessionId, head)
           : undefined;
       const outcome = await this.dispatchTurn(
         entry,
-        head.text,
+        dispatchText,
         head.source,
         head.analyticsId ? [head.analyticsId] : [],
         beforeWrite,

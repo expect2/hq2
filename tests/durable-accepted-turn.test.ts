@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BoardRouter } from "../src/daemon/board-router.js";
-import { Hq2Daemon } from "../src/daemon/index.js";
+import { formatCombinedTurnSummary, Hq2Daemon } from "../src/daemon/index.js";
 import type { SpawnProcessFn } from "../src/daemon/protocol/types.js";
 import { TmuxController } from "../src/daemon/tmux.js";
 import type {
@@ -1168,6 +1168,324 @@ describe("Batch H N1b — durable accepted-turn recovery across daemon restart",
         const takenAgain = daemon.protocolManager.takeQueuedPromptsSilent(owner.id);
         expect(takenAgain[0]?.restoredFromBoot).toBe(true);
       }
+    });
+  });
+
+  describe("Batch I R24 & R25 — steered-turn durability & single-line follow-up note", () => {
+    it("formatCombinedTurnSummary allocates fair shares within 500 chars so long earlier prompts never crowd out later steers", () => {
+      const longFirst = `March ${"budget line ".repeat(45)}`;
+      const shortSecond = "April forecast";
+      const shortThird = "May expenses";
+      const combined = formatCombinedTurnSummary([longFirst, shortSecond, shortThird], 500, "; ");
+      expect(combined.length).toBeLessThanOrEqual(500);
+      expect(combined).toContain("March");
+      expect(combined).toContain(shortSecond);
+      expect(combined).toContain(shortThird);
+    });
+
+    it("R24: single/multiple composer steers and explicit steerSession persist in activeAcceptedTurn and survive two restarts as ONE item with zero replays", async () => {
+      for (const mode of ["composer-multi", "explicit-steer"] as const) {
+        const home = makeTempHome(`hq2-r24-${mode}-`);
+        const wires: string[] = [];
+        const makeChild = () => {
+          const child = new EventEmitter() as EventEmitter & {
+            stdin: PassThrough;
+            stdout: PassThrough;
+            stderr: PassThrough;
+            pid: number;
+            exitCode: number | null;
+            killed: boolean;
+            kill: () => boolean;
+          };
+          child.stdin = new PassThrough();
+          child.stdout = new PassThrough();
+          child.stderr = new PassThrough();
+          child.pid = 43434;
+          child.exitCode = null;
+          child.killed = false;
+          let buf = "";
+          child.stdin.on("data", (chunk: Buffer | string) => {
+            buf += chunk.toString();
+            let nl: number;
+            while ((nl = buf.indexOf("\n")) >= 0) {
+              const line = buf.slice(0, nl);
+              buf = buf.slice(nl + 1);
+              if (!line.trim()) continue;
+              const msg = JSON.parse(line) as { type?: string; message?: { content?: string } };
+              if (msg.type === "user" && typeof msg.message?.content === "string") {
+                wires.push(msg.message.content);
+              }
+            }
+          });
+          child.kill = () => {
+            child.exitCode = 0;
+            child.killed = true;
+            child.emit("close", 0, null);
+            return true;
+          };
+          return child as unknown as ChildProcess;
+        };
+
+        const d1 = new Hq2Daemon({
+          hq2Home: home,
+          tmux: makeFakeTmux(),
+          boardRouter: new BoardRouter({
+            boardConfig: undefined,
+            useDirectHttp: false,
+            runner: async () => ({ stdout: '{"messages":[]}', stderr: "" }),
+          }),
+          enableBoardPolling: false,
+          enablePlugins: false,
+          installGlobalHooks: false,
+          watchdogIntervalMs: 60_000,
+          harnessRefreshIntervalMs: 0,
+          spawnProtocolProcess: (() => makeChild()) as unknown as SpawnProcessFn,
+        });
+        await d1.start({ listenSocket: false });
+        const owner = await d1.createSession({ name: "reader", harness: "claude", cwd: home });
+        expect(
+          (await d1.sendInputToSession(owner.id, "March inventory", { source: { kind: "human" }, enter: true }))
+            .delivered,
+        ).toBe(true);
+        if (mode === "explicit-steer") {
+          expect((await d1.steerSession(owner.id, "April forecast")).steered).toBe(true);
+        } else {
+          expect(
+            (await d1.sendInputToSession(owner.id, "April forecast", { source: { kind: "human" }, enter: true }))
+              .steered,
+          ).toBe(true);
+          expect(
+            (await d1.sendInputToSession(owner.id, "May expenses", { source: { kind: "human" }, enter: true }))
+              .steered,
+          ).toBe(true);
+        }
+
+        // Verify state.json on disk already has every steered message before shutdown
+        const preCrash = readDiskState(home).sessions.find((s) => s.id === owner.id)?.activeAcceptedTurn;
+        expect(preCrash?.summary).toContain("March inventory");
+        expect(preCrash?.summary).toContain("April forecast");
+        if (mode === "composer-multi") {
+          expect(preCrash?.summary).toContain("May expenses");
+        }
+        await d1.shutdown();
+
+        // Boot 1 & Boot 2 from persisted state
+        const wiresBeforeBoots = wires.length;
+        let firstRecordId: string | undefined;
+        for (const boot of [1, 2]) {
+          const dn = new Hq2Daemon({
+            hq2Home: home,
+            tmux: makeFakeTmux(),
+            boardRouter: new BoardRouter({
+              boardConfig: undefined,
+              useDirectHttp: false,
+              runner: async () => ({ stdout: '{"messages":[]}', stderr: "" }),
+            }),
+            enableBoardPolling: false,
+            enablePlugins: false,
+            installGlobalHooks: false,
+            watchdogIntervalMs: 60_000,
+            harnessRefreshIntervalMs: 0,
+            spawnProtocolProcess: (() => makeChild()) as unknown as SpawnProcessFn,
+          });
+          await dn.start({ listenSocket: false });
+          const open = (dn.getSnapshot().interruptedTurns ?? []).filter(
+            (r) => !r.resolvedAt && r.originalSessionId === owner.id,
+          );
+          expect(open).toHaveLength(1);
+          if (boot === 1) firstRecordId = open[0]!.id;
+          else expect(open[0]!.id).toBe(firstRecordId);
+          expect(open[0]!.summary).toContain("March inventory");
+          expect(open[0]!.summary).toContain("April forecast");
+          if (mode === "composer-multi") {
+            expect(open[0]!.summary).toContain("May expenses");
+          }
+          expect(wires.length).toBe(wiresBeforeBoots);
+          await dn.shutdown();
+        }
+      }
+    });
+
+    it("R24: rolls back steered summary on definite pre-write refusal/rejection, but retains it on uncertain post-write drop", async () => {
+      const home = makeTempHome("hq2-r24-rollback-");
+      const daemon = new Hq2Daemon({
+        hq2Home: home,
+        tmux: makeFakeTmux(),
+        boardRouter: new BoardRouter({
+          boardConfig: undefined,
+          useDirectHttp: false,
+          runner: async () => ({ stdout: '{"messages":[]}', stderr: "" }),
+        }),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        harnessRefreshIntervalMs: 0,
+      });
+      await daemon.start({ listenSocket: false });
+      cleanups.push(() => daemon.shutdown());
+
+      const owner = await daemon.createSession({ name: "reader", harness: "claude", cwd: home });
+      const live = daemon.getSnapshot().sessions.find((s) => s.id === owner.id)!;
+      live.activeAcceptedTurn = {
+        kind: "direct",
+        conversationId: `direct:${owner.id}`,
+        channel: "",
+        threadId: "",
+        sourceMessageId: "direct:first",
+        summary: "March inventory",
+        baseSummary: "March inventory",
+        startedAt: new Date().toISOString(),
+      };
+
+      // 1. Definite rejection after onBeforePromptWrite -> rolled back cleanly
+      vi.spyOn(daemon.protocolManager, "sendMessage").mockImplementationOnce(async (_s, _p, opts) => {
+        opts?.onBeforePromptWrite?.();
+        opts?.onSteerRollback?.();
+        return { queued: false, steered: false, accepted: false, rejected: true, error: "rejected" };
+      });
+      const rejected = await daemon.sendInputToSession(owner.id, "Bad steer", {
+        source: { kind: "human" },
+        enter: true,
+      });
+      expect(rejected.rejected).toBe(true);
+      expect(live.activeAcceptedTurn?.summary).toBe("March inventory");
+      expect(live.activeAcceptedTurn?.steeredMessages).toBeUndefined();
+
+      // 2. Post-write uncertain drop -> retained on activeAcceptedTurn
+      vi.spyOn(daemon.protocolManager, "sendMessage").mockImplementationOnce(async (_s, _p, opts) => {
+        opts?.onBeforePromptWrite?.();
+        return { queued: false, steered: false, dispatchOutcome: "uncertain", error: "eof" };
+      });
+      await daemon.sendInputToSession(owner.id, "Uncertain steer", {
+        source: { kind: "human" },
+        enter: true,
+      });
+      expect(live.activeAcceptedTurn?.summary).toBe("March inventory; Uncertain steer");
+      expect(live.activeAcceptedTurn?.steeredMessages).toHaveLength(1);
+    });
+
+    it("R25: prepends ONE single-line context note on first explicit follow-up (immediate or queued), keeps raw summary, sends later messages verbatim, and never prepends on restoredFromBoot", async () => {
+      const home = makeTempHome("hq2-r25-followup-");
+      const wires: string[] = [];
+      let activeChild: (EventEmitter & { finish: () => void }) | undefined;
+      const makeChild = () => {
+        const child = new EventEmitter() as EventEmitter & {
+          stdin: PassThrough;
+          stdout: PassThrough;
+          stderr: PassThrough;
+          pid: number;
+          exitCode: number | null;
+          killed: boolean;
+          finish: () => void;
+          kill: () => boolean;
+        };
+        child.stdin = new PassThrough();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.pid = 44444;
+        child.exitCode = null;
+        child.killed = false;
+        let buf = "";
+        child.stdin.on("data", (chunk: Buffer | string) => {
+          buf += chunk.toString();
+          let nl: number;
+          while ((nl = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, nl);
+            buf = buf.slice(nl + 1);
+            if (!line.trim()) continue;
+            const msg = JSON.parse(line) as { type?: string; message?: { content?: string } };
+            if (msg.type === "user" && typeof msg.message?.content === "string") {
+              wires.push(msg.message.content);
+            }
+          }
+        });
+        child.finish = () => {
+          child.stdout.write(`${JSON.stringify({ type: "result", subtype: "success", result: "ok" })}\n`);
+        };
+        child.kill = () => {
+          child.exitCode = 0;
+          child.killed = true;
+          child.emit("close", 0, null);
+          return true;
+        };
+        activeChild = child;
+        return child as unknown as ChildProcess;
+      };
+
+      const d1 = new Hq2Daemon({
+        hq2Home: home,
+        tmux: makeFakeTmux(),
+        boardRouter: new BoardRouter({
+          boardConfig: undefined,
+          useDirectHttp: false,
+          runner: async () => ({ stdout: '{"messages":[]}', stderr: "" }),
+        }),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        harnessRefreshIntervalMs: 0,
+        spawnProtocolProcess: (() => makeChild()) as unknown as SpawnProcessFn,
+      });
+      await d1.start({ listenSocket: false });
+      const owner = await d1.createSession({ name: "reader", harness: "claude", cwd: home });
+      await d1.sendInputToSession(owner.id, "March inventory", { source: { kind: "human" }, enter: true });
+      await d1.sendInputToSession(owner.id, "April forecast", { source: { kind: "human" }, enter: true });
+      await d1.shutdown();
+
+      // Boot 2: interrupted turn is open; send first explicit follow-up, verify single-line R25 note + raw summary
+      const d2 = new Hq2Daemon({
+        hq2Home: home,
+        tmux: makeFakeTmux(),
+        boardRouter: new BoardRouter({
+          boardConfig: undefined,
+          useDirectHttp: false,
+          runner: async () => ({ stdout: '{"messages":[]}', stderr: "" }),
+        }),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        harnessRefreshIntervalMs: 0,
+        spawnProtocolProcess: (() => makeChild()) as unknown as SpawnProcessFn,
+      });
+      await d2.start({ listenSocket: false });
+      cleanups.push(() => d2.shutdown());
+
+      const beforeFollow = wires.length;
+      const follow = "Look at the current result and continue.";
+      const later = "Start the June inventory.";
+      expect(
+        (await d2.sendInputToSession(owner.id, follow, { source: { kind: "human" }, enter: true })).delivered,
+      ).toBe(true);
+      const sentFollow = wires[beforeFollow]!;
+      const [firstLine, ...restLines] = sentFollow.split("\n\n");
+      expect(firstLine).not.toContain("\n");
+      expect(firstLine).toMatch(/interrupted/i);
+      expect(firstLine).toMatch(/inspect/i);
+      expect(firstLine).toContain("March inventory");
+      expect(firstLine).toContain("April forecast");
+      expect(restLines.join("\n\n")).toBe(follow);
+      // Active turn summary stays raw (no boilerplate prefix leaked into state)
+      expect(
+        readDiskState(home).sessions.find((s) => s.id === owner.id)?.activeAcceptedTurn?.summary,
+      ).toBe(follow);
+
+      activeChild!.finish();
+      for (let i = 0; i < 100 && d2.protocolManager.isBusy(owner.id); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(d2.protocolManager.isBusy(owner.id)).toBe(false);
+      expect(
+        (d2.getSnapshot().interruptedTurns ?? []).filter((r) => !r.resolvedAt && r.originalSessionId === owner.id),
+      ).toHaveLength(0);
+
+      // Second ordinary request arrives strictly verbatim
+      expect(
+        (await d2.sendInputToSession(owner.id, later, { source: { kind: "human" }, enter: true })).delivered,
+      ).toBe(true);
+      expect(wires[beforeFollow + 1]).toBe(later);
     });
   });
 });

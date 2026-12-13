@@ -86,6 +86,13 @@ export interface ActiveAcceptedTurn {
   threadId: string;
   sourceMessageId: string;
   summary: string;
+  /** Original turn summary prior to any steered messages being appended (Batch I R24). */
+  baseSummary?: string;
+  /** Messages accepted (or uncertain) as mid-run native steers into this turn (Batch I R24). */
+  steeredMessages?: Array<{
+    sourceMessageId: string;
+    summary: string;
+  }>;
   startedAt: string;
   /** True once the session has posted a reply in `threadId` during this turn. */
   replied?: boolean;

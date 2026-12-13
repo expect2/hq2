@@ -399,6 +399,56 @@ export interface Hq2DaemonOptions {
 // `PidDaemonClassification`, `classifyPidAsHq2Daemon`, and `isPidHq2Daemon` are defined in `./boot.js` and re-exported above.
 
 /**
+ * Combines multiple turn summaries into a single string bounded by `maxChars`, giving every
+ * message a fair share of the budget so short messages keep their full text and long messages
+ * share remaining capacity without crowding out later messages (A105@5 #2 / Batch I R24).
+ */
+export function formatCombinedTurnSummary(
+  rawParts: string[],
+  maxChars = 500,
+  sep = "\n\n",
+): string {
+  const parts = rawParts.map((p) => p.trim()).filter(Boolean);
+  if (parts.length === 0) return "";
+  if (parts.length === 1) return parts[0]!.slice(0, maxChars);
+  const joined = parts.join(sep);
+  if (joined.length <= maxChars) return joined;
+  const totalBudget = Math.max(parts.length, maxChars - sep.length * (parts.length - 1));
+  const budgets = new Array<number>(parts.length).fill(0);
+  let remaining = totalBudget;
+  const unsettled = new Set<number>(parts.map((_, idx) => idx));
+  while (unsettled.size > 0) {
+    const share = Math.max(1, Math.floor(remaining / unsettled.size));
+    let settledShort = false;
+    for (const idx of [...unsettled]) {
+      if (parts[idx]!.length <= share) {
+        budgets[idx] = parts[idx]!.length;
+        remaining -= parts[idx]!.length;
+        unsettled.delete(idx);
+        settledShort = true;
+      }
+    }
+    if (!settledShort) {
+      const remList = [...unsettled];
+      const base = Math.max(1, Math.floor(remaining / remList.length));
+      let extra = remaining - base * remList.length;
+      for (const idx of remList) {
+        budgets[idx] = base + (extra > 0 ? 1 : 0);
+        if (extra > 0) extra -= 1;
+      }
+      unsettled.clear();
+    }
+  }
+  return parts
+    .map((p, idx) => {
+      const b = budgets[idx]!;
+      if (p.length <= b) return p;
+      return b <= 1 ? p.slice(0, b) : `${p.slice(0, b - 1)}…`;
+    })
+    .join(sep);
+}
+
+/**
  * Persistent `hq2d` host supervisor.
  * Owns `~/.hq2/state.json`, private `tmux -L hq2` sessions, crash/reboot `--resume` recovery,
  * native lifecycle hooks, Vercel Board wakeup routing, SSH host proxies, and the Plugin Host.
@@ -423,6 +473,7 @@ export class Hq2Daemon {
   readonly teleportCoordinator: TeleportCoordinator;
   readonly buildId: string;
   pinnedBundles: PinnedRuntimeBundles;
+  private queuedDirectResolvedIds = new Map<string, string[]>();
 
   private readonly distDirOverride?: string;
   private lastPendingUpgradeKey: string | null = null;
@@ -1283,7 +1334,7 @@ export class Hq2Daemon {
             if (
               status === "completed" &&
               completedOperatorFollowUp &&
-              this.resolveDirectInterruptedTurnsForSession(s.id)
+              this.resolveDirectInterruptedTurnsForSession(s.id).length > 0
             ) {
               createdInterruptedTurn = true; // snapshot refresh drops the resolved Activity item
             }
@@ -1334,6 +1385,13 @@ export class Hq2Daemon {
           this.persistProtocolQueue(sessionId);
           this.broadcast({ type: "session.updated", session: s });
         },
+        formatQueuedDirectPrompt: (sessionId, item) => {
+          const s = this.state.sessions.find((x) => x.id === sessionId);
+          if (!s || s.kind === "work" || s.kind === "assistant" || item.restoredFromBoot) {
+            return item.text;
+          }
+          return this.formatDirectInterruptedFollowUpPrompt(s.id, item.text);
+        },
         onBeforeQueuedDirectPromptWrite: (sessionId, item) => {
           const s = this.state.sessions.find((x) => x.id === sessionId);
           if (!s || s.kind === "work" || s.kind === "assistant") return;
@@ -1351,6 +1409,7 @@ export class Hq2Daemon {
               threadId: "",
               sourceMessageId,
               summary,
+              baseSummary: summary,
               startedAt: new Date().toISOString(),
               ...(item.restoredFromBoot ? { restoredFromBoot: true } : {}),
             };
@@ -1358,20 +1417,35 @@ export class Hq2Daemon {
           // A105@3 #1: a queue item persisted before a daemon restart (`restoredFromBoot`)
           // auto-draining on boot is NOT an operator follow-up and MUST NOT resolve an earlier
           // interrupted direct turn on this session.
-          const resolvedEarlier = item.restoredFromBoot
-            ? false
+          const resolvedIds = item.restoredFromBoot
+            ? []
             : this.resolveDirectInterruptedTurnsForSession(s.id);
+          if (resolvedIds.length > 0) {
+            this.queuedDirectResolvedIds.set(sourceMessageId, resolvedIds);
+          }
           this.saveState();
-          if (resolvedEarlier) this.broadcastSnapshot();
+          if (resolvedIds.length > 0) this.broadcastSnapshot();
         },
         onQueuedDirectPromptSettled: (sessionId, item, outcome) => {
-          if (outcome !== "pre_prompt_failed") return;
           const sourceMessageId = item.directTurn?.sourceMessageId;
+          const resolvedIds = sourceMessageId
+            ? this.queuedDirectResolvedIds.get(sourceMessageId)
+            : undefined;
+          if (sourceMessageId) this.queuedDirectResolvedIds.delete(sourceMessageId);
+          if (outcome !== "pre_prompt_failed") return;
           if (!sourceMessageId) return;
           const s = this.state.sessions.find((x) => x.id === sessionId);
+          let changed = false;
           if (s && s.activeAcceptedTurn?.sourceMessageId === sourceMessageId) {
             s.activeAcceptedTurn = undefined;
+            changed = true;
+          }
+          const restored = resolvedIds?.length
+            ? this.restoreResolvedInterruptedTurns(resolvedIds)
+            : false;
+          if (changed || restored) {
             this.saveState();
+            if (restored) this.broadcastSnapshot();
           }
         },
         onTurnCompleted: (sessionId, info) => {
@@ -5183,16 +5257,108 @@ export class Hq2Daemon {
   }
 
   /**
-   * Batch H N1b: prepares durable `activeAcceptedTurn` bookkeeping for an operator direct send
-   * (`hq2 send` with no sender session, or a human composer message). Returns `null` for agent /
-   * automated traffic, empty text, and ephemeral work or assistant sessions (which have their own
-   * interruption handling).
+   * Batch I R24: records a natively steered message inside the running `activeAcceptedTurn`
+   * (updating `summary` via the fair-share 500-char combiner) so a mid-turn crash/restart keeps
+   * every accepted message identifiable in ONE Activity item.
+   */
+  private attachSteeredMessageToActiveTurn(
+    session: AgentSession,
+    sourceMessageId: string,
+    rawSummary: string,
+  ): boolean {
+    const turn = session.activeAcceptedTurn;
+    const summary = rawSummary.trim().slice(0, 500);
+    if (!turn || !summary) return false;
+    const baseSummary = (turn.baseSummary ?? turn.summary).trim();
+    turn.baseSummary = baseSummary;
+    const steered = (turn.steeredMessages ??= []);
+    if (steered.some((m) => m.sourceMessageId === sourceMessageId)) return false;
+    steered.push({ sourceMessageId, summary });
+    turn.summary = formatCombinedTurnSummary(
+      [baseSummary, ...steered.map((m) => m.summary)],
+      500,
+      "; ",
+    );
+    return true;
+  }
+
+  /**
+   * Batch I R24: removes a previously attached steered message from `activeAcceptedTurn` when
+   * the native steer was refused/rejected before writing (or fell back to queueing).
+   */
+  private removeSteeredMessageFromActiveTurn(
+    session: AgentSession,
+    sourceMessageId: string,
+  ): boolean {
+    const turn = session.activeAcceptedTurn;
+    if (!turn?.steeredMessages?.length) return false;
+    const before = turn.steeredMessages.length;
+    turn.steeredMessages = turn.steeredMessages.filter(
+      (m) => m.sourceMessageId !== sourceMessageId,
+    );
+    if (turn.steeredMessages.length === before) return false;
+    const baseSummary = (turn.baseSummary ?? "").trim();
+    if (turn.steeredMessages.length === 0) {
+      delete turn.steeredMessages;
+      turn.summary = baseSummary.slice(0, 500);
+    } else {
+      turn.summary = formatCombinedTurnSummary(
+        [baseSummary, ...turn.steeredMessages.map((m) => m.summary)],
+        500,
+        "; ",
+      );
+    }
+    return true;
+  }
+
+  /** Returns all currently unresolved direct `InterruptedTurnRecord`s for `sessionId`. */
+  private getUnresolvedDirectInterruptedTurns(sessionId: string): InterruptedTurnRecord[] {
+    return (this.state.interruptedTurns ?? []).filter(
+      (r) => !r.resolvedAt && r.kind === "direct" && r.originalSessionId === sessionId,
+    );
+  }
+
+  /**
+   * Batch I R25: prepends ONE concise single-line context note to the first explicit operator
+   * follow-up that resolves unresolved direct `InterruptedTurnRecord`(s) on `sessionId`, so the
+   * agent knows its prior turn was interrupted and inspects prior state before continuing.
+   * Returns `prompt` verbatim when there are no unresolved direct interrupted items.
+   */
+  private formatDirectInterruptedFollowUpPrompt(sessionId: string, prompt: string): string {
+    const unresolved = this.getUnresolvedDirectInterruptedTurns(sessionId);
+    if (unresolved.length === 0) return prompt;
+    const seen = new Set<string>();
+    const summaries: string[] = [];
+    for (const rec of unresolved) {
+      const normalized = rec.summary.replace(/\s+/g, " ").trim();
+      if (normalized && !seen.has(normalized)) {
+        seen.add(normalized);
+        summaries.push(normalized);
+      }
+    }
+    const excerpt = formatCombinedTurnSummary(summaries, 240, "; ");
+    const reason = unresolved.some((r) => r.daemonInterrupted) ? " by an hq2 restart" : "";
+    const note = excerpt
+      ? `[hq2 note: your previous turn ("${excerpt}") was interrupted${reason}; inspect its state before continuing.]`
+      : `[hq2 note: your previous turn was interrupted${reason}; inspect its state before continuing.]`;
+    return `${note}\n\n${prompt}`;
+  }
+
+  /**
+   * Batch H N1b + Batch I R24/R25: prepares durable `activeAcceptedTurn` bookkeeping for an
+   * operator direct send (`hq2 send` with no sender session, a human composer message, or
+   * explicit `session.steer`). Returns `null` for agent / automated traffic, empty text, and
+   * ephemeral work or assistant sessions (which have their own interruption handling).
    *
    * `onBeforePromptWrite` runs right before the prompt reaches the runner (never for queued sends):
-   * it records the direct turn unless another accepted turn already owns the run (a steer into a
-   * Board turn), resolves any earlier interrupted direct turn on this session (the operator has
-   * followed up), and saves immediately. `settle` undoes the bookkeeping when the send was
-   * rejected before the prompt was written.
+   * - Starting a fresh turn (`!session.activeAcceptedTurn`): records the direct turn, resolves
+   *   any earlier interrupted direct turn on this session (the operator has followed up), and
+   *   saves immediately.
+   * - Steering into a running turn (`session.activeAcceptedTurn` already set): attaches this
+   *   message to `activeAcceptedTurn.steeredMessages` (fair-share 500-char summary) and saves
+   *   immediately so a mid-turn crash/restart keeps every accepted message visible (R24).
+   * `rollbackSteer` and `settle` undo only this message's bookkeeping when rejected/refused
+   * before writing (or when a steer fell back to queueing).
    */
   private prepareDirectAcceptedTurn(
     session: AgentSession,
@@ -5200,7 +5366,9 @@ export class Hq2Daemon {
     options?: { source?: import("../shared/protocol.js").UserMessageSource; directTurnSummary?: string },
   ): {
     meta: { sourceMessageId: string; summary: string };
+    formatFreshTurnPrompt: (text: string) => string;
     onBeforePromptWrite: () => void;
+    rollbackSteer: () => void;
     settle: (res?: {
       queued?: boolean;
       steered?: boolean;
@@ -5215,12 +5383,25 @@ export class Hq2Daemon {
     const summary = (options?.directTurnSummary ?? input).trim().slice(0, 500);
     if (!summary) return null;
     const sourceMessageId = `direct:${randomUUID()}`;
-    let wrote = false;
+    let attachedMode: "new" | "steered" | null = null;
+    let resolvedRecordIds: string[] = [];
+    const rollbackSteer = () => {
+      if (attachedMode !== "steered") return;
+      attachedMode = null;
+      if (this.removeSteeredMessageFromActiveTurn(session, sourceMessageId)) {
+        this.saveState();
+      }
+    };
     return {
       meta: { sourceMessageId, summary },
+      formatFreshTurnPrompt: (text: string) =>
+        this.formatDirectInterruptedFollowUpPrompt(session.id, text),
       onBeforePromptWrite: () => {
-        wrote = true;
+        if (attachedMode === "steered") {
+          rollbackSteer();
+        }
         if (!session.activeAcceptedTurn) {
+          attachedMode = "new";
           session.activeAcceptedTurn = {
             kind: "direct",
             conversationId: `direct:${session.id}`,
@@ -5228,24 +5409,54 @@ export class Hq2Daemon {
             threadId: "",
             sourceMessageId,
             summary,
+            baseSummary: summary,
             startedAt: new Date().toISOString(),
           };
+          resolvedRecordIds = this.resolveDirectInterruptedTurnsForSession(session.id);
+          this.saveState();
+          if (resolvedRecordIds.length > 0) this.broadcastSnapshot();
+        } else {
+          attachedMode = "steered";
+          this.attachSteeredMessageToActiveTurn(session, sourceMessageId, summary);
+          this.saveState();
         }
-        const resolvedEarlier = this.resolveDirectInterruptedTurnsForSession(session.id);
-        this.saveState();
-        if (resolvedEarlier) this.broadcastSnapshot();
       },
+      rollbackSteer,
       settle: (res) => {
-        if (!wrote) return;
+        if (!attachedMode) return;
+        if (attachedMode === "steered") {
+          const steerDidNotStick =
+            !res ||
+            res.rejected === true ||
+            res.queued === true ||
+            ((res.dispatchOutcome === "pre_prompt_failed" || res.accepted === false) &&
+              !res.steered);
+          if (steerDidNotStick) {
+            rollbackSteer();
+          }
+          return;
+        }
         const failedBeforeWrite =
           !res ||
           res.rejected === true ||
           ((res.dispatchOutcome === "pre_prompt_failed" || res.accepted === false) &&
             !res.queued &&
             !res.steered);
-        if (failedBeforeWrite && session.activeAcceptedTurn?.sourceMessageId === sourceMessageId) {
-          session.activeAcceptedTurn = undefined;
-          this.saveState();
+        if (failedBeforeWrite) {
+          attachedMode = null;
+          let changed = false;
+          if (session.activeAcceptedTurn?.sourceMessageId === sourceMessageId) {
+            session.activeAcceptedTurn = undefined;
+            changed = true;
+          }
+          const restored = resolvedRecordIds.length
+            ? this.restoreResolvedInterruptedTurns(resolvedRecordIds)
+            : false;
+          resolvedRecordIds = [];
+          if (changed || restored) {
+            this.saveState();
+            if (restored) this.broadcastSnapshot();
+          }
         }
       },
     };
@@ -5398,17 +5609,32 @@ export class Hq2Daemon {
   /**
    * Batch H N1b: a direct (operator) turn's interrupted record stays visible until the operator
    * starts/completes a follow-up turn on that session or resolves it explicitly.
+   * Returns the resolved record IDs so definite pre-write failures can restore them cleanly.
    */
-  private resolveDirectInterruptedTurnsForSession(sessionId: string): boolean {
-    let changed = false;
+  private resolveDirectInterruptedTurnsForSession(sessionId: string): string[] {
+    const resolvedIds: string[] = [];
     const now = new Date().toISOString();
     for (const rec of this.state.interruptedTurns ?? []) {
       if (!rec.resolvedAt && rec.kind === "direct" && rec.originalSessionId === sessionId) {
         rec.resolvedAt = now;
+        resolvedIds.push(rec.id);
+      }
+    }
+    if (resolvedIds.length > 0) this.pruneInterruptedTurns();
+    return resolvedIds;
+  }
+
+  /** Restores previously resolved `InterruptedTurnRecord`s when a follow-up failed before write. */
+  private restoreResolvedInterruptedTurns(recordIds: string[]): boolean {
+    if (recordIds.length === 0) return false;
+    const wanted = new Set(recordIds);
+    let changed = false;
+    for (const rec of this.state.interruptedTurns ?? []) {
+      if (wanted.has(rec.id) && rec.resolvedAt) {
+        rec.resolvedAt = undefined;
         changed = true;
       }
     }
-    if (changed) this.pruneInterruptedTurns();
     return changed;
   }
 
@@ -13063,7 +13289,12 @@ export class Hq2Daemon {
           steerIfBusy,
           analyticsId: directAnalyticsId,
           ...(directTurn
-            ? { onBeforePromptWrite: directTurn.onBeforePromptWrite, directTurn: directTurn.meta }
+            ? {
+                onBeforePromptWrite: directTurn.onBeforePromptWrite,
+                onSteerRollback: directTurn.rollbackSteer,
+                formatFreshTurnPrompt: directTurn.formatFreshTurnPrompt,
+                directTurn: directTurn.meta,
+              }
             : {}),
         });
         directTurn?.settle(res);
@@ -13118,7 +13349,14 @@ export class Hq2Daemon {
             source: options?.source,
             steerIfBusy,
             analyticsId: directAnalyticsId,
-            ...(directTurn ? { onBeforePromptWrite: directTurn.onBeforePromptWrite } : {}),
+            ...(directTurn
+              ? {
+                  onBeforePromptWrite: directTurn.onBeforePromptWrite,
+                  onSteerRollback: directTurn.rollbackSteer,
+                  formatFreshTurnPrompt: directTurn.formatFreshTurnPrompt,
+                  directTurn: directTurn.meta,
+                }
+              : {}),
           });
           directTurn?.settle(res);
           recordHumanDirectSend(res?.steered ? "steered" : res?.queued ? "queued" : "immediate");
@@ -13135,11 +13373,16 @@ export class Hq2Daemon {
     if (options?.literal === false) {
       await this.tmux.sendKey(session.tmuxSession, input);
     } else {
-      await this.tmux.sendText(session.tmuxSession, input, options?.enter ?? true);
-      if (!isPermissionKey && input.trim().length > 0) {
-        const tmuxDirectTurn = this.prepareDirectAcceptedTurn(session, input, options);
-        tmuxDirectTurn?.onBeforePromptWrite();
-      }
+      const tmuxDirectTurn =
+        !isPermissionKey && input.trim().length > 0
+          ? this.prepareDirectAcceptedTurn(session, input, options)
+          : null;
+      const textToSend =
+        tmuxDirectTurn && !session.activeAcceptedTurn
+          ? tmuxDirectTurn.formatFreshTurnPrompt(input)
+          : input;
+      await this.tmux.sendText(session.tmuxSession, textToSend, options?.enter ?? true);
+      tmuxDirectTurn?.onBeforePromptWrite();
       if (!isPermissionKey && input.trim().length > 0 && options?.source?.kind === "human" && this.isAnalyticsEnabled()) {
         const interactiveAnalyticsId = randomUUID();
         this.trackAnalytics({
@@ -13200,10 +13443,22 @@ export class Hq2Daemon {
     const session = resolved.session;
     if (session.runtimeMode === "protocol" && this.supportsProtocol(session.harness)) {
       const steerAnalyticsId = input.trim() && this.isAnalyticsEnabled() ? randomUUID() : undefined;
+      const directTurn = this.prepareDirectAcceptedTurn(session, input, {
+        source: { kind: "human" },
+      });
       const res = await this.protocolManager.steerTurn(session, input, {
         source: { kind: "human" },
         analyticsId: steerAnalyticsId,
+        ...(directTurn
+          ? {
+              onBeforePromptWrite: directTurn.onBeforePromptWrite,
+              onSteerRollback: directTurn.rollbackSteer,
+              formatFreshTurnPrompt: directTurn.formatFreshTurnPrompt,
+              directTurn: directTurn.meta,
+            }
+          : {}),
       });
+      directTurn?.settle(res);
       if (steerAnalyticsId && (res.steered || res.queued) && this.isAnalyticsEnabled()) {
         this.trackAnalytics({
           type: "message.sent",
@@ -13216,9 +13471,13 @@ export class Hq2Daemon {
         });
         this.registerDirectMessageAnalytics(steerAnalyticsId, session);
       }
-      return res;
+      return { steered: res.steered, queued: res.queued };
     }
-    await this.sendInputToSession(session.id, input, { literal: true, enter: true });
+    await this.sendInputToSession(session.id, input, {
+      source: { kind: "human" },
+      literal: true,
+      enter: true,
+    });
     return { steered: true, queued: false };
   }
 
@@ -14183,6 +14442,15 @@ export class Hq2Daemon {
                       this.roleAssignmentKey(effectiveEvent.roleConversationId!, id),
                     )
                   : [];
+              const lastSteerMsg = effectiveEvent.messages?.[effectiveEvent.messages.length - 1];
+              const boardSteerSourceId =
+                effectiveEvent.messageId?.trim() || lastSteerMsg?.id?.trim() || effectiveEvent.id;
+              const boardSteerSummary = (
+                effectiveEvent.summary?.trim() ||
+                lastSteerMsg?.text?.trim() ||
+                ""
+              ).slice(0, 500);
+              let attachedBoardSteer = false;
               for (const k of steerRoleKeys) this.inFlightRoleSubmittingKeys.add(k);
               let steerOutcome;
               try {
@@ -14192,16 +14460,23 @@ export class Hq2Daemon {
                   {
                     source: { kind: "board", channel: ch, label: effectiveEvent.reason },
                     expectedRunSeq,
-                    ...(steerRoleKeys.length > 0 || extraOpts?.onBeforePromptWrite
-                      ? {
-                          onBeforePromptWrite: () => {
-                            if (steerRoleKeys.length > 0) {
-                              this.markRoleWakeupsSubmitting(session.id, [effectiveEvent]);
-                            }
-                            extraOpts?.onBeforePromptWrite?.();
-                          },
-                        }
-                      : {}),
+                    onBeforePromptWrite: () => {
+                      if (steerRoleKeys.length > 0) {
+                        this.markRoleWakeupsSubmitting(session.id, [effectiveEvent]);
+                      }
+                      if (
+                        boardSteerSummary &&
+                        this.attachSteeredMessageToActiveTurn(
+                          session,
+                          boardSteerSourceId,
+                          boardSteerSummary,
+                        )
+                      ) {
+                        attachedBoardSteer = true;
+                        this.saveState();
+                      }
+                      extraOpts?.onBeforePromptWrite?.();
+                    },
                   },
                 );
               } finally {
@@ -14223,6 +14498,12 @@ export class Hq2Daemon {
                 return { delivered: false, steered: false, queued: false, uncertain: true };
               }
               if (steerOutcome.status === "rejected") {
+                if (
+                  attachedBoardSteer &&
+                  this.removeSteeredMessageFromActiveTurn(session, boardSteerSourceId)
+                ) {
+                  this.saveState();
+                }
                 // The Board post already exists and the harness rejected this correction with a
                 // non-overlap error (already surfaced in the agent's transcript): do NOT queue it
                 // for replay and mark claimed so Board polling does not re-dispatch the same post!
@@ -14234,6 +14515,12 @@ export class Hq2Daemon {
                   rejected: true,
                   ...(steerOutcome.error ? { error: steerOutcome.error } : {}),
                 };
+              }
+              if (
+                attachedBoardSteer &&
+                this.removeSteeredMessageFromActiveTurn(session, boardSteerSourceId)
+              ) {
+                this.saveState();
               }
               // Explicit `"queue"` refusal (turn already ended or explicit overlap refusal):
               // restore any `"submitting"` checkpoint back to `"reserved"` before queueing.
@@ -19944,54 +20231,7 @@ export class Hq2Daemon {
               const parts = directPrompts
                 .map((q) => (q.directTurn?.summary ?? q.text).trim())
                 .filter(Boolean);
-              const MAX_SUMMARY = 500;
-              let summary = "";
-              if (parts.length === 1) {
-                summary = parts[0]!.slice(0, MAX_SUMMARY);
-              } else if (parts.length > 1) {
-                const sep = "\n\n";
-                const joined = parts.join(sep);
-                if (joined.length <= MAX_SUMMARY) {
-                  summary = joined;
-                } else {
-                  // A105@5 #2 / Fable #262: give every message in a combined turn its own share of
-                  // the 500-char budget (short messages keep their full text; long messages share
-                  // the remaining budget) so later requests are never dropped by an earlier long one.
-                  const totalBudget = Math.max(parts.length, MAX_SUMMARY - sep.length * (parts.length - 1));
-                  const budgets = new Array<number>(parts.length).fill(0);
-                  let remaining = totalBudget;
-                  const unsettled = new Set<number>(parts.map((_, idx) => idx));
-                  while (unsettled.size > 0) {
-                    const share = Math.max(1, Math.floor(remaining / unsettled.size));
-                    let settledShort = false;
-                    for (const idx of [...unsettled]) {
-                      if (parts[idx]!.length <= share) {
-                        budgets[idx] = parts[idx]!.length;
-                        remaining -= parts[idx]!.length;
-                        unsettled.delete(idx);
-                        settledShort = true;
-                      }
-                    }
-                    if (!settledShort) {
-                      const remList = [...unsettled];
-                      const base = Math.max(1, Math.floor(remaining / remList.length));
-                      let extra = remaining - base * remList.length;
-                      for (const idx of remList) {
-                        budgets[idx] = base + (extra > 0 ? 1 : 0);
-                        if (extra > 0) extra -= 1;
-                      }
-                      unsettled.clear();
-                    }
-                  }
-                  summary = parts
-                    .map((p, idx) => {
-                      const b = budgets[idx]!;
-                      if (p.length <= b) return p;
-                      return b <= 1 ? p.slice(0, b) : `${p.slice(0, b - 1)}…`;
-                    })
-                    .join(sep);
-                }
-              }
+              const summary = formatCombinedTurnSummary(parts, 500, "\n\n");
               if (summary) {
                 session.activeAcceptedTurn = {
                   kind: "direct",
@@ -20000,6 +20240,7 @@ export class Hq2Daemon {
                   threadId: "",
                   sourceMessageId: firstDirect.directTurn?.sourceMessageId ?? `direct:${randomUUID()}`,
                   summary,
+                  baseSummary: summary,
                   startedAt: new Date().toISOString(),
                 };
                 recordedDirectTurn = true;
