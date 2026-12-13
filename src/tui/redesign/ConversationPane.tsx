@@ -15,7 +15,7 @@ import {
   type ArtifactSummary,
 } from "../../shared/artifacts.js";
 import { getActiveThemeName, T } from "../tokens.js";
-import { displayWidth, truncateToWidth } from "../text-wrap.js";
+import { displayWidth, truncateToWidth, wrapTextLines } from "../text-wrap.js";
 import { KeyHints } from "../ui/KeyHints.js";
 import { Hq2CompactBadge, Hq2Wordmark } from "../wordmark.js";
 import {
@@ -619,9 +619,14 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
                 <text fg={T.ink}>
                   <b>Welcome to hq2.</b>
                 </text>
-                <text fg={T.dim}>
-                  Start a team or standalone agent, or connect Vercel Board for shared team conversations.
-                </text>
+                {wrapTextLines(
+                  "Start a team or standalone agent, or connect Vercel Board for shared team conversations.",
+                  hintWidth,
+                ).map((line, i) => (
+                  <text key={`wsub-${i}`} fg={T.dim} wrapMode="none">
+                    {line}
+                  </text>
+                ))}
               </box>
               {installedClis.length > 0 ? (
                 <text fg={T.dim}>
@@ -632,12 +637,22 @@ const ConversationStreamBody = memo(function ConversationStreamBody(props: {
               ) : noClisInstalled ? (
                 <box flexDirection="column" marginTop={compactWelcome ? 1 : 0}>
                   <text fg={T.warn}>No coding CLIs detected on PATH.</text>
-                  <text fg={T.dim}>
-                    Supported: claude, codex, agy, grok — e.g. npm i -g @anthropic-ai/claude-code or @openai/codex.
-                  </text>
-                  <text fg={T.muted}>
-                    Install one and hq2 will detect it automatically.
-                  </text>
+                  {wrapTextLines(
+                    "Supported: claude, codex, agy, grok — e.g. npm i -g @anthropic-ai/claude-code or @openai/codex.",
+                    hintWidth,
+                  ).map((line, i) => (
+                    <text key={`wcli-${i}`} fg={T.dim} wrapMode="none">
+                      {line}
+                    </text>
+                  ))}
+                  {wrapTextLines(
+                    "Install one and hq2 will detect it automatically.",
+                    hintWidth,
+                  ).map((line, i) => (
+                    <text key={`wauto-${i}`} fg={T.muted} wrapMode="none">
+                      {line}
+                    </text>
+                  ))}
                 </box>
               ) : null}
               <box flexDirection="row" gap={2} marginTop={1}>

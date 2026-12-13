@@ -46,6 +46,8 @@ import {
 
 /** Shown in the transcript when a message reached a busy agent and was handed to it mid-task. */
 export const STEERED_NOTICE = "Arrived while busy · read after this step";
+/** Shown as a dim notice outside the user bubble when hq2 prepended an interruption context note (Batch J R26). */
+export const INTERRUPTED_NOTE_NOTICE = "Noted previous interrupted turn to agent";
 
 export type ProtocolDispatchOutcome = "accepted" | "pre_prompt_failed" | "uncertain";
 
@@ -1558,10 +1560,13 @@ export class ProtocolSessionManager {
       store.push({
         id: store.nextId("u"),
         kind: "user",
-        text: effectivePrompt,
+        text: trimmed,
         source: options?.source,
         timestamp: new Date().toISOString(),
       });
+      if (effectivePrompt !== trimmed) {
+        this.appendNotice(entry.sessionId, INTERRUPTED_NOTE_NOTICE);
+      }
       this.appendNotice(entry.sessionId, STEERED_NOTICE);
       return { status: "steered" };
     };
@@ -1687,6 +1692,7 @@ export class ProtocolSessionManager {
       options?.source,
       options?.analyticsId ? [options.analyticsId] : [],
       options?.onBeforePromptWrite,
+      trimmed,
     );
     if (dispatchOutcome === "accepted") {
       return { queued: false, steered: false };
@@ -1783,6 +1789,7 @@ export class ProtocolSessionManager {
         options?.source,
         options?.analyticsId ? [options.analyticsId] : [],
         options?.onBeforePromptWrite,
+        trimmed,
       );
       if (outcome === "pre_prompt_failed") {
         return {
@@ -2188,15 +2195,20 @@ export class ProtocolSessionManager {
     source?: UserMessageSource,
     analyticsIds: string[] = [],
     onBeforePromptWrite?: () => void,
+    displayText?: string,
   ): Promise<ProtocolDispatchOutcome> {
     const store = this.getStoreForEntry(entry);
+    const shownText = displayText ?? prompt;
     store.push({
       id: store.nextId("u"),
       kind: "user",
-      text: prompt,
+      text: shownText,
       source,
       timestamp: new Date().toISOString(),
     });
+    if (displayText !== undefined && prompt !== displayText) {
+      this.appendNotice(entry.sessionId, INTERRUPTED_NOTE_NOTICE);
+    }
 
     entry.busy = true;
     entry.runSeq += 1;
@@ -2208,7 +2220,7 @@ export class ProtocolSessionManager {
     entry.activeThinkingStartedAt = null;
     entry.activeAction = "Thinking";
     entry.turnStartedAt = new Date().toISOString();
-    entry.activeTurnPrompt = prompt;
+    entry.activeTurnPrompt = shownText;
     entry.activeTurnSource = source;
     entry.activeTurnAnalyticsIds = [...analyticsIds];
     entry.toolsByCallId.clear();
@@ -3207,6 +3219,7 @@ export class ProtocolSessionManager {
         head.source,
         head.analyticsId ? [head.analyticsId] : [],
         beforeWrite,
+        head.text,
       );
       if (isDirectHuman) {
         this.hooks.onQueuedDirectPromptSettled?.(entry.sessionId, head, outcome);

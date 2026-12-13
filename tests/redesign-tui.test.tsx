@@ -6214,10 +6214,16 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     };
 
     try {
-      // Seed an existing local thread root so we can test BOTH the channel composer and the thread composer!
+      // Seed two local thread roots so the team stays on the channel view (avoiding single-thread
+      // auto-landing) and we genuinely test BOTH the channel composer and the thread composer!
       const seedRoot = daemon.workspaceStore.appendLocalMessage(convId, {
         channel: team.boardChannel,
         text: "Seed thread root",
+        by: { name: "you" },
+      });
+      daemon.workspaceStore.appendLocalMessage(convId, {
+        channel: team.boardChannel,
+        text: "Second seed thread",
         by: { name: "you" },
       });
 
@@ -6253,9 +6259,8 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
         try {
           await tui.settle();
           if (surface === "thread") {
-            // Open the seeded local thread and focus the thread reply composer:
-            // From empty main box: Esc (READING on thread list) -> Enter opens the selected thread (focusing panel-composer)
-            await keys(tui, ESC, "\r");
+            // Open the seeded local thread explicitly via Ctrl+K (focusing panel-composer)
+            await keys(tui, CTRL_K, ..."Seed thread root", "\r");
             await tui.settle();
             await tui.settle();
             expect(tui.lastFrame()).toContain("Reply in this thread");
@@ -6357,7 +6362,7 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
           await keys(tui, CTRL_K, ...team.name, "\r");
           await tui.settle();
           if (surface === "thread" && !tui.lastFrame().includes("Reply in this thread")) {
-            await keys(tui, ESC, "\r");
+            await keys(tui, CTRL_K, ..."Seed thread root", "\r");
             await tui.settle();
           }
           expect(tui.lastFrame()).toContain("Switch retry msg");
@@ -6385,6 +6390,91 @@ describe("WorkspaceApp rendered TUI interactions (spec §10)", () => {
     } finally {
       await daemon.shutdown();
       rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it("Batch J N12 & R8: Ctrl+K selecting a team opens the channel (not last thread), and Welcome wraps cleanly at 80x24 without mid-word breaks", async () => {
+    // 1. N12: Ctrl+K team pick posts channel root; explicit thread pick posts thread reply
+    const atlas = {
+      id: "t_atlas_n12",
+      name: "atlas",
+      boardChannel: "hq/atlas",
+      cwd: "/repo",
+      createdAt: "2026-12-01T12:00:00Z",
+    };
+    const other = { ...atlas, id: "t_other_n12", name: "other", boardChannel: "hq/other" };
+    const conversationId = `team:${atlas.id}`;
+    const snap = makeSnapshot({
+      teams: [atlas, other],
+      boardConfigured: false,
+      workspace: { ...createEmptyWorkspaceState(), lastConversationId: conversationId },
+    });
+    const roots = ["March agenda", "April forecast"].map((text, i) => ({
+      id: `local_n12_${i}`,
+      text,
+      localOnly: true as const,
+      by: { name: "you" },
+      channel: atlas.boardChannel,
+      createdAt: atlas.createdAt,
+    }));
+    const send = vi.fn<NonNullable<WorkspaceRedesignBackend["sendLocalConversationPost"]>>(
+      async (params) => ({
+        message: { ...roots[0]!, ...params, id: `local_new_${params.text}` },
+        deliveredSessionIds: [],
+        queuedSessionIds: [],
+      }),
+    );
+    const { backend } = makeBackend(snap, {
+      getLocalMessages: async (cid) => (cid === conversationId ? roots : []),
+      sendLocalConversationPost: send,
+    });
+    const tui = await renderTui(<WorkspaceApp backend={backend} initialSnapshot={snap} cwd="/repo" />, {
+      columns: 140,
+      rows: 34,
+    });
+    const select = (query: string) => keys(tui, CTRL_K, ...query, "\r");
+    try {
+      await tui.settle();
+      await select("March agenda");
+      expect(tui.lastFrame()).toContain("Reply in this thread");
+      await select("#other");
+      await select("#atlas");
+      await keys(tui, "New channel topic", "\r");
+      await select("April forecast");
+      await keys(tui, "Reply about April", "\r");
+      expect(send.mock.calls.map(([p]) => [p.text, p.conversationId, p.threadId ?? null])).toEqual([
+        ["New channel topic", conversationId, null],
+        ["Reply about April", conversationId, roots[1]!.id],
+      ]);
+    } finally {
+      await tui.unmount();
+    }
+
+    // 2. R8: Welcome screen at 80x24 with no CLIs installed wraps cleanly at word boundaries
+    const emptySnap = makeSnapshot({
+      teams: [],
+      sessions: [],
+      boardConfigured: false,
+      harnesses: [
+        { id: "claude", name: "Claude Code", binary: "claude", available: false, source: "builtin" },
+        { id: "codex", name: "Codex CLI", binary: "codex", available: false, source: "builtin" },
+      ],
+    });
+    const { backend: emptyBackend } = makeBackend(emptySnap);
+    const smallTui = await renderTui(
+      <WorkspaceApp backend={emptyBackend} initialSnapshot={emptySnap} cwd="/repo" />,
+      { columns: 80, rows: 24 },
+    );
+    try {
+      await smallTui.settle();
+      const frame = smallTui.lastFrame();
+      expect(frame).toContain("Welcome to hq2.");
+      expect(frame).toContain("@anthropic-ai/claude-code");
+      expect(frame).toContain("@openai/codex.");
+      expect(frame).toContain("automatically.");
+      expect(frame).toContain("New team");
+    } finally {
+      await smallTui.unmount();
     }
   });
 });

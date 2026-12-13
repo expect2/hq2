@@ -4605,7 +4605,9 @@ export function WorkspaceApp({
         detail: `${snapshot.sessions.filter((s) => s.teamId === team.id && s.kind !== "assistant" && s.kind !== "work").length} agents`,
         run: () => {
           setSidebarRevealed(false);
-          openConversationPage({ kind: "team", teamId: team.id }, team.boardChannel);
+          openConversationPage({ kind: "team", teamId: team.id }, team.boardChannel, {
+            preferChannel: true,
+          });
         },
       });
     }
@@ -4617,7 +4619,9 @@ export function WorkspaceApp({
         detail: "group",
         run: () => {
           setSidebarRevealed(false);
-          openConversationPage({ kind: "group", groupId: group.id }, group.boardChannel);
+          openConversationPage({ kind: "group", groupId: group.id }, group.boardChannel, {
+            preferChannel: true,
+          });
         },
       });
     }
@@ -4937,18 +4941,23 @@ export function WorkspaceApp({
 
   /** Opens a team or group: the thread last read there, else its only thread, else its list of threads. */
   const openConversationPage = useCallback(
-    (next: Extract<WorkspaceNavTarget, { kind: "team" | "group" }>, channel: string | undefined) => {
+    (
+      next: Extract<WorkspaceNavTarget, { kind: "team" | "group" }>,
+      channel: string | undefined,
+      opts?: { preferChannel?: boolean },
+    ) => {
       const conv = navTargetToConversationId(next) ?? "";
       setAnsweringRequest(null);
       setTarget(next);
-      const landing = readStateRef.current.lastThreadByConv[conv] ?? null;
+      const landing = opts?.preferChannel ? null : (readStateRef.current.lastThreadByConv[conv] ?? null);
       if (landing) {
         pendingLandingConvRef.current = null;
         openThread(landing, conv);
       } else {
-        // No thread remembered here. Show the page; if it turns out to hold exactly one thread, that thread is
-        // opened as soon as the page's posts are known (see the effect below).
-        pendingLandingConvRef.current = channel ? conv : null;
+        // No thread remembered here (or caller explicitly chose the channel, e.g. Ctrl+K #team; N12).
+        // Show the page; when `preferChannel` is not set and the page turns out to hold exactly one
+        // thread, that thread is opened as soon as the page's posts are known (see the effect below).
+        pendingLandingConvRef.current = !opts?.preferChannel && channel ? conv : null;
         setSidePanel(null);
         setThreadOpenMark(null);
         setFocusRegion("composer");

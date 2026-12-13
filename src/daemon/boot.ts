@@ -1151,18 +1151,20 @@ export async function installBootPersistence(
     serviceFilePath: string;
     uid?: number;
   }): Promise<void> => {
-    // A freshly activated service needs a moment to bind its socket, so poll briefly. Only by default
-    // when a real service manager launched a real daemon: injected `probeSocket` / `execFile`
-    // (simulated launchctl/systemctl) callers get a single check unless they opt in.
+    // A freshly activated service needs a moment to write hq2d.pid and bind its socket, so poll
+    // briefly (Batch H R22 + Batch J R9). Only by default when a real service manager launched a
+    // real daemon: injected `probeSocket` / `execFile` callers get a single check unless they opt in.
     const timeoutMs = Math.max(
       0,
-      params.markerBackfillTimeoutMs ?? (params.probeSocket || params.execFile ? 0 : 2_500),
+      params.markerBackfillTimeoutMs ?? (params.probeSocket || params.execFile ? 0 : 5_000),
     );
     const pollIntervalMs = 100;
     const deadline = Date.now() + timeoutMs;
     // Returns true when polling should stop (marker written or further polling is pointless).
     const attempt = async (): Promise<boolean> => {
-      if (!params.probeSocket && !existsSync(paths.socketPath)) return false;
+      if (!params.probeSocket && (!existsSync(paths.socketPath) || !existsSync(paths.pidPath))) {
+        return false;
+      }
       const remaining = deadline - Date.now();
       const probe = await probeSocket(
         paths.socketPath,
@@ -1948,9 +1950,13 @@ export const HQ2_SHELL_PROFILE_FILES = [".zprofile", ".bash_profile", ".profile"
  */
 export function stripHq2InstallerPathBlock(
   content: string,
-  options?: { binDir?: string },
+  options?: { binDir?: string; homeDir?: string },
 ): { content: string; changed: boolean } {
   const allowedExports = new Set<string>(['export PATH="$HOME/.local/bin:$PATH"']);
+  const homeDir = options?.homeDir?.trim();
+  if (homeDir) {
+    allowedExports.add(`export PATH="${join(homeDir, ".local", "bin")}:$PATH"`);
+  }
   const customBinDir = options?.binDir?.trim();
   if (customBinDir) {
     allowedExports.add(`export PATH="${customBinDir}:$PATH"`);
@@ -2017,6 +2023,7 @@ export function removeHq2InstallerPathBlocks(options?: {
       const before = readFileSync(filePath, "utf8");
       const { content: after, changed } = stripHq2InstallerPathBlock(before, {
         binDir: options?.binDir,
+        homeDir: home,
       });
       if (changed) {
         writeFileSync(filePath, after, "utf8");

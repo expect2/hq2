@@ -1486,6 +1486,24 @@ describe("Batch H N1b — durable accepted-turn recovery across daemon restart",
         (await d2.sendInputToSession(owner.id, later, { source: { kind: "human" }, enter: true })).delivered,
       ).toBe(true);
       expect(wires[beforeFollow + 1]).toBe(later);
+
+      // R26: transcript & streams JSONL keep the operator's exact raw words out of the bubble (no `[hq2 note: ...]`)
+      const transcript = await d2.getSessionTranscript(owner.id);
+      const diskItems: typeof transcript.items = readFileSync(
+        join(home, "streams", `${owner.id}.items.jsonl`),
+        "utf8",
+      )
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      for (const items of [transcript.items, diskItems]) {
+        const humanTexts = items.flatMap((item) =>
+          item.kind === "user" && item.source?.kind === "human" ? [item.text] : [],
+        );
+        expect(humanTexts.slice(-2)).toEqual([follow, later]);
+        expect(humanTexts.some((t) => t.includes("[hq2 note:"))).toBe(false);
+        expect(items.some((item) => item.kind === "notice" && /interrupted/i.test(item.text))).toBe(true);
+      }
     });
 
     it("A106@2 #1: earlier thread reply does not settle a newer steered correction (even on same-ms timestamp), later reply settles it, and a refused steer preserves prior completion", async () => {
