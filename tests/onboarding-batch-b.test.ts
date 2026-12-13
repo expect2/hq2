@@ -685,6 +685,8 @@ describe("N1 — Safe `hq2 daemon` CLI flags & never kill a healthy running daem
 
     // 3. Unmanaged handleDaemonRestart + confirmed hq2d incumbent ignoring SIGTERM past unmanagedExitTimeoutMs:
     //    MUST throw ("did not exit ... incumbent remains in control") and NEVER call waitUnmanaged!
+    //    (Batch H N1a: the busy guard now runs first; this fake incumbent cannot answer
+    //    `daemon.diag`, so without an injected idle inspection the restart is refused as unverified.)
     const waitUnmanaged = vi.fn(async () => 9999);
     await expect(
       handleDaemonRestart([], {
@@ -693,6 +695,24 @@ describe("N1 — Safe `hq2 daemon` CLI flags & never kill a healthy running daem
         hq2Home: home,
         exists: () => false,
         classifyPid: () => "hq2d",
+        waitForUnmanagedReady: waitUnmanaged,
+        unmanagedExitTimeoutMs: 80,
+      }),
+    ).rejects.toThrow(/Could not verify whether hq2d has working agents/);
+    expect(waitUnmanaged).not.toHaveBeenCalled();
+    await expect(
+      handleDaemonRestart([], {
+        platform: "linux",
+        homeDir: home,
+        hq2Home: home,
+        exists: () => false,
+        classifyPid: () => "hq2d",
+        inspectRunningDaemon: async () => ({
+          alive: true,
+          pid: incumbentPid,
+          buildId: null,
+          workingSessionsCount: 0,
+        }),
         waitForUnmanagedReady: waitUnmanaged,
         unmanagedExitTimeoutMs: 80,
       }),

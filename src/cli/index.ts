@@ -4442,6 +4442,25 @@ export async function handleDaemonRestart(
     return { stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
   };
 
+  /**
+   * Batch H N1a: shared busy/unverified guard run BEFORE restarting ANY live hq2d (managed
+   * launchd `kickstart -k` / `bootout+bootstrap`, systemd `restart`, unmanaged PID-mismatch
+   * handover and unmanaged direct SIGTERM). `--force-restart` / `--force` bypasses it. On refusal
+   * it throws before any service command or signal is issued.
+   */
+  const assertSafeToRestartLiveDaemon = async (): Promise<void> => {
+    if (forceRestart) return;
+    const runningInfo = deps?.inspectRunningDaemon
+      ? await deps.inspectRunningDaemon()
+      : await inspectRunningDaemonForUpgrade({ hq2Home: paths.home });
+    if (!runningInfo || runningInfo.inspectionFailed) {
+      throw new Error(UNVERIFIED_DAEMON_SKIP_RESTART_MESSAGE);
+    }
+    if (runningInfo.alive && runningInfo.workingSessionsCount > 0) {
+      throw new Error(formatWorkingAgentsSkipRestartMessage(runningInfo.workingSessionsCount));
+    }
+  };
+
   const runVerifiedHandover = async (opts: {
     manager: "launchd" | "systemd";
     serviceFilePath: string;
@@ -4474,17 +4493,7 @@ export async function handleDaemonRestart(
         // ignore
       }
     } else {
-      if (!forceRestart) {
-        const runningInfo = deps?.inspectRunningDaemon
-          ? await deps.inspectRunningDaemon()
-          : await inspectRunningDaemonForUpgrade({ hq2Home: paths.home });
-        if (!runningInfo || runningInfo.inspectionFailed) {
-          throw new Error(UNVERIFIED_DAEMON_SKIP_RESTART_MESSAGE);
-        }
-        if (runningInfo.alive && runningInfo.workingSessionsCount > 0) {
-          throw new Error(formatWorkingAgentsSkipRestartMessage(runningInfo.workingSessionsCount));
-        }
-      }
+      await assertSafeToRestartLiveDaemon();
       const term = await terminateVerifiedIncumbentDaemon({
         pid: opts.incumbentPid,
         classifyPid,
@@ -4647,6 +4656,8 @@ export async function handleDaemonRestart(
           }
         }
 
+        // Batch H N1a: never kill a busy (or unverifiable) launchd-managed hq2d.
+        await assertSafeToRestartLiveDaemon();
         if (pendingUpgrade?.serviceConfigChanged) {
           reloadLaunchd();
         } else {
@@ -4816,6 +4827,8 @@ export async function handleDaemonRestart(
           return;
         }
 
+        // Batch H N1a: never restart a busy (or unverifiable) systemd-managed hq2d.
+        await assertSafeToRestartLiveDaemon();
         startOrRestartSystemd("restart");
         const newPid = await waitForSupervisedDaemonReady({
           hq2Home: paths.home,
@@ -4879,9 +4892,14 @@ export async function handleDaemonRestart(
         `Refusing to restart live unsandboxed hq2d (pid ${existing.pid}) from inside a sandbox.`,
       );
     } else if (existing.alive) {
+      // Batch H N1a: never SIGTERM a busy (or unverifiable) unmanaged hq2d.
+      await assertSafeToRestartLiveDaemon();
+      const sendSignal =
+        deps?.signalPid ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal));
+      const pidStillAlive = deps?.isPidAlive;
       let exited = false;
       try {
-        process.kill(existing.pid, "SIGTERM");
+        sendSignal(existing.pid, "SIGTERM");
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
         if (code === "ESRCH") {
@@ -4895,13 +4913,20 @@ export async function handleDaemonRestart(
       if (!exited) {
         const deadline = Date.now() + unmanagedExitTimeoutMs;
         while (true) {
-          try {
-            process.kill(existing.pid, 0);
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+          if (pidStillAlive) {
+            if (!pidStillAlive(existing.pid)) {
               exited = true;
+              break;
             }
-            break;
+          } else {
+            try {
+              process.kill(existing.pid, 0);
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+                exited = true;
+              }
+              break;
+            }
           }
           if (Date.now() >= deadline) {
             break;
