@@ -105,6 +105,8 @@ irm https://raw.githubusercontent.com/expect2/hq2/main/install.ps1 | iex
 
 *(From a local clone, run `./install.sh` or `.\install.ps1`.)*
 
+**macOS note:** `hq2d` runs as a per-user LaunchAgent, so on your first GUI login after installing, macOS shows a standard "Background Items Added — hq2" notification; this is expected. (Over SSH before anyone has logged in at the Mac, `hq2d` starts after that first login.)
+
 **Upgrading:** Re-run the install command above. If an already-open older (pre-Batch-D) TUI window shows a `kill <pid>` build-mismatch banner, that instruction is obsolete — run `hq2 restart` once agents are idle, then relaunch `hq2`.
 
 **Uninstall:** Run `hq2 uninstall` to stop `hq2d` and remove the boot service, `~/.local/bin/hq2` symlink, and agent skill links while keeping `~/.hq2` data (add `--purge` to delete `~/.hq2` as well).

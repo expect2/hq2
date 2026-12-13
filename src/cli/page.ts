@@ -374,6 +374,15 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
     }
 
     case "run": {
+      if (positionals.length > 0 && !flags.has("json-stdin")) {
+        throw new Error(
+          [
+            `hq2 page run does not accept positional code (got: ${JSON.stringify(positionals.join(" "))}).`,
+            "Pipe a JSON payload with the code on stdin via --json-stdin instead (run `hq2 page run --help` for usage):",
+            '  printf \'%s\' \'{"threadId":"<threadId>","code":"return 6 * 7;"}\' | hq2 page run --json-stdin',
+          ].join("\n"),
+        );
+      }
       if (isStdinTty) {
         throw new Error(
           [

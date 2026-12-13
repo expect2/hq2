@@ -46,6 +46,8 @@ import {
 } from "../daemon/supervisor.js";
 import {
   connectOrStartDaemonSocket,
+  detectMacPreLoginGuiDomain,
+  formatMacPreLoginHint,
   Hq2Client,
   inspectExistingDaemonPid,
   resolveDaemonEndpoint,
@@ -389,7 +391,7 @@ export async function runCli(argv: string[]): Promise<void> {
           });
           diag = await client.call<Record<string, unknown>>("daemon.diag");
         } catch (err) {
-          const diagnosis = formatDaemonConnectFailureDiagnosis(err);
+          const diagnosis = await diagnoseDoctorConnectFailure(err);
           if (diagnosis) {
             throw new Error(diagnosis);
           }
@@ -2099,6 +2101,47 @@ async function handleHost(client: Hq2Client, args: string[]): Promise<void> {
   throw new Error("Usage: hq2 host add | ls | doctor | rm");
 }
 
+/**
+ * Local-only `hq2 board read <channel>`: mirrors the daemon's `board post` error when Vercel Board is
+ * not configured and no local team or group matches `<channel>`. Returns `null` when the channel
+ * resolves locally, when Board is configured, or for explicit `team:` / `group:` / `standalone:` refs.
+ */
+export function formatMissingLocalBoardChannelError(
+  snap: Pick<DaemonSnapshot, "teams" | "workspace" | "boardConfigured" | "boardStatus">,
+  channelArg: string,
+): string | null {
+  if (snap.boardConfigured || snap.boardStatus) return null;
+  const cleaned = channelArg.trim().replace(/^#/, "");
+  if (!cleaned) return null;
+  if (/^(?:standalone|group|team):/i.test(cleaned)) return null;
+  const norm = cleaned;
+  const hqNorm = norm.startsWith("hq/") ? norm : `hq/${norm}`;
+  const lower = norm.toLowerCase();
+  const normCh = (ch: string) => ch.trim().replace(/^#/, "");
+  const workspace = snap.workspace;
+  const removed = new Set(
+    (workspace?.removedGroupChannels ?? []).map((ch) => ch.trim().toLowerCase().replace(/^#/, "")),
+  );
+  const groups = (workspace?.groups ?? []).filter(
+    (g) => !removed.has(normCh(g.boardChannel).toLowerCase()),
+  );
+  const teams = snap.teams ?? [];
+  const matches = (entry: { id: string; name: string; boardChannel: string }) => {
+    const ch = normCh(entry.boardChannel);
+    return ch === norm || ch === hqNorm || entry.name.toLowerCase() === lower || entry.id === cleaned;
+  };
+  if (teams.some(matches) || groups.some(matches)) return null;
+  const available = [
+    ...teams.map((t) => `#${normCh(t.boardChannel)}`),
+    ...groups.map((g) => `#${normCh(g.boardChannel)}`),
+  ];
+  const hint =
+    available.length > 0
+      ? `Available local channels: ${[...new Set(available)].sort().join(", ")}.`
+      : "Create a team with `hq2 team start <name>` or connect Vercel Board with `hq2 board setup`.";
+  return `No local team or group matches channel "${channelArg}" (Vercel Board is not configured). ${hint}`;
+}
+
 export async function handleBoard(client: Hq2Client, args: string[]): Promise<void> {
   const [sub, ...rest] = args;
   if (!sub || sub === "status") {
@@ -2284,6 +2327,15 @@ export async function handleBoard(client: Hq2Client, args: string[]): Promise<vo
         ? Math.floor(Number(limitRaw))
         : 25;
     const shown = threads.slice(0, limit);
+    if (shown.length === 0 && channel) {
+      const snap = await client.snapshot().catch(() => undefined);
+      const missingLocalChannelError = snap
+        ? formatMissingLocalBoardChannelError(snap, channel)
+        : null;
+      if (missingLocalChannelError) {
+        throw new Error(missingLocalChannelError);
+      }
+    }
     if (flags.has("json")) {
       console.log(JSON.stringify(shown, null, 2));
       return;
@@ -4950,6 +5002,25 @@ export async function handleDaemonRestart(
   );
 }
 
+export async function diagnoseDoctorConnectFailure(
+  err: unknown,
+  options?: Parameters<typeof formatDaemonConnectFailureDiagnosis>[1] & {
+    uid?: number | null;
+    execFile?: SupervisorExecFile;
+  },
+): Promise<string | null> {
+  const { uid, execFile, ...rest } = options ?? {};
+  let macPreLoginUid = rest.macPreLoginUid;
+  if (macPreLoginUid === undefined && formatDaemonConnectFailureDiagnosis(err, rest) !== null) {
+    macPreLoginUid = await detectMacPreLoginGuiDomain({
+      platform: rest.platform,
+      ...(uid !== undefined ? { uid } : {}),
+      ...(execFile ? { execFile } : {}),
+    });
+  }
+  return formatDaemonConnectFailureDiagnosis(err, { ...rest, macPreLoginUid });
+}
+
 export function formatDaemonConnectFailureDiagnosis(
   err: unknown,
   options?: {
@@ -4957,6 +5028,8 @@ export function formatDaemonConnectFailureDiagnosis(
     inspectPid?: typeof inspectExistingDaemonPid;
     classifyPid?: (pid: number) => PidDaemonClassification;
     platform?: NodeJS.Platform;
+    /** macOS: uid whose launchd GUI domain is absent (nobody logged in yet); swaps restart hints for a login hint. */
+    macPreLoginUid?: number | null;
   },
 ): string | null {
   const errMsg = err instanceof Error ? err.message : String(err);
@@ -4970,6 +5043,18 @@ export function formatDaemonConnectFailureDiagnosis(
   const paths = getHq2Paths(options?.hq2Home);
   const inspectPid = options?.inspectPid ?? inspectExistingDaemonPid;
   const pidInfo = inspectPid(paths.pidPath);
+  const preLoginUid =
+    typeof options?.macPreLoginUid === "number" ? options.macPreLoginUid : null;
+  if (preLoginUid !== null && !pidInfo.sandboxBlocked) {
+    const preLoginKind =
+      pidInfo.pid !== null && pidInfo.alive
+        ? (options?.classifyPid ?? ((pid: number) => classifyPidAsHq2Daemon(pid)))(pidInfo.pid)
+        : "dead";
+    if (preLoginKind === "dead" || preLoginKind === "not_hq2d") {
+      const staleNote = existsSync(paths.pidPath) ? ` (stale ${paths.pidPath} can be removed)` : "";
+      return `hq2d is not running at ${paths.socketPath}: ${formatMacPreLoginHint(preLoginUid)}${staleNote}.`;
+    }
+  }
   if (pidInfo.pid === null && !existsSync(paths.pidPath)) {
     return `hq2d is not running at ${paths.socketPath}. Run hq2 or hq2 restart to start it.`;
   }

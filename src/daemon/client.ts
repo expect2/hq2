@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile as nodeExecFile, spawn } from "node:child_process";
 import {
   closeSync,
   existsSync,
@@ -337,12 +337,101 @@ function shouldAllowOnDemandOnQueryFailure(
 function formatManagerQueryFailedError(
   endpoint: DaemonEndpoint,
   inspection: Extract<EndpointSupervisorInspection, { kind: "manager_query_failed" }>,
+  hooks?: DaemonSupervisorHooks,
 ): Error {
+  if (inspection.manager === "launchd" && isMacPreLoginGuiDomainError(inspection.error)) {
+    const uid = resolvePreLoginUid(inspection.error, hooks?.uid);
+    return new Error(
+      `Refusing to spawn an unmanaged hq2d for ${endpoint.socketPath}: ${formatMacPreLoginHint(uid)} (${inspection.error}).`,
+    );
+  }
   const hint =
     inspection.manager === "systemd" ? " (e.g. missing XDG_RUNTIME_DIR)" : "";
   return new Error(
     `Refusing to spawn an unmanaged hq2d for ${endpoint.socketPath}: hq2's service manager (${inspection.manager}) isn't reachable from this shell${hint} (${inspection.error}); start hq2d from a login session or run \`hq2 restart\`.`,
   );
+}
+
+/**
+ * True when a `launchctl` error shows the per-user GUI domain (`gui/<uid>`) doesn't exist yet —
+ * i.e. the Mac has booted but nobody has logged in at the console (typical over SSH right after a
+ * reboot). The hq2 LaunchAgent only starts once that user logs in, so `hq2 restart` can't help.
+ */
+export function isMacPreLoginGuiDomainError(text: string | null | undefined): boolean {
+  if (!text) return false;
+  if (/Could not find domain|Domain does not support specified action|Bootstrap failed: 125\b/i.test(text)) {
+    return true;
+  }
+  // `No such process` only counts when it is about the gui/<uid> domain itself.
+  return /\bgui\/\d+/.test(text) && /No such process/i.test(text);
+}
+
+/** User-facing hint for the macOS pre-login case (never suggests `hq2 restart`). */
+export function formatMacPreLoginHint(uid: number | string | null | undefined): string {
+  const domain = uid === null || uid === undefined || uid === "" ? "gui/<uid>" : `gui/${uid}`;
+  return `log in at the Mac (launchd ${domain} isn't active yet); the hq2 LaunchAgent starts hq2d once you log in`;
+}
+
+function resolvePreLoginUid(text: string, uid?: number | null): number | string | null {
+  const fromText = /\bgui\/(\d+)/.exec(text)?.[1];
+  if (fromText) return fromText;
+  if (typeof uid === "number") return uid;
+  return typeof process.getuid === "function" ? process.getuid() : null;
+}
+
+function formatManagedPreLoginNote(
+  supervisor: Extract<EndpointSupervisorInspection, { kind: "managed" }>,
+  nudgeError: string | undefined,
+  uid?: number | null,
+): string {
+  if (supervisor.manager !== "launchd" || !isMacPreLoginGuiDomainError(nudgeError)) return "";
+  return ` — ${formatMacPreLoginHint(resolvePreLoginUid(`${supervisor.serviceTarget} ${nudgeError}`, uid))}`;
+}
+
+/**
+ * Probes `launchctl print gui/<uid>` on macOS and returns the uid when the GUI domain is absent
+ * (pre-login), otherwise `null`. Never throws.
+ */
+export async function detectMacPreLoginGuiDomain(options?: {
+  platform?: NodeJS.Platform;
+  uid?: number | null;
+  execFile?: SupervisorExecFile;
+  timeoutMs?: number;
+}): Promise<number | null> {
+  const platform = options?.platform ?? process.platform;
+  if (platform !== "darwin") return null;
+  const uid =
+    options?.uid !== undefined
+      ? options.uid
+      : typeof process.getuid === "function"
+        ? process.getuid()
+        : null;
+  if (uid === null) return null;
+  const exec: SupervisorExecFile =
+    options?.execFile ??
+    ((file, args, execOptions) =>
+      new Promise((resolvePromise, reject) => {
+        nodeExecFile(
+          file,
+          args,
+          { encoding: "utf8", timeout: execOptions?.timeoutMs ?? 3_000 },
+          (err, stdout, stderr) => {
+            if (err) {
+              reject(Object.assign(err, { stdout: String(stdout ?? ""), stderr: String(stderr ?? "") }));
+              return;
+            }
+            resolvePromise({ stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+          },
+        );
+      }));
+  try {
+    await exec("launchctl", ["print", `gui/${uid}`], { timeoutMs: options?.timeoutMs ?? 3_000 });
+    return null;
+  } catch (err) {
+    const e = err as { stderr?: string; stdout?: string; message?: string };
+    const text = `${e?.stderr ?? ""}\n${e?.stdout ?? ""}\n${e?.message ?? ""}`;
+    return isMacPreLoginGuiDomainError(text) ? uid : null;
+  }
 }
 
 export async function connectOrStartDaemonSocket(options?: {
@@ -397,7 +486,7 @@ export async function connectOrStartDaemonSocket(options?: {
       if (Date.now() >= deadline) break;
       await delay(Math.min(100, Math.max(1, deadline - Date.now())));
     }
-    throw formatManagerQueryFailedError(endpoint, supervisor);
+    throw formatManagerQueryFailedError(endpoint, supervisor, hooks);
   }
 
   const canAct = options?.allowStartInsideSession === true || !process.env.HQ2_SESSION_ID;
@@ -430,7 +519,7 @@ export async function connectOrStartDaemonSocket(options?: {
     const detail = lastError instanceof Error ? lastError.message : String(lastError);
     const nudgeNote = nudgeError ? `; supervisor nudge failed: ${nudgeError}` : "";
     throw new Error(
-      `Unable to connect to ${supervisor.manager}-managed hq2d (${supervisor.serviceId}) at ${endpoint.socketPath} after waiting ${waitBudget}ms: ${detail}${nudgeNote}`,
+      `Unable to connect to ${supervisor.manager}-managed hq2d (${supervisor.serviceId}) at ${endpoint.socketPath} after waiting ${waitBudget}ms: ${detail}${nudgeNote}${formatManagedPreLoginNote(supervisor, nudgeError, hooks?.uid)}`,
     );
   }
 
@@ -577,7 +666,7 @@ export class Hq2Client {
         if (Date.now() >= deadline) break;
         await delay(Math.min(120, Math.max(1, deadline - Date.now())));
       }
-      throw formatManagerQueryFailedError(endpoint, supervisor);
+      throw formatManagerQueryFailedError(endpoint, supervisor, this.supervisorHooks);
     }
 
     if (supervisor.kind === "managed") {
@@ -609,7 +698,7 @@ export class Hq2Client {
       const detail = lastError instanceof Error ? lastError.message : String(lastError);
       const nudgeNote = nudgeError ? `; supervisor nudge failed: ${nudgeError}` : "";
       throw new Error(
-        `Unable to connect to ${supervisor.manager}-managed hq2d (${supervisor.serviceId}) at ${this.socketPath} after waiting ${waitBudget}ms: ${detail}${nudgeNote}`,
+        `Unable to connect to ${supervisor.manager}-managed hq2d (${supervisor.serviceId}) at ${this.socketPath} after waiting ${waitBudget}ms: ${detail}${nudgeNote}${formatManagedPreLoginNote(supervisor, nudgeError, this.supervisorHooks?.uid)}`,
       );
     }
 
