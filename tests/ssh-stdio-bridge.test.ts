@@ -248,14 +248,18 @@ describe("Phase 0: SSH --stdio single-daemon socket bridge & non-login PATH", ()
       expect(existsSync(join(hq2Home, "hq2d.pid"))).toBe(false);
       expect(existsSync(join(hq2Home, "hq2d.sock"))).toBe(false);
 
-      const supervised = spawn(process.execPath, [cli, "daemon"], { env, stdio: "ignore" });
+      // Publish the job PID before exec, as a supervisor does. The child can now
+      // query immediately without racing a write in this test process.
+      const supervised = spawn("/bin/sh", [
+        "-c", 'echo "$$" > "$HOME/manager-pid" && exec "$@"',
+        "hq2-test-manager", process.execPath, cli, "daemon",
+      ], { env, stdio: "ignore" });
       cleanups.push(async () => {
         if (supervised.exitCode === null && supervised.signalCode === null) {
           supervised.kill("SIGTERM");
           await waitForExit(supervised).catch(() => supervised.kill("SIGKILL"));
         }
       });
-      writeFileSync(managerPid, String(supervised.pid));
       expect(await waitForSocketReady(hq2Home)).toBe(supervised.pid);
       expect(Number(readFileSync(join(hq2Home, "hq2d.pid"), "utf8"))).toBe(supervised.pid);
 
