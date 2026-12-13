@@ -450,6 +450,11 @@ if [ "${HQ2_SKIP_BOOT:-0}" != "1" ]; then
   if [ "$BOOT_RC" -ne 0 ]; then
     warn "hq2 internal install-boot failed (exit $BOOT_RC); run '$BIN_DIR/hq2 internal install-boot' to retry."
     INSTALL_WARNINGS=$((INSTALL_WARNINGS + 1))
+  elif [ -n "$BOOT_OUT" ]; then
+    BOOT_WARN_COUNT="$(printf "%s\n" "$BOOT_OUT" | grep -Eic '^[[:space:]]*warning:' || true)"
+    if [ "${BOOT_WARN_COUNT:-0}" -gt 0 ]; then
+      INSTALL_WARNINGS=$((INSTALL_WARNINGS + BOOT_WARN_COUNT))
+    fi
   fi
 else
   if [ -f "$HQ2_HOME/hq2d.pid" ]; then

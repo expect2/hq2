@@ -1042,6 +1042,9 @@ if [ "$1" = "internal" ] && [ "$2" = "install-boot" ]; then
     exit 3
   fi
   echo "Installed boot persistence"
+  if [ "\${FAKE_WARN_BOOT:-0}" = "1" ]; then
+    echo "Warning: systemd linger is not enabled for tester — run: sudo loginctl enable-linger tester" >&2
+  fi
   exit 0
 fi
 exit 0
@@ -1133,6 +1136,14 @@ exit 0
     expect(failRun.stderr).toContain("install-skill failed (exit 2)");
     expect(failRun.stderr).toContain("internal install-boot failed (exit 3)");
     expect(failRun.stdout).toContain("2 warning(s)");
+
+    // 3b. R7 (Fable #235 / Astra #236): exit-0 install-boot emitting a Warning: line (e.g. linger)
+    // carries that warning into the final summary instead of ending with bare "Done!" (keeping exit 0).
+    const warnBootRun = runMac({ FAKE_WARN_BOOT: "1" });
+    expect(warnBootRun.status).toBe(0);
+    expect(warnBootRun.stdout).toContain("Warning: systemd linger is not enabled for tester");
+    expect(warnBootRun.stdout).toContain("Done (with 1 warning(s) above)");
+    expect(warnBootRun.stdout).not.toContain("[hq2] Done!");
 
     // 4. F10 & Fable #30: HQ2_SKIP_BOOT=1 ignores stale recycled non-hq2d PIDs, warns for real hq2d
     const hq2Home = join(macHome, ".hq2");
