@@ -5753,7 +5753,10 @@ export class Hq2Daemon {
   private markThreadReplyPosted(
     threadId: string,
     authorSessionId?: string,
-    opts?: { coveredInputId?: string | null; preExistingInterruptedIds?: Set<string> },
+    opts?: {
+      coveredInputId?: string | null;
+      preExistingInterruptedInputById?: Map<string, string>;
+    },
   ): void {
     const cleanTid = threadId.trim();
     if (!cleanTid) return;
@@ -5805,7 +5808,7 @@ export class Hq2Daemon {
           const recLatestInputId = rec.latestSourceMessageId ?? rec.sourceMessageId;
           const coversRecord =
             !hasBoundInput ||
-            Boolean(opts?.preExistingInterruptedIds?.has(rec.id)) ||
+            opts?.preExistingInterruptedInputById?.get(rec.id) === recLatestInputId ||
             (typeof opts?.coveredInputId === "string" &&
               opts.coveredInputId === recLatestInputId);
           if (coversRecord) {
@@ -17845,10 +17848,10 @@ export class Hq2Daemon {
         ? this.getLatestAcceptedInputId(preReplyAuthorSession.activeAcceptedTurn)
         : null
       : undefined;
-    const preExistingInterruptedIds = new Set(
+    const preExistingInterruptedInputById = new Map<string, string>(
       (this.state.interruptedTurns ?? [])
         .filter((r) => !r.resolvedAt && r.threadId === cleanTidForCover)
-        .map((r) => r.id),
+        .map((r) => [r.id, r.latestSourceMessageId ?? r.sourceMessageId]),
     );
 
     if (!this.boardRouter.hasThreadParticipants(threadId)) {
@@ -17882,7 +17885,7 @@ export class Hq2Daemon {
           threadId,
           authorSession.id,
           coveredInputId !== undefined
-            ? { coveredInputId, preExistingInterruptedIds }
+            ? { coveredInputId, preExistingInterruptedInputById }
             : undefined,
         );
       }

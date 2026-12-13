@@ -2033,5 +2033,151 @@ describe("Batch H N1b — durable accepted-turn recovery across daemon restart",
         }
       }
     });
+
+    it("A106@5: stale March ack during resumed owner recovery does not close an existing record updated with April after a second exit", async () => {
+      const home = makeTempHome("hq2-a106v5-resumed-");
+      let activeChild!: EventEmitter & { exitCode: number | null; killed: boolean; kill: () => boolean };
+      const makeChild = () => {
+        const child = new EventEmitter() as EventEmitter & {
+          stdin: PassThrough;
+          stdout: PassThrough;
+          stderr: PassThrough;
+          pid: number;
+          exitCode: number | null;
+          killed: boolean;
+          kill: () => boolean;
+        };
+        child.stdin = new PassThrough();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.pid = 49494;
+        child.exitCode = null;
+        child.killed = false;
+        child.kill = () => {
+          child.exitCode = 0;
+          child.killed = true;
+          child.emit("close", 0, null);
+          return true;
+        };
+        activeChild = child;
+        return child as unknown as ChildProcess;
+      };
+
+      const daemon = new Hq2Daemon({
+        hq2Home: home,
+        tmux: makeFakeTmux(),
+        boardRouter: new BoardRouter({
+          boardConfig: undefined,
+          useDirectHttp: false,
+          runner: async () => ({ stdout: '{"messages":[]}', stderr: "" }),
+        }),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        harnessRefreshIntervalMs: 0,
+        spawnProtocolProcess: (() => makeChild()) as unknown as SpawnProcessFn,
+      });
+      await daemon.start({ listenSocket: false });
+      cleanups.push(() => daemon.shutdown());
+
+      const owner = await daemon.createSession({ name: "reader", harness: "claude", cwd: home });
+      const threadId = "hosted-resumed-owner";
+      const channel = "hq/test-resumed";
+      const sendWake = (id: string, text: string) => {
+        const createdAt = new Date().toISOString();
+        return daemon.sendWakeupToSession(
+          owner.id,
+          {
+            id: `wake-${id}`,
+            messageId: id,
+            channel,
+            threadId,
+            reason: "mention",
+            isHuman: true,
+            author: "operator",
+            receivedAt: createdAt,
+            summary: text,
+            messages: [{ id, author: "operator", text, createdAt }],
+          },
+          text,
+        );
+      };
+      expect((await sendWake("m1", "March inventory")).delivered).toBe(true);
+
+      // Initial crash creates the interrupted record
+      activeChild.exitCode = 1;
+      activeChild.emit("close", 1, null);
+      const openNow = () =>
+        (daemon.getSnapshot().interruptedTurns ?? []).filter(
+          (r) => !r.resolvedAt && r.threadId === threadId,
+        );
+      for (let i = 0; i < 100 && openNow().length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(openNow()).toHaveLength(1);
+      const origRecordId = openNow()[0]!.id;
+
+      // Resume owner -> recovery turn starts owning the same record
+      await daemon.startSession(owner.id);
+      for (
+        let i = 0;
+        i < 100 &&
+        daemon.getSnapshot().sessions.find((s) => s.id === owner.id)?.activeAcceptedTurn
+          ?.recoveryRecordId !== origRecordId;
+        i++
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      let posted!: () => void;
+      let releaseAck!: () => void;
+      const postedP = new Promise<void>((r) => {
+        posted = r;
+      });
+      const ackP = new Promise<void>((r) => {
+        releaseAck = r;
+      });
+      daemon.boardRouter.hasThreadParticipants = () => true;
+      daemon.boardRouter.replyToThread = async (params) => {
+        posted();
+        await ackP;
+        return {
+          id: "owner-reply",
+          channel,
+          threadId,
+          parentId: threadId,
+          text: params.text,
+          createdAt: new Date().toISOString(),
+          by: { name: "reader", profile: owner.boardProfile },
+        };
+      };
+
+      // Owner begins March reply, then April steers, then child exits again before March ack returns
+      const pending = daemon.replyBoardThread(threadId, "March answer.", {
+        asProfile: owner.boardProfile,
+      });
+      await postedP;
+      expect((await sendWake("m2", "April forecast")).steered).toBe(true);
+      activeChild.exitCode = 1;
+      activeChild.emit("exit", 1, null);
+      activeChild.emit("close", 1, null);
+      for (
+        let i = 0;
+        i < 100 && !openNow().some((r) => r.summary.includes("April forecast"));
+        i++
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(openNow()).toHaveLength(1);
+      expect(openNow()[0]!.id).toBe(origRecordId);
+
+      // Releasing the stale March ack MUST keep the updated April record open
+      releaseAck();
+      await pending;
+      expect(openNow()).toHaveLength(1);
+      expect(openNow()[0]!.id).toBe(origRecordId);
+      expect(openNow()[0]!.summary).toContain("April forecast");
+    });
   });
 });
