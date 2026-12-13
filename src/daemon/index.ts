@@ -11124,29 +11124,24 @@ export class Hq2Daemon {
     const presentPartIndices = new Set<number>();
     const matchesPart = (reply: BoardMessage, partIndex: number): boolean => {
       if (reply.by?.profile?.trim().toLowerCase() !== "hq2") return false;
-      const expectedPartKey = this.partDeliveryKey(deliveryKey, partIndex);
       const replyDeliveryLabel = reply.labels?.work_delivery;
-      if (replyDeliveryLabel) {
-        if (replyDeliveryLabel === expectedPartKey) return true;
-        if (partIndex === 0 && chunks.length > 1 && replyDeliveryLabel === `${deliveryKey}:part1`) {
-          return true;
+      if (chunks.length === 1) {
+        if (replyDeliveryLabel) {
+          return replyDeliveryLabel === deliveryKey;
         }
-        // Backward compatibility: a pre-fix daemon may have posted part 2+ with the bare
-        // `deliveryKey` label; only match partIndex >= 1 when the exact chunk text also matches
-        // (never let part 1's shared label falsely satisfy part 2+).
-        if (
-          partIndex >= 1 &&
-          replyDeliveryLabel === deliveryKey &&
-          reply.text.trim() === chunks[partIndex]!.trim()
-        ) {
-          return true;
-        }
-        return false;
+        return reply.text.trim() === normalizedExpected;
       }
-      // For multi-part deliveries, never match unlabelled replies (e.g., an ordinary `work.send`
-      // continuation posted by `hq2` without a `work_delivery` label; A108@3).
-      if (chunks.length > 1) return false;
-      return reply.text.trim() === normalizedExpected;
+      // Multi-part deliveries always carry `work_delivery` (never match unlabelled replies such
+      // as ordinary `work.send` continuations; A108@3). Explicit `:partK` labels match that exact
+      // part; bare pass-key receipts (part 1 or legacy pre-fix continuations) must also match
+      // that part's exact chunk text so legacy part 2 can never be credited as part 1 (A108@4).
+      if (!replyDeliveryLabel) return false;
+      const explicitPartKey = `${deliveryKey}:part${partIndex + 1}`;
+      if (replyDeliveryLabel === explicitPartKey) return true;
+      if (replyDeliveryLabel === deliveryKey) {
+        return reply.text.trim() === chunks[partIndex]!.trim();
+      }
+      return false;
     };
 
     for (let i = 0; i < chunks.length; i++) {

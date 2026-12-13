@@ -3343,5 +3343,44 @@ describe("A32 Part 1 — Helpers as a team resource (Acceptance Tests 1–6)", (
         expect(status).toBe(expected);
       }
     });
+
+    it("A108@4: bare pass-key receipts on multi-part reconcile must match chunk text for every part including part 1", async () => {
+      const { chunkBoardMessage } = await import("../src/daemon/board-message-chunking.js");
+      const key = "hq2:work:w-test:pass:2:helper";
+      const report = `Pass 2\n${"x".repeat(11_000)}\nFinal finding.`;
+      const parts = chunkBoardMessage(report);
+      expect(parts).toHaveLength(2);
+
+      for (const { present, keys } of [
+        { present: [0], keys: [key] },
+        { present: [1], keys: [key] },
+        { present: [0, 1], keys: [key, key] },
+        { present: [1], keys: [`${key}:part2`] },
+      ]) {
+        const replies = present.map((i, n) => ({
+          id: `msg-${i}`,
+          text: parts[i]!,
+          by: { profile: "hq2" },
+          labels: { work_delivery: keys[n]! },
+        }));
+        const daemon = Object.create(Hq2Daemon.prototype) as unknown as {
+          boardRouter: unknown;
+          reconcileDaemonThreadDelivery: (
+            tId: string,
+            txt: string,
+            k: string,
+          ) => Promise<{ status: string; presentPartIndices?: Set<number> }>;
+        };
+        daemon.boardRouter = {
+          getResolvedTarget: () => ({ configured: true }),
+          readThread: async () => ({ authoritative: true, replies }),
+        };
+        const result = await daemon.reconcileDaemonThreadDelivery("board-example", report, key);
+        const matched =
+          result.status === "found" ? [0, 1] : Array.from(result.presentPartIndices ?? []);
+        expect(result.status).toBe(present.length === parts.length ? "found" : "missing");
+        expect(matched).toEqual(present);
+      }
+    });
   });
 });
