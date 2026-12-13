@@ -5273,7 +5273,14 @@ export class Hq2Daemon {
     turn.baseSummary = baseSummary;
     const steered = (turn.steeredMessages ??= []);
     if (steered.some((m) => m.sourceMessageId === sourceMessageId)) return false;
-    steered.push({ sourceMessageId, summary });
+    steered.push({
+      sourceMessageId,
+      summary,
+      attachedAt: new Date().toISOString(),
+      ...(turn.replied ? { priorReplied: true } : {}),
+    });
+    // A new steered input supersedes any earlier reply posted during this turn (A106@2 #1).
+    turn.replied = false;
     turn.summary = formatCombinedTurnSummary(
       [baseSummary, ...steered.map((m) => m.summary)],
       500,
@@ -5285,6 +5292,7 @@ export class Hq2Daemon {
   /**
    * Batch I R24: removes a previously attached steered message from `activeAcceptedTurn` when
    * the native steer was refused/rejected before writing (or fell back to queueing).
+   * Restores `turn.replied` if this was the latest steer and prior completion evidence existed.
    */
   private removeSteeredMessageFromActiveTurn(
     session: AgentSession,
@@ -5292,11 +5300,13 @@ export class Hq2Daemon {
   ): boolean {
     const turn = session.activeAcceptedTurn;
     if (!turn?.steeredMessages?.length) return false;
-    const before = turn.steeredMessages.length;
-    turn.steeredMessages = turn.steeredMessages.filter(
-      (m) => m.sourceMessageId !== sourceMessageId,
-    );
-    if (turn.steeredMessages.length === before) return false;
+    const idx = turn.steeredMessages.findIndex((m) => m.sourceMessageId === sourceMessageId);
+    if (idx < 0) return false;
+    const wasLatest = idx === turn.steeredMessages.length - 1;
+    const [removed] = turn.steeredMessages.splice(idx, 1);
+    if (wasLatest && !turn.replied && removed?.priorReplied) {
+      turn.replied = true;
+    }
     const baseSummary = (turn.baseSummary ?? "").trim();
     if (turn.steeredMessages.length === 0) {
       delete turn.steeredMessages;
@@ -5367,6 +5377,7 @@ export class Hq2Daemon {
   ): {
     meta: { sourceMessageId: string; summary: string };
     formatFreshTurnPrompt: (text: string) => string;
+    formatSteerPrompt: (text: string) => string;
     onBeforePromptWrite: () => void;
     rollbackSteer: () => void;
     settle: (res?: {
@@ -5388,14 +5399,22 @@ export class Hq2Daemon {
     const rollbackSteer = () => {
       if (attachedMode !== "steered") return;
       attachedMode = null;
-      if (this.removeSteeredMessageFromActiveTurn(session, sourceMessageId)) {
+      const removed = this.removeSteeredMessageFromActiveTurn(session, sourceMessageId);
+      const restored = resolvedRecordIds.length
+        ? this.restoreResolvedInterruptedTurns(resolvedRecordIds)
+        : false;
+      resolvedRecordIds = [];
+      if (removed || restored) {
         this.saveState();
+        if (restored) this.broadcastSnapshot();
       }
     };
+    const formatFollowUp = (text: string) =>
+      this.formatDirectInterruptedFollowUpPrompt(session.id, text);
     return {
       meta: { sourceMessageId, summary },
-      formatFreshTurnPrompt: (text: string) =>
-        this.formatDirectInterruptedFollowUpPrompt(session.id, text),
+      formatFreshTurnPrompt: formatFollowUp,
+      formatSteerPrompt: formatFollowUp,
       onBeforePromptWrite: () => {
         if (attachedMode === "steered") {
           rollbackSteer();
@@ -5418,7 +5437,11 @@ export class Hq2Daemon {
         } else {
           attachedMode = "steered";
           this.attachSteeredMessageToActiveTurn(session, sourceMessageId, summary);
+          // A fresh human message steered into a running turn (e.g. during a restoredFromBoot
+          // queue drain) is still an explicit operator follow-up (A106@2 #2 / Fable #288 #2).
+          resolvedRecordIds = this.resolveDirectInterruptedTurnsForSession(session.id);
           this.saveState();
+          if (resolvedRecordIds.length > 0) this.broadcastSnapshot();
         }
       },
       rollbackSteer,
@@ -5576,16 +5599,34 @@ export class Hq2Daemon {
     if (turn.kind === "direct" || !turn.threadId) return false;
     const found = this.workspaceStore.findLocalThread(turn.threadId);
     if (!found) return false;
-    const startedMs = Date.parse(turn.startedAt);
+    const lastSteer = turn.steeredMessages?.[turn.steeredMessages.length - 1];
+    const latestSourceId = lastSteer?.sourceMessageId ?? turn.sourceMessageId;
+    const latestInputIdx = found.thread.replies.findIndex((m) => m.id === latestSourceId);
+    let cutoffMs = Date.parse(turn.startedAt);
+    for (const s of turn.steeredMessages ?? []) {
+      const ms = s.attachedAt ? Date.parse(s.attachedAt) : NaN;
+      if (Number.isFinite(ms) && (!Number.isFinite(cutoffMs) || ms > cutoffMs)) {
+        cutoffMs = ms;
+      }
+    }
     const profile = session.boardProfile?.toLowerCase();
-    return found.thread.replies.some((m) => {
+    return found.thread.replies.some((m, idx) => {
       const local = m as { sessionId?: string };
       const byThisSession =
         local.sessionId === session.id ||
         (Boolean(profile) && m.by?.profile?.toLowerCase() === profile);
       if (!byThisSession) return false;
+      // When the latest accepted input is stored in `found.thread.replies`, rely on stored
+      // message order first so same-millisecond timestamp ties never conflate an earlier reply
+      // with a reply posted after the steered correction (A106@2 #1 / Astra #290).
+      if (latestInputIdx >= 0) {
+        return idx > latestInputIdx;
+      }
       const createdMs = Date.parse(m.createdAt);
-      return !Number.isFinite(startedMs) || !Number.isFinite(createdMs) || createdMs >= startedMs;
+      if (lastSteer) {
+        return Number.isFinite(cutoffMs) && Number.isFinite(createdMs) && createdMs >= cutoffMs;
+      }
+      return !Number.isFinite(cutoffMs) || !Number.isFinite(createdMs) || createdMs >= cutoffMs;
     });
   }
 
@@ -13293,6 +13334,7 @@ export class Hq2Daemon {
                 onBeforePromptWrite: directTurn.onBeforePromptWrite,
                 onSteerRollback: directTurn.rollbackSteer,
                 formatFreshTurnPrompt: directTurn.formatFreshTurnPrompt,
+                formatSteerPrompt: directTurn.formatSteerPrompt,
                 directTurn: directTurn.meta,
               }
             : {}),
@@ -13354,6 +13396,7 @@ export class Hq2Daemon {
                   onBeforePromptWrite: directTurn.onBeforePromptWrite,
                   onSteerRollback: directTurn.rollbackSteer,
                   formatFreshTurnPrompt: directTurn.formatFreshTurnPrompt,
+                  formatSteerPrompt: directTurn.formatSteerPrompt,
                   directTurn: directTurn.meta,
                 }
               : {}),
@@ -13377,10 +13420,9 @@ export class Hq2Daemon {
         !isPermissionKey && input.trim().length > 0
           ? this.prepareDirectAcceptedTurn(session, input, options)
           : null;
-      const textToSend =
-        tmuxDirectTurn && !session.activeAcceptedTurn
-          ? tmuxDirectTurn.formatFreshTurnPrompt(input)
-          : input;
+      const textToSend = tmuxDirectTurn
+        ? tmuxDirectTurn.formatFreshTurnPrompt(input)
+        : input;
       await this.tmux.sendText(session.tmuxSession, textToSend, options?.enter ?? true);
       tmuxDirectTurn?.onBeforePromptWrite();
       if (!isPermissionKey && input.trim().length > 0 && options?.source?.kind === "human" && this.isAnalyticsEnabled()) {
@@ -13454,6 +13496,7 @@ export class Hq2Daemon {
               onBeforePromptWrite: directTurn.onBeforePromptWrite,
               onSteerRollback: directTurn.rollbackSteer,
               formatFreshTurnPrompt: directTurn.formatFreshTurnPrompt,
+              formatSteerPrompt: directTurn.formatSteerPrompt,
               directTurn: directTurn.meta,
             }
           : {}),

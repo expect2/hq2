@@ -92,6 +92,10 @@ export interface ActiveAcceptedTurn {
   steeredMessages?: Array<{
     sourceMessageId: string;
     summary: string;
+    /** ISO timestamp when this steer was attached (Batch I A106@2). */
+    attachedAt?: string;
+    /** Prior `replied` flag before this steer was attached, so a refused steer restores completion evidence. */
+    priorReplied?: boolean;
   }>;
   startedAt: string;
   /** True once the session has posted a reply in `threadId` during this turn. */

@@ -1487,5 +1487,226 @@ describe("Batch H N1b — durable accepted-turn recovery across daemon restart",
       ).toBe(true);
       expect(wires[beforeFollow + 1]).toBe(later);
     });
+
+    it("A106@2 #1: earlier thread reply does not settle a newer steered correction (even on same-ms timestamp), later reply settles it, and a refused steer preserves prior completion", async () => {
+      const home = makeTempHome("hq2-r24-thread-order-");
+      const makeChild = () => {
+        const child = new EventEmitter() as EventEmitter & {
+          stdin: PassThrough;
+          stdout: PassThrough;
+          stderr: PassThrough;
+          pid: number;
+          exitCode: number | null;
+          killed: boolean;
+          kill: () => boolean;
+        };
+        child.stdin = new PassThrough();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.pid = 45454;
+        child.exitCode = null;
+        child.killed = false;
+        child.kill = () => {
+          child.exitCode = 0;
+          child.killed = true;
+          child.emit("close", 0, null);
+          return true;
+        };
+        return child as unknown as ChildProcess;
+      };
+
+      const d1 = new Hq2Daemon({
+        hq2Home: home,
+        tmux: makeFakeTmux(),
+        boardRouter: new BoardRouter({
+          boardConfig: undefined,
+          useDirectHttp: false,
+          runner: async () => ({ stdout: '{"messages":[]}', stderr: "" }),
+        }),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        harnessRefreshIntervalMs: 0,
+        spawnProtocolProcess: (() => makeChild()) as unknown as SpawnProcessFn,
+      });
+      await d1.start({ listenSocket: false });
+      const owner = await d1.createSession({ name: "reader", harness: "claude", cwd: home });
+      const conversationId = `standalone:${owner.id}`;
+      const rootPost = await d1.sendLocalConversationPost({ conversationId, text: "March inventory" });
+      const threadId = rootPost.message.id;
+
+      // Owner replies to March while turn is still running -> replied=true
+      await d1.replyBoardThread(threadId, "March count done.", { asProfile: owner.boardProfile });
+      const liveSession = d1.getSnapshot().sessions.find((s) => s.id === owner.id)!;
+      expect(liveSession.activeAcceptedTurn?.replied).toBe(true);
+
+      // A refused steer preserves prior completion evidence (`replied=true`)
+      vi.spyOn(d1.protocolManager, "tryNativeSteerOutcome").mockResolvedValueOnce({
+        status: "rejected",
+        error: "rejected",
+      });
+      await d1.sendLocalConversationPost({ conversationId, threadId, text: "Refused steer" });
+      expect(liveSession.activeAcceptedTurn?.replied).toBe(true);
+
+      // Accepted steer resets `replied` to false
+      const correction = await d1.sendLocalConversationPost({
+        conversationId,
+        threadId,
+        text: "April forecast",
+      });
+      expect(correction.steeredSessionIds).toContain(owner.id);
+      expect(liveSession.activeAcceptedTurn?.replied).toBe(false);
+
+      // Force identical createdAt timestamps between the earlier reply and April to prove stored order wins
+      const local = d1.workspaceStore.findLocalThread(threadId)!;
+      const sameTs = "2026-12-13T02:00:00.000Z";
+      for (const r of local.thread.replies) r.createdAt = sameTs;
+      d1.workspaceStore.save();
+      await d1.shutdown();
+
+      // Restart: earlier reply MUST NOT settle April
+      const d2 = new Hq2Daemon({
+        hq2Home: home,
+        tmux: makeFakeTmux(),
+        boardRouter: new BoardRouter({
+          boardConfig: undefined,
+          useDirectHttp: false,
+          runner: async () => ({ stdout: '{"messages":[]}', stderr: "" }),
+        }),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        harnessRefreshIntervalMs: 0,
+        spawnProtocolProcess: (() => makeChild()) as unknown as SpawnProcessFn,
+      });
+      await d2.start({ listenSocket: false });
+      cleanups.push(() => d2.shutdown());
+      const open = (d2.getSnapshot().interruptedTurns ?? []).filter(
+        (r) => !r.resolvedAt && r.threadId === threadId,
+      );
+      expect(open).toHaveLength(1);
+      expect(open[0]!.summary).toContain("April forecast");
+    });
+
+    it("A106@2 #2: explicit operator follow-up steered into a running restoredFromBoot turn carries the R25 note and resolves March (and restores March on refusal)", async () => {
+      const home = makeTempHome("hq2-r25-busy-followup-");
+      const wires: string[] = [];
+      const makeChild = () => {
+        const child = new EventEmitter() as EventEmitter & {
+          stdin: PassThrough;
+          stdout: PassThrough;
+          stderr: PassThrough;
+          pid: number;
+          exitCode: number | null;
+          killed: boolean;
+          kill: () => boolean;
+        };
+        child.stdin = new PassThrough();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.pid = 46464;
+        child.exitCode = null;
+        child.killed = false;
+        let buf = "";
+        child.stdin.on("data", (chunk: Buffer | string) => {
+          buf += chunk.toString();
+          let nl: number;
+          while ((nl = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, nl);
+            buf = buf.slice(nl + 1);
+            if (!line.trim()) continue;
+            const msg = JSON.parse(line) as { type?: string; message?: { content?: string } };
+            if (msg.type === "user" && typeof msg.message?.content === "string") {
+              wires.push(msg.message.content);
+            }
+          }
+        });
+        child.kill = () => {
+          child.exitCode = 0;
+          child.killed = true;
+          child.emit("close", 0, null);
+          return true;
+        };
+        return child as unknown as ChildProcess;
+      };
+
+      const d1 = new Hq2Daemon({
+        hq2Home: home,
+        tmux: makeFakeTmux(),
+        boardRouter: new BoardRouter({
+          boardConfig: undefined,
+          useDirectHttp: false,
+          runner: async () => ({ stdout: '{"messages":[]}', stderr: "" }),
+        }),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        harnessRefreshIntervalMs: 0,
+        spawnProtocolProcess: (() => makeChild()) as unknown as SpawnProcessFn,
+      });
+      await d1.start({ listenSocket: false });
+      const owner = await d1.createSession({ name: "reader", harness: "claude", cwd: home });
+      await d1.sendInputToSession(owner.id, "March inventory", { source: { kind: "human" }, enter: true });
+      await d1.sendInputToSession(owner.id, "April forecast", {
+        source: { kind: "human" },
+        enter: true,
+        delivery: "queue",
+      });
+      await d1.shutdown();
+
+      // Boot 2: April drains from restoredFromBoot while March stays open
+      const d2 = new Hq2Daemon({
+        hq2Home: home,
+        tmux: makeFakeTmux(),
+        boardRouter: new BoardRouter({
+          boardConfig: undefined,
+          useDirectHttp: false,
+          runner: async () => ({ stdout: '{"messages":[]}', stderr: "" }),
+        }),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        harnessRefreshIntervalMs: 0,
+        spawnProtocolProcess: (() => makeChild()) as unknown as SpawnProcessFn,
+      });
+      await d2.start({ listenSocket: false });
+      cleanups.push(() => d2.shutdown());
+      for (let i = 0; i < 100 && !wires.includes("April forecast"); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(wires).toContain("April forecast");
+      expect(d2.protocolManager.isBusy(owner.id)).toBe(true);
+      expect(
+        (d2.getSnapshot().interruptedTurns ?? []).filter((r) => !r.resolvedAt && r.originalSessionId === owner.id),
+      ).toHaveLength(1);
+
+      // Refused busy steer MUST restore March as unresolved
+      vi.spyOn(d2.protocolManager, "sendMessage").mockImplementationOnce(async (_s, _p, opts) => {
+        opts?.onBeforePromptWrite?.();
+        opts?.onSteerRollback?.();
+        return { queued: false, steered: false, accepted: false, rejected: true, error: "rejected" };
+      });
+      await d2.sendInputToSession(owner.id, "Refused follow-up", { source: { kind: "human" }, enter: true });
+      expect(
+        (d2.getSnapshot().interruptedTurns ?? []).filter((r) => !r.resolvedAt && r.originalSessionId === owner.id),
+      ).toHaveLength(1);
+
+      // Accepted busy steer carries R25 note and resolves March
+      const follow = "Look at the current result and continue.";
+      const res = await d2.sendInputToSession(owner.id, follow, { source: { kind: "human" }, enter: true });
+      expect(res.steered).toBe(true);
+      const lastWire = wires[wires.length - 1]!;
+      expect(lastWire.endsWith(follow)).toBe(true);
+      expect(lastWire).toContain("March inventory");
+      expect(lastWire).toMatch(/interrupted/i);
+      expect(lastWire).toMatch(/inspect/i);
+      expect(
+        (d2.getSnapshot().interruptedTurns ?? []).filter((r) => !r.resolvedAt && r.originalSessionId === owner.id),
+      ).toHaveLength(0);
+    });
   });
 });

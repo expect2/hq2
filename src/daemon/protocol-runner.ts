@@ -1578,6 +1578,7 @@ export class ProtocolSessionManager {
       onBeforePromptWrite?: () => void;
       onSteerRollback?: () => void;
       formatFreshTurnPrompt?: (text: string) => string;
+      formatSteerPrompt?: (text: string) => string;
       directTurn?: { sourceMessageId: string; summary: string };
     },
   ): Promise<{
@@ -1609,7 +1610,8 @@ export class ProtocolSessionManager {
     ) {
       const expectedRunSeq = entry.runSeq;
       attemptedSteerSeq = ++entry.nextSteerSeq;
-      const outcome = await this.tryNativeSteerOutcome(session, trimmed, {
+      const steerText = options?.formatSteerPrompt ? options.formatSteerPrompt(trimmed) : trimmed;
+      const outcome = await this.tryNativeSteerOutcome(session, steerText, {
         source: options?.source,
         expectedRunSeq,
         steerSeq: attemptedSteerSeq,
@@ -1722,6 +1724,7 @@ export class ProtocolSessionManager {
       onBeforePromptWrite?: () => void;
       onSteerRollback?: () => void;
       formatFreshTurnPrompt?: (text: string) => string;
+      formatSteerPrompt?: (text: string) => string;
       directTurn?: { sourceMessageId: string; summary: string };
     },
   ): Promise<{
@@ -1789,7 +1792,8 @@ export class ProtocolSessionManager {
     }
 
     if (entry.driver?.supportsSteer && entry.driver.steerTurn) {
-      const outcome = await this.tryNativeSteerOutcome(session, trimmed, {
+      const steerText = options?.formatSteerPrompt ? options.formatSteerPrompt(trimmed) : trimmed;
+      const outcome = await this.tryNativeSteerOutcome(session, steerText, {
         source: options?.source,
         analyticsId: options?.analyticsId,
         onBeforePromptWrite: options?.onBeforePromptWrite,
