@@ -104,10 +104,14 @@ export class TmuxController {
       return stdout;
     } catch (err) {
       if (options?.ignoreError) return "";
-      const e = err as { stderr?: string; message?: string };
-      throw new Error(
-        `tmux ${fullArgs.join(" ")} failed: ${(e.stderr ?? e.message ?? String(err)).trim()}`,
-      );
+      const e = err as { stderr?: string; message?: string; code?: string | number };
+      const rawStderr = typeof e.stderr === "string" ? e.stderr.trim() : "";
+      const error = new Error(
+        `tmux ${fullArgs.join(" ")} failed: ${(rawStderr || e.message || String(err)).trim()}`,
+      ) as Error & { tmuxStderr?: string; tmuxCode?: string | number };
+      if (rawStderr) error.tmuxStderr = rawStderr;
+      if (e.code !== undefined) error.tmuxCode = e.code;
+      throw error;
     }
   }
 

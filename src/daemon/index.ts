@@ -19941,14 +19941,57 @@ export class Hq2Daemon {
               session.kind !== "assistant"
             ) {
               const firstDirect = directPrompts[0]!;
-              const summary =
-                directPrompts.length === 1
-                  ? (firstDirect.directTurn?.summary ?? firstDirect.text).trim().slice(0, 500)
-                  : directPrompts
-                      .map((q) => (q.directTurn?.summary ?? q.text).trim())
-                      .filter(Boolean)
-                      .join("\n\n")
-                      .slice(0, 500);
+              const parts = directPrompts
+                .map((q) => (q.directTurn?.summary ?? q.text).trim())
+                .filter(Boolean);
+              const MAX_SUMMARY = 500;
+              let summary = "";
+              if (parts.length === 1) {
+                summary = parts[0]!.slice(0, MAX_SUMMARY);
+              } else if (parts.length > 1) {
+                const sep = "\n\n";
+                const joined = parts.join(sep);
+                if (joined.length <= MAX_SUMMARY) {
+                  summary = joined;
+                } else {
+                  // A105@5 #2 / Fable #262: give every message in a combined turn its own share of
+                  // the 500-char budget (short messages keep their full text; long messages share
+                  // the remaining budget) so later requests are never dropped by an earlier long one.
+                  const totalBudget = Math.max(parts.length, MAX_SUMMARY - sep.length * (parts.length - 1));
+                  const budgets = new Array<number>(parts.length).fill(0);
+                  let remaining = totalBudget;
+                  const unsettled = new Set<number>(parts.map((_, idx) => idx));
+                  while (unsettled.size > 0) {
+                    const share = Math.max(1, Math.floor(remaining / unsettled.size));
+                    let settledShort = false;
+                    for (const idx of [...unsettled]) {
+                      if (parts[idx]!.length <= share) {
+                        budgets[idx] = parts[idx]!.length;
+                        remaining -= parts[idx]!.length;
+                        unsettled.delete(idx);
+                        settledShort = true;
+                      }
+                    }
+                    if (!settledShort) {
+                      const remList = [...unsettled];
+                      const base = Math.max(1, Math.floor(remaining / remList.length));
+                      let extra = remaining - base * remList.length;
+                      for (const idx of remList) {
+                        budgets[idx] = base + (extra > 0 ? 1 : 0);
+                        if (extra > 0) extra -= 1;
+                      }
+                      unsettled.clear();
+                    }
+                  }
+                  summary = parts
+                    .map((p, idx) => {
+                      const b = budgets[idx]!;
+                      if (p.length <= b) return p;
+                      return b <= 1 ? p.slice(0, b) : `${p.slice(0, b - 1)}…`;
+                    })
+                    .join(sep);
+                }
+              }
               if (summary) {
                 session.activeAcceptedTurn = {
                   kind: "direct",
@@ -19975,12 +20018,32 @@ export class Hq2Daemon {
                 err && typeof err === "object"
                   ? (err as { tmuxSendStage?: string }).tmuxSendStage
                   : undefined;
-              const errMsg = err instanceof Error ? err.message : String(err);
+              const tmuxStderr =
+                err &&
+                typeof err === "object" &&
+                typeof (err as { tmuxStderr?: unknown }).tmuxStderr === "string"
+                  ? (err as { tmuxStderr: string }).tmuxStderr
+                  : undefined;
+              const tmuxCode =
+                err && typeof err === "object"
+                  ? (err as { tmuxCode?: string | number }).tmuxCode
+                  : undefined;
+              // A105@5 #1 / Fable #262: classify definite pre-write refusal strictly from structured
+              // tmux stderr or ENOENT process code — NEVER scan `tmux ... failed:` argv strings
+              // (which embed user prompt text) and NEVER match bare "refused" / "no such".
+              const rawErrMsg = err instanceof Error ? err.message : String(err);
+              const diagnosticText =
+                tmuxStderr !== undefined
+                  ? tmuxStderr
+                  : /^tmux\s+.*\s+failed:/i.test(rawErrMsg)
+                    ? ""
+                    : rawErrMsg;
               const isDefinitePreWrite =
                 stage === "literal" &&
-                /can't find (pane|session|window)|no server running|session not found|no such|ENOENT|refused/i.test(
-                  errMsg,
-                );
+                (tmuxCode === "ENOENT" ||
+                  /can't find (?:pane|session|window)|no server running on|error connecting to .*\((?:No such file or directory|Connection refused)\)|session not found/i.test(
+                    diagnosticText,
+                  ));
               if (isDefinitePreWrite) {
                 // Definite pre-write refusal (zero bytes reached pane): atomically restore the
                 // batch ahead of any new arrivals and clear the tentative active turn so retry works.

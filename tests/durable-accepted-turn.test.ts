@@ -1079,5 +1079,86 @@ describe("Batch H N1b — durable accepted-turn recovery across daemon restart",
         }
       }
     });
+
+    it("A105@5 #1 & #2 + Fable #260 #2: ignores user prompt wording when classifying tmux errors, gives every combined message a fair summary share, and preserves restoredFromBoot across silent requeues", async () => {
+      for (const mode of ["ordinary-wording", "long-first"] as const) {
+        const home = makeTempHome(`hq2-n1b-tmux-ack-${mode}-`);
+        const tmux = makeFakeTmux();
+        vi.spyOn(tmux, "hasSession").mockResolvedValue(true);
+        const daemon = new Hq2Daemon({
+          hq2Home: home,
+          tmux,
+          boardRouter: new BoardRouter({
+            boardConfig: undefined,
+            runner: async () => ({ stdout: JSON.stringify({ messages: [] }), stderr: "" }),
+            useDirectHttp: false,
+          }),
+          enableBoardPolling: false,
+          enablePlugins: false,
+          installGlobalHooks: false,
+          watchdogIntervalMs: 60_000,
+          harnessRefreshIntervalMs: 0,
+        });
+        cleanups.push(() => daemon.shutdown({ stopSessions: true }));
+        await daemon.start({ listenSocket: false });
+
+        const owner = await daemon.createSession({ name: "reader", harness: "claude", cwd: home });
+        const live = (await daemon.prepareAttachSession(owner.id)).session;
+        live.status = "working";
+        live.attachedClients = 1;
+        live.harnessSessionId = undefined;
+
+        const first =
+          mode === "ordinary-wording"
+            ? "Explain why the meeting request was refused with no such target"
+            : `March ${"meeting notes ".repeat(45)}`;
+        const second = "Schedule the April meeting";
+        for (const text of [first, second]) {
+          expect(
+            (await daemon.sendInputToSession(owner.id, text, { source: { kind: "human" }, enter: true }))
+              .queued,
+          ).toBe(true);
+        }
+
+        live.status = "completed";
+        live.attachedClients = 0;
+
+        // Simulate TmuxController.run wrapping the literal prompt in its formatted Error message
+        // while `tmuxStderr` only says "acknowledgement lost".
+        const transport = Object.create(TmuxController.prototype) as TmuxController & {
+          run: (args: string[]) => Promise<string>;
+        };
+        transport.run = async (args: string[]) => {
+          const err = new Error(`tmux -L private ${args.join(" ")} failed: acknowledgement lost`) as Error & {
+            tmuxStderr?: string;
+            tmuxCode?: number;
+          };
+          err.tmuxStderr = "acknowledgement lost";
+          err.tmuxCode = 1;
+          throw err;
+        };
+        vi.spyOn(tmux, "sendText").mockImplementation((name, text, enter) =>
+          transport.sendText(name, text, enter, { enterDelayMs: 0 }),
+        );
+
+        await daemon.flushQueuedWakeups(owner.id).catch(() => false);
+        const disk = readDiskState(home);
+        expect(disk.protocolQueues?.[owner.id] ?? []).toEqual([]);
+        const open = (disk.interruptedTurns ?? []).filter((r) => !r.resolvedAt);
+        expect(open).toHaveLength(1);
+        expect(open[0]).toMatchObject({ uncertainDispatch: true, manualInspectOnly: true });
+        expect(open[0]!.summary.length).toBeLessThanOrEqual(500);
+        expect(open[0]!.summary).toContain(first.slice(0, 5));
+        expect(open[0]!.summary).toContain(second);
+
+        // Verify `restoredFromBoot` survives takeQueuedPromptsSilent -> prependQueuedPromptsSilent
+        daemon.protocolManager.restoreQueue(live, [{ text: "Boot prompt", source: { kind: "human" } }]);
+        const taken = daemon.protocolManager.takeQueuedPromptsSilent(owner.id);
+        expect(taken[0]?.restoredFromBoot).toBe(true);
+        daemon.protocolManager.prependQueuedPromptsSilent(owner.id, taken);
+        const takenAgain = daemon.protocolManager.takeQueuedPromptsSilent(owner.id);
+        expect(takenAgain[0]?.restoredFromBoot).toBe(true);
+      }
+    });
   });
 });

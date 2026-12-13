@@ -1407,19 +1407,23 @@ export class ProtocolSessionManager {
   /**
    * Removes and returns all queued prompts WITHOUT firing `onQueueChanged`, so callers can
    * atomically persist queue removal and ownership transfer (`activeAcceptedTurn`) in one
-   * `saveState()` commit (A105@4).
+   * `saveState()` commit (A105@4). Preserves `restoredFromBoot` across round-trip requeues
+   * (Fable #260 #2).
    */
-  takeQueuedPromptsSilent(sessionId: string): QueuedPrompt[] {
+  takeQueuedPromptsSilent(
+    sessionId: string,
+  ): Array<QueuedPrompt & { restoredFromBoot?: boolean }> {
     const entry = this.entries.get(sessionId);
     if (!entry || entry.queue.length === 0) return [];
     return entry.queue
       .splice(0, entry.queue.length)
-      .map(({ text, source, queuedAt, preserveAcrossRestart, directTurn }) => ({
+      .map(({ text, source, queuedAt, preserveAcrossRestart, directTurn, restoredFromBoot }) => ({
         text,
         source,
         queuedAt,
         ...(preserveAcrossRestart ? { preserveAcrossRestart: true } : {}),
         ...(directTurn ? { directTurn: { ...directTurn } } : {}),
+        ...(restoredFromBoot ? { restoredFromBoot: true } : {}),
       }));
   }
 
@@ -1428,7 +1432,10 @@ export class ProtocolSessionManager {
    * messages WITHOUT firing `onQueueChanged`, used to roll back a definite pre-write refusal
    * atomically in a single `saveState()` commit (A105@4).
    */
-  prependQueuedPromptsSilent(sessionId: string, items: QueuedPrompt[]): void {
+  prependQueuedPromptsSilent(
+    sessionId: string,
+    items: Array<QueuedPrompt & { restoredFromBoot?: boolean }>,
+  ): void {
     if (items.length === 0) return;
     const entry = this.entries.get(sessionId);
     if (!entry) return;
