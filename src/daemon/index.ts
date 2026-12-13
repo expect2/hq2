@@ -5734,21 +5734,54 @@ export class Hq2Daemon {
     }
   }
 
-  private markThreadReplyPosted(threadId: string, authorSessionId?: string): void {
+  /** Returns the ID of the latest accepted input (initial message or latest steer) on `turn`. */
+  private getLatestAcceptedInputId(turn: ActiveAcceptedTurn): string {
+    const steered = turn.steeredMessages;
+    return steered && steered.length > 0
+      ? steered[steered.length - 1]!.sourceMessageId
+      : turn.sourceMessageId;
+  }
+
+  private markThreadReplyPosted(
+    threadId: string,
+    authorSessionId?: string,
+    opts?: { coveredInputId?: string | null },
+  ): void {
     const cleanTid = threadId.trim();
     if (!cleanTid) return;
     let dirty = false;
     if (authorSessionId) {
       const session = this.state.sessions.find((s) => s.id === authorSessionId);
-      if (session?.activeAcceptedTurn?.threadId === cleanTid) {
-        if (!this.isSessionHostLocal(session)) {
-          // Remote turn (Astra #231): the observed reply is the confirmed completion; nothing
-          // local will ever emit a completion status for it.
-          session.activeAcceptedTurn = undefined;
-        } else {
-          session.activeAcceptedTurn.replied = true;
+      const turn = session?.activeAcceptedTurn;
+      if (session && turn?.threadId === cleanTid) {
+        const hasBoundInput = Boolean(opts && "coveredInputId" in opts);
+        const latestInputId = this.getLatestAcceptedInputId(turn);
+        if (!hasBoundInput || opts?.coveredInputId === latestInputId) {
+          if (!this.isSessionHostLocal(session)) {
+            // Remote turn (Astra #231): the observed reply is the confirmed completion; nothing
+            // local will ever emit a completion status for it.
+            session.activeAcceptedTurn = undefined;
+          } else {
+            turn.replied = true;
+          }
+          dirty = true;
+        } else if (typeof opts?.coveredInputId === "string" && turn.steeredMessages?.length) {
+          // A newer steered input arrived while this reply acknowledgement was in flight
+          // (A106@3 #1): keep `turn.replied = false` so the newer input stays recoverable,
+          // and record `priorReplied` on the following steer so rollback preserves completion.
+          if (turn.sourceMessageId === opts.coveredInputId) {
+            turn.steeredMessages[0]!.priorReplied = true;
+            dirty = true;
+          } else {
+            const idx = turn.steeredMessages.findIndex(
+              (m) => m.sourceMessageId === opts.coveredInputId,
+            );
+            if (idx >= 0 && idx + 1 < turn.steeredMessages.length) {
+              turn.steeredMessages[idx + 1]!.priorReplied = true;
+              dirty = true;
+            }
+          }
         }
-        dirty = true;
       }
     }
     const now = new Date().toISOString();
@@ -17778,6 +17811,21 @@ export class Hq2Daemon {
       return hq2Delivery ? { ...msg, hq2Delivery } : msg;
     }
 
+    const cleanProfile = options?.asProfile?.trim().replace(/^@/, "");
+    // Bind this reply to the exact latest accepted input on `authorSession.activeAcceptedTurn`
+    // BEFORE awaiting hosted Board I/O so a delayed acknowledgement never marks a newer steered
+    // correction as answered (A106@3 #1).
+    const preReplyAuthorSession = cleanProfile
+      ? this.getMergedSessions().find(
+          (s) => s.boardProfile?.toLowerCase() === cleanProfile.toLowerCase(),
+        )
+      : undefined;
+    const coveredInputId: string | null | undefined = preReplyAuthorSession
+      ? preReplyAuthorSession.activeAcceptedTurn?.threadId === threadId.trim()
+        ? this.getLatestAcceptedInputId(preReplyAuthorSession.activeAcceptedTurn)
+        : null
+      : undefined;
+
     if (!this.boardRouter.hasThreadParticipants(threadId)) {
       await this.boardRouter.readThread(threadId, { tail: 20 }).catch(() => null);
     }
@@ -17790,7 +17838,6 @@ export class Hq2Daemon {
       idempotencyKey: options?.idempotencyKey,
     });
     if (msg) {
-      const cleanProfile = options?.asProfile?.trim().replace(/^@/, "");
       if (!cleanProfile) {
         await this.handleAuthorizedHumanChannelActivity(
           msg.channel || this.resolveChannelForThread(threadId),
@@ -17798,13 +17845,19 @@ export class Hq2Daemon {
       }
       const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
       await this.handleSingleHelperThreadMessage(msg);
-      const authorSession = cleanProfile
-        ? this.getMergedSessions().find(
-            (s) => s.boardProfile?.toLowerCase() === cleanProfile.toLowerCase(),
-          )
-        : undefined;
+      const authorSession =
+        preReplyAuthorSession ??
+        (cleanProfile
+          ? this.getMergedSessions().find(
+              (s) => s.boardProfile?.toLowerCase() === cleanProfile.toLowerCase(),
+            )
+          : undefined);
       if (authorSession) {
-        this.markThreadReplyPosted(threadId, authorSession.id);
+        this.markThreadReplyPosted(
+          threadId,
+          authorSession.id,
+          coveredInputId !== undefined ? { coveredInputId } : undefined,
+        );
       }
       this.recordThreadDeliveryAnalytics(threadId, hq2Delivery, {
         isHuman: !cleanProfile,

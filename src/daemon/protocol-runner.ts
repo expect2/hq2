@@ -1479,7 +1479,9 @@ export class ProtocolSessionManager {
       expectedRunSeq?: number;
       steerSeq?: number;
       analyticsId?: string;
+      formatPrompt?: (text: string) => string;
       onBeforePromptWrite?: () => void;
+      onRollback?: () => void;
     },
   ): Promise<{ status: "steered" | "queue" | "rejected" | "uncertain"; error?: string }> {
     const trimmed = prompt.trim();
@@ -1508,6 +1510,9 @@ export class ProtocolSessionManager {
       ) {
         return { status: "queue" };
       }
+      // Format the steer text INSIDE the serialized steerChain so concurrent operator follow-ups
+      // observe resolution state left by earlier steers in exact dispatch order (A106@3 #2).
+      const effectivePrompt = options?.formatPrompt ? options.formatPrompt(trimmed) : trimmed;
       let writeTriggered = false;
       const onBeforePromptWrite = options?.onBeforePromptWrite
         ? () => {
@@ -1518,7 +1523,7 @@ export class ProtocolSessionManager {
       let res: boolean | { rejected: true; error?: string } | { uncertain: true; error?: string };
       try {
         res = await entry.driver.steerTurn(
-          trimmed,
+          effectivePrompt,
           options?.source,
           steerSeq,
           onBeforePromptWrite ? { onBeforePromptWrite } : undefined,
@@ -1530,6 +1535,7 @@ export class ProtocolSessionManager {
             error: err instanceof Error ? err.message : String(err),
           };
         }
+        options?.onRollback?.();
         return { status: "queue" };
       }
       if (typeof res === "object" && res !== null) {
@@ -1537,10 +1543,14 @@ export class ProtocolSessionManager {
           return { status: "uncertain", error: res.error };
         }
         if ("rejected" in res && res.rejected) {
+          options?.onRollback?.();
           return { status: "rejected", error: res.error };
         }
       }
-      if (!res) return { status: "queue" };
+      if (!res) {
+        options?.onRollback?.();
+        return { status: "queue" };
+      }
       if (options?.analyticsId) {
         entry.activeTurnAnalyticsIds.push(options.analyticsId);
       }
@@ -1548,7 +1558,7 @@ export class ProtocolSessionManager {
       store.push({
         id: store.nextId("u"),
         kind: "user",
-        text: trimmed,
+        text: effectivePrompt,
         source: options?.source,
         timestamp: new Date().toISOString(),
       });
@@ -1610,13 +1620,14 @@ export class ProtocolSessionManager {
     ) {
       const expectedRunSeq = entry.runSeq;
       attemptedSteerSeq = ++entry.nextSteerSeq;
-      const steerText = options?.formatSteerPrompt ? options.formatSteerPrompt(trimmed) : trimmed;
-      const outcome = await this.tryNativeSteerOutcome(session, steerText, {
+      const outcome = await this.tryNativeSteerOutcome(session, trimmed, {
         source: options?.source,
         expectedRunSeq,
         steerSeq: attemptedSteerSeq,
         analyticsId: options?.analyticsId,
+        formatPrompt: options?.formatSteerPrompt,
         onBeforePromptWrite: options?.onBeforePromptWrite,
+        onRollback: options?.onSteerRollback,
       });
       if (outcome.status === "steered") {
         return { queued: false, steered: true };
@@ -1792,11 +1803,12 @@ export class ProtocolSessionManager {
     }
 
     if (entry.driver?.supportsSteer && entry.driver.steerTurn) {
-      const steerText = options?.formatSteerPrompt ? options.formatSteerPrompt(trimmed) : trimmed;
-      const outcome = await this.tryNativeSteerOutcome(session, steerText, {
+      const outcome = await this.tryNativeSteerOutcome(session, trimmed, {
         source: options?.source,
         analyticsId: options?.analyticsId,
+        formatPrompt: options?.formatSteerPrompt,
         onBeforePromptWrite: options?.onBeforePromptWrite,
+        onRollback: options?.onSteerRollback,
       });
       if (outcome.status === "steered") {
         return { steered: true, queued: false };

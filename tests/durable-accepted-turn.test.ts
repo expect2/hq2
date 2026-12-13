@@ -1708,5 +1708,188 @@ describe("Batch H N1b — durable accepted-turn recovery across daemon restart",
         (d2.getSnapshot().interruptedTurns ?? []).filter((r) => !r.resolvedAt && r.originalSessionId === owner.id),
       ).toHaveLength(0);
     });
+
+    it("A106@3 #1 & #2: delayed hosted reply ack does not clear a newer steered correction, and overlapping direct follow-ups carry the R25 note strictly once", async () => {
+      // 1. Hosted delayed-ack case
+      const hostedHome = makeTempHome("hq2-r24-hosted-delay-");
+      const makeChild = (wires: string[]) => {
+        const child = new EventEmitter() as EventEmitter & {
+          stdin: PassThrough;
+          stdout: PassThrough;
+          stderr: PassThrough;
+          pid: number;
+          exitCode: number | null;
+          killed: boolean;
+          kill: () => boolean;
+        };
+        child.stdin = new PassThrough();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.pid = 47474;
+        child.exitCode = null;
+        child.killed = false;
+        let buf = "";
+        child.stdin.on("data", (chunk: Buffer | string) => {
+          buf += chunk.toString();
+          let nl: number;
+          while ((nl = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, nl);
+            buf = buf.slice(nl + 1);
+            if (!line.trim()) continue;
+            const msg = JSON.parse(line) as { type?: string; message?: { content?: string } };
+            if (msg.type === "user" && typeof msg.message?.content === "string") {
+              wires.push(msg.message.content);
+            }
+          }
+        });
+        child.kill = () => {
+          child.exitCode = 0;
+          child.killed = true;
+          child.emit("close", 0, null);
+          return true;
+        };
+        return child as unknown as ChildProcess;
+      };
+
+      const hostedWires: string[] = [];
+      const dh1 = new Hq2Daemon({
+        hq2Home: hostedHome,
+        tmux: makeFakeTmux(),
+        boardRouter: new BoardRouter({
+          boardConfig: undefined,
+          useDirectHttp: false,
+          runner: async () => ({ stdout: '{"messages":[]}', stderr: "" }),
+        }),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        harnessRefreshIntervalMs: 0,
+        spawnProtocolProcess: (() => makeChild(hostedWires)) as unknown as SpawnProcessFn,
+      });
+      await dh1.start({ listenSocket: false });
+      const owner = await dh1.createSession({ name: "reader", harness: "claude", cwd: hostedHome });
+      const threadId = "hosted-thread-delay";
+      const channel = "hq/test-hosted";
+      const sendWake = (id: string, text: string) => {
+        const createdAt = new Date().toISOString();
+        return dh1.sendWakeupToSession(
+          owner.id,
+          {
+            id: `wake-${id}`,
+            messageId: id,
+            channel,
+            threadId,
+            reason: "mention",
+            isHuman: true,
+            author: "operator",
+            receivedAt: createdAt,
+            summary: text,
+            messages: [{ id, author: "operator", text, createdAt }],
+          },
+          text,
+        );
+      };
+      expect((await sendWake("m1", "March inventory")).delivered).toBe(true);
+      let releaseAck!: () => void;
+      let posted!: () => void;
+      const postedP = new Promise<void>((r) => {
+        posted = r;
+      });
+      const ackP = new Promise<void>((r) => {
+        releaseAck = r;
+      });
+      dh1.boardRouter.hasThreadParticipants = () => true;
+      dh1.boardRouter.replyToThread = async (params) => {
+        posted();
+        await ackP;
+        return {
+          id: "reply-1",
+          channel,
+          threadId,
+          parentId: threadId,
+          text: params.text,
+          createdAt: new Date().toISOString(),
+          by: { name: "reader", profile: owner.boardProfile },
+        };
+      };
+      const pendingReply = dh1.replyBoardThread(threadId, "March answer.", {
+        asProfile: owner.boardProfile,
+      });
+      await postedP;
+      expect((await sendWake("m2", "April forecast")).steered).toBe(true);
+      releaseAck();
+      await pendingReply;
+      // Delayed ack for March MUST NOT mark the newer April steer as replied
+      expect(
+        dh1.getSnapshot().sessions.find((s) => s.id === owner.id)?.activeAcceptedTurn?.replied,
+      ).toBe(false);
+      await dh1.shutdown();
+
+      // 2. Concurrent overlapping direct follow-ups case
+      const overlapHome = makeTempHome("hq2-r25-overlap-");
+      const overlapWires: string[] = [];
+      const do1 = new Hq2Daemon({
+        hq2Home: overlapHome,
+        tmux: makeFakeTmux(),
+        boardRouter: new BoardRouter({
+          boardConfig: undefined,
+          useDirectHttp: false,
+          runner: async () => ({ stdout: '{"messages":[]}', stderr: "" }),
+        }),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        harnessRefreshIntervalMs: 0,
+        spawnProtocolProcess: (() => makeChild(overlapWires)) as unknown as SpawnProcessFn,
+      });
+      await do1.start({ listenSocket: false });
+      const s2 = await do1.createSession({ name: "reader", harness: "claude", cwd: overlapHome });
+      await do1.sendInputToSession(s2.id, "March inventory", { source: { kind: "human" }, enter: true });
+      await do1.sendInputToSession(s2.id, "April forecast", {
+        source: { kind: "human" },
+        enter: true,
+        delivery: "queue",
+      });
+      await do1.shutdown();
+
+      const do2 = new Hq2Daemon({
+        hq2Home: overlapHome,
+        tmux: makeFakeTmux(),
+        boardRouter: new BoardRouter({
+          boardConfig: undefined,
+          useDirectHttp: false,
+          runner: async () => ({ stdout: '{"messages":[]}', stderr: "" }),
+        }),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: false,
+        watchdogIntervalMs: 60_000,
+        harnessRefreshIntervalMs: 0,
+        spawnProtocolProcess: (() => makeChild(overlapWires)) as unknown as SpawnProcessFn,
+      });
+      await do2.start({ listenSocket: false });
+      cleanups.push(() => do2.shutdown());
+      for (let i = 0; i < 100 && !overlapWires.includes("April forecast"); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const before = overlapWires.length;
+      const [r1, r2] = await Promise.all([
+        do2.sendInputToSession(s2.id, "Look at the current result and continue.", {
+          source: { kind: "human" },
+          enter: true,
+        }),
+        do2.sendInputToSession(s2.id, "Start the June inventory.", {
+          source: { kind: "human" },
+          enter: true,
+        }),
+      ]);
+      expect(r1.steered).toBe(true);
+      expect(r2.steered).toBe(true);
+      expect(overlapWires[before]).toContain("March inventory");
+      expect(overlapWires[before]).toMatch(/interrupted/i);
+      expect(overlapWires[before + 1]).toBe("Start the June inventory.");
+    });
   });
 });
