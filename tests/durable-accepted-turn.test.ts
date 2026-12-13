@@ -299,6 +299,25 @@ describe("Batch H N1b — durable accepted-turn recovery across daemon restart",
     expect(interruptedItems(third.daemon)).toHaveLength(0);
   });
 
+  it("a Board/thread turn finishing on that session does not clear an interrupted direct turn; an operator follow-up does", async () => {
+    const home = makeTempHome("hq2-n1b-direct-followup-");
+    seedState(home, { teams: [TEAM], sessions: [OWNER, COVER] });
+    const first = createDaemon(home);
+    await first.daemon.sendInputToSession(OWNER.id, "Migrate the cache once", { source: { kind: "human" } });
+
+    const second = await boot(home);
+    expect(interruptedItems(second.daemon)).toHaveLength(1);
+    second.daemon.workspaceStore.setPointPerson(CONV, OWNER.id);
+    const post = await second.daemon.sendLocalConversationPost({ conversationId: CONV, text: "Unrelated question" });
+    expect(post.deliveredSessionIds).toEqual([OWNER.id]);
+    second.internals.protocolManager.hooks.onStatusChange(OWNER.id, "working");
+    second.internals.protocolManager.hooks.onStatusChange(OWNER.id, "completed");
+    expect(interruptedItems(second.daemon)).toHaveLength(1);
+
+    await second.daemon.sendInputToSession(OWNER.id, "Did the cache migration finish?", { source: { kind: "human" } });
+    expect(interruptedItems(second.daemon)).toHaveLength(0);
+  });
+
   it("a direct turn that completes normally clears activeAcceptedTurn with zero Activity items", async () => {
     const home = makeTempHome("hq2-n1b-direct-done-");
     seedState(home, { teams: [TEAM], sessions: [OWNER, COVER] });

@@ -1275,8 +1275,15 @@ export class Hq2Daemon {
           if (status === "crashed") {
             createdInterruptedTurn = Boolean(this.recordInterruptedTurnIfNeeded(s));
           } else if (status === "completed" || status === "stopped") {
+            const completedDirectTurn = s.activeAcceptedTurn?.kind === "direct";
             s.activeAcceptedTurn = undefined;
-            if (status === "completed" && this.resolveDirectInterruptedTurnsForSession(s.id)) {
+            // An operator follow-up turn finishing on this session settles any earlier interrupted
+            // direct turn (Board/peer turns never do).
+            if (
+              status === "completed" &&
+              completedDirectTurn &&
+              this.resolveDirectInterruptedTurnsForSession(s.id)
+            ) {
               createdInterruptedTurn = true; // snapshot refresh drops the resolved Activity item
             }
           }
