@@ -2702,6 +2702,12 @@ describe("Fable #88/#93: Runtime bundle pinning & deferred-restart Activity item
         },
         readPid: () => ({ pid: currentPid, alive: true, sandboxBlocked: false }),
         isPidHq2Daemon: () => true,
+        inspectRunningDaemon: async () => ({
+          alive: true,
+          pid: currentPid,
+          buildId,
+          workingSessionsCount: 0,
+        }),
         probeSocket: async () => ({ healthy: true, pid: currentPid, sandboxBlocked: false }),
         timeoutMs: 2_000,
         pollIntervalMs: 10,
@@ -2803,6 +2809,12 @@ describe("Fable #88/#93: Runtime bundle pinning & deferred-restart Activity item
         },
         readPid: () => ({ pid: currentPid, alive: currentPid !== null, sandboxBlocked: false }),
         isPidHq2Daemon: () => true,
+        inspectRunningDaemon: async () => ({
+          alive: currentPid !== null,
+          pid: currentPid,
+          buildId,
+          workingSessionsCount: 0,
+        }),
         probeSocket: async () => ({
           healthy: currentPid !== null,
           pid: currentPid,

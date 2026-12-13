@@ -1151,6 +1151,12 @@ describe("N4 & N5 — Dynamic CLI re-detection, lazy skill linking, Assistant au
         return { status: 0, stdout: "", stderr: "" };
       },
       readPid: () => ({ pid: 1111, alive: true, sandboxBlocked: false }),
+      inspectRunningDaemon: async () => ({
+        alive: true,
+        pid: 1111,
+        buildId: "old",
+        workingSessionsCount: 0,
+      }),
       probeSocket: async () =>
         launchdProbes[Math.min(launchdProbeIdx++, launchdProbes.length - 1)]!,
       waitForUnmanagedReady: waitUnmanagedLaunchd,
@@ -1189,6 +1195,12 @@ describe("N4 & N5 — Dynamic CLI re-detection, lazy skill linking, Assistant au
         return { status: 0, stdout: "", stderr: "" };
       },
       readPid: () => ({ pid: 3333, alive: true, sandboxBlocked: false }),
+      inspectRunningDaemon: async () => ({
+        alive: true,
+        pid: 3333,
+        buildId: "old",
+        workingSessionsCount: 0,
+      }),
       probeSocket: async () =>
         systemdProbe1++ === 0
           ? { healthy: true, pid: 3333, sandboxBlocked: false }
