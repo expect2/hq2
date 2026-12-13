@@ -11095,7 +11095,10 @@ export class Hq2Daemon {
       if (!found) return { status: "uncertain" };
       const matchesLocal = (reply: BoardMessage): boolean => {
         if (reply.by?.profile?.trim().toLowerCase() !== "hq2") return false;
-        if (reply.labels?.work_delivery === deliveryKey) return true;
+        const replyDeliveryLabel = reply.labels?.work_delivery;
+        if (replyDeliveryLabel) {
+          return replyDeliveryLabel === deliveryKey;
+        }
         return reply.text.trim() === normalizedExpected;
       };
       return found.thread.replies.some(matchesLocal)
@@ -11140,11 +11143,10 @@ export class Hq2Daemon {
         }
         return false;
       }
-      const replyTrimmed = reply.text.trim();
-      if (chunks.length === 1) {
-        return replyTrimmed === normalizedExpected;
-      }
-      return replyTrimmed === chunks[partIndex]!.trim();
+      // For multi-part deliveries, never match unlabelled replies (e.g., an ordinary `work.send`
+      // continuation posted by `hq2` without a `work_delivery` label; A108@3).
+      if (chunks.length > 1) return false;
+      return reply.text.trim() === normalizedExpected;
     };
 
     for (let i = 0; i < chunks.length; i++) {

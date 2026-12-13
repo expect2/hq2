@@ -3217,5 +3217,131 @@ describe("A32 Part 1 — Helpers as a team resource (Acceptance Tests 1–6)", (
         expect(posted.map((r) => r.text)).toEqual(current);
       }
     });
+
+    it("A108@3: ignores unlabelled work.send continuations on multi-part reconcile and rejects mismatching explicit labels on local reconcile", async () => {
+      const { chunkBoardMessage } = await import("../src/daemon/board-message-chunking.js");
+      const makeText = (line: string) => `${line}\n${"a".repeat(11_000)}\nPlease verify the result.`;
+      const report = makeText("Report from pass 2");
+      const ask = makeText("Pass 2 (operator):");
+      const parts = chunkBoardMessage(report);
+      expect(parts.length).toBe(2);
+      expect(chunkBoardMessage(ask)[1]).toBe(parts[1]);
+
+      for (const priorMirror of [false, true]) {
+        const daemon = Object.create(Hq2Daemon.prototype) as unknown as {
+          boardRouter: unknown;
+          inFlightWorkDeliveryLegs: Set<string>;
+          broadcast: () => void;
+          saveState: () => void;
+          log: () => void;
+          workBoardDeliveryKey: (
+            workId: string,
+            passSeq: number,
+            dest: "helper" | "issue",
+          ) => string;
+          postHelperThreadReply: (
+            ws: unknown,
+            text: string,
+            opts?: { asProfile?: string },
+          ) => Promise<BoardMessage | null>;
+          deliverDaemonWorkBoardLeg: (
+            ws: unknown,
+            pass: Record<string, unknown>,
+            dest: "helper" | "issue",
+            tId: string,
+            text: string,
+          ) => Promise<boolean>;
+        };
+        const work = { workId: "example", helperThreadId: "board-example" };
+        const session = { id: "example-session", work };
+        const key = daemon.workBoardDeliveryKey(work.workId, 2, "helper");
+        const rows: Array<{
+          id: string;
+          text: string;
+          labels?: Record<string, string>;
+          by: { profile: string };
+          channel: string;
+        }> = [];
+        let refused = false;
+        const board = {
+          getResolvedTarget: () => ({ configured: true }),
+          readThread: async () => ({ replies: rows, authoritative: true }),
+          replyToThread: async ({
+            text,
+            labels,
+            asProfile,
+          }: {
+            text: string;
+            labels?: Record<string, string>;
+            asProfile: string;
+          }) => {
+            if (labels?.work_delivery === `${key}:part2` && !refused) {
+              refused = true;
+              return null;
+            }
+            const row = {
+              id: `r${rows.length}`,
+              text,
+              labels,
+              by: { profile: asProfile },
+              channel: "helpers",
+            };
+            rows.push(row);
+            return row;
+          },
+        };
+        Object.assign(daemon, {
+          boardRouter: board,
+          inFlightWorkDeliveryLegs: new Set<string>(),
+          broadcast() {},
+          saveState() {},
+          log() {},
+        });
+        if (priorMirror) {
+          await daemon.postHelperThreadReply(session, ask, { asProfile: "operator" });
+        }
+        const pass: Record<string, unknown> = { passSeq: 2 };
+        for (let i = 0; i < 2; i++) {
+          await daemon.deliverDaemonWorkBoardLeg(
+            session,
+            pass,
+            "helper",
+            work.helperThreadId,
+            report,
+          );
+        }
+        const actual = rows.filter(
+          (r) => r.labels?.work_delivery === key || r.labels?.work_delivery === `${key}:part2`,
+        );
+        expect(pass.resultPostedAt).toBeTruthy();
+        expect(actual).toHaveLength(2);
+        expect(actual.map((r) => r.text)).toEqual(parts);
+      }
+
+      for (const [text, label, expected] of [
+        [makeText("Report from pass 1"), "prior", "missing"],
+        [report, "prior", "missing"],
+        [report, "current", "found"],
+      ] as const) {
+        const daemon = Object.create(Hq2Daemon.prototype) as unknown as {
+          workspaceStore: unknown;
+          reconcileDaemonThreadDelivery: (
+            tId: string,
+            txt: string,
+            k: string,
+          ) => Promise<{ status: string }>;
+        };
+        const row = { by: { profile: "hq2" }, text, labels: { work_delivery: label } };
+        daemon.workspaceStore = {
+          findLocalThread: () => ({ thread: { replies: [row] } }),
+        };
+        const { status } = await daemon.reconcileDaemonThreadDelivery(
+          "local_example",
+          report,
+          "current",
+        );
+        expect(status).toBe(expected);
+      }
+    });
   });
 });
