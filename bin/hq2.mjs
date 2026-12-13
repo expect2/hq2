@@ -27,6 +27,10 @@ if (useDist) {
   // When running directly from TS source without NODE_ENV set, re-exec once with
   // NODE_ENV=production so both the transpiler and React load production runtimes.
   if (!process.env.NODE_ENV) {
+    if (process.argv[2] === "daemon" && (process.platform === "darwin" || process.platform === "linux")) {
+      // A service manager tracks this PID, including when it runs a source checkout.
+      process.execve(process.execPath, process.argv, { ...process.env, NODE_ENV: "production" });
+    }
     const res = spawnSync(process.execPath, process.argv.slice(1), {
       stdio: "inherit",
       env: { ...process.env, NODE_ENV: "production" },

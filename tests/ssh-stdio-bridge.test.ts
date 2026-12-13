@@ -1,8 +1,9 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
+import { LINUX_SYSTEMD_UNIT_NAME, MACOS_LAUNCH_AGENT_LABEL, renderLaunchdPlist, renderSystemdUnit } from "../src/daemon/boot.js";
 import { Hq2Client } from "../src/daemon/client.js";
 import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
@@ -194,6 +195,76 @@ describe("Phase 0: SSH --stdio single-daemon socket bridge & non-login PATH", ()
       }
     }
   });
+
+  it.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
+    "reserves the restart gap for the supervisor when a pre-upgrade client launches the daemon directly",
+    async () => {
+      const home = mkdtempSync("/tmp/hq2-owner-");
+      const hq2Home = join(home, ".hq2");
+      cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+      mkdirSync(hq2Home);
+      const cli = resolve("bin/hq2.mjs");
+      const mac = process.platform === "darwin";
+      const service = mac
+        ? join(home, "Library/LaunchAgents", MACOS_LAUNCH_AGENT_LABEL + ".plist")
+        : join(home, ".config/systemd/user", LINUX_SYSTEMD_UNIT_NAME);
+      mkdirSync(dirname(service), { recursive: true });
+      writeFileSync(service, (mac ? renderLaunchdPlist : renderSystemdUnit)({ homeDir: home, hq2Bin: cli }));
+      // Only the OS manager is simulated. It reports no PID during the gap, and
+      // subsequently the PID it launched. No live service commands may run here.
+      const manager = mac ? "launchctl" : "systemctl";
+      writeFileSync(join(home, manager), [
+        "#!/bin/sh",
+        'pid=$(cat "$HOME/manager-pid") || exit 1',
+        mac
+          ? 'test "$1" = print || exit 2; if [ "$pid" = 0 ]; then echo "state = spawn scheduled"; else echo "state = running"; echo "pid = $pid"; fi'
+          : 'test "$2" = show || exit 2; echo "LoadState=loaded"; echo "ActiveState=activating"; echo "MainPID=$pid"',
+      ].join("\n"), { mode: 0o755 });
+      const env = makeIsolatedEnv(hq2Home, {
+        HOME: home, PATH: `${home}:${process.env.PATH}`, HQ2_DEV: "1",
+        HQ2_TMUX_SOCKET: `hq2-owner-${process.pid}-${Date.now()}`,
+      });
+      delete env.NODE_ENV; // An installed service does not set this, even in source mode.
+      const managerPid = join(home, "manager-pid");
+      writeFileSync(managerPid, "0");
+
+      // The Dec 10 client execs the entry directly and passes no supervisor flag.
+      const detached = spawn(process.execPath, [entryTs], { env, stdio: "ignore" });
+      cleanups.push(() => { if (detached.exitCode === null) detached.kill("SIGKILL"); });
+      expect(await waitForExit(detached)).toBe(1);
+      expect(existsSync(join(hq2Home, "hq2d.pid"))).toBe(false);
+      expect(existsSync(join(hq2Home, "hq2d.sock"))).toBe(false);
+
+      // An inherited service environment is not evidence of process ownership.
+      env.XPC_SERVICE_NAME = MACOS_LAUNCH_AGENT_LABEL;
+      env.INVOCATION_ID = "ab".repeat(16);
+      writeFileSync(join(hq2Home, "boot.json"), JSON.stringify({
+        mode: "managed", manager: mac ? "launchd" : "systemd", confirmedAt: new Date().toISOString(),
+      }));
+      rmSync(managerPid);
+      const unverified = spawn(process.execPath, [entryTs], { env, stdio: "ignore" });
+      cleanups.push(() => { if (unverified.exitCode === null) unverified.kill("SIGKILL"); });
+      expect(await waitForExit(unverified)).toBe(1);
+      expect(existsSync(join(hq2Home, "hq2d.pid"))).toBe(false);
+      expect(existsSync(join(hq2Home, "hq2d.sock"))).toBe(false);
+
+      const supervised = spawn(process.execPath, [cli, "daemon"], { env, stdio: "ignore" });
+      cleanups.push(async () => {
+        if (supervised.exitCode === null && supervised.signalCode === null) {
+          supervised.kill("SIGTERM");
+          await waitForExit(supervised).catch(() => supervised.kill("SIGKILL"));
+        }
+      });
+      writeFileSync(managerPid, String(supervised.pid));
+      expect(await waitForSocketReady(hq2Home)).toBe(supervised.pid);
+      expect(Number(readFileSync(join(hq2Home, "hq2d.pid"), "utf8"))).toBe(supervised.pid);
+
+      const intruder = spawn(process.execPath, [entryTs, "--replace"], { env, stdio: "ignore" });
+      cleanups.push(() => { if (intruder.exitCode === null) intruder.kill("SIGKILL"); });
+      expect(await waitForExit(intruder)).toBe(1);
+      expect(await waitForSocketReady(hq2Home)).toBe(supervised.pid);
+    },
+  );
 
   it("bridges simultaneous --stdio clients to one persistent socket daemon without shutting it down on disconnect", async () => {
     const hq2Home = mkdtempSync(join("/tmp", "hq2-bridge-"));

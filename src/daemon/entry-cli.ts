@@ -1,4 +1,3 @@
-import { existsSync, unlinkSync } from "node:fs";
 import { createConnection } from "node:net";
 import type { Readable, Writable } from "node:stream";
 import { ensureStandardUserPath, getHq2Paths } from "../shared/paths.js";
@@ -14,6 +13,7 @@ import {
   isPidHq2Daemon,
   type PidDaemonClassification,
 } from "./index.js";
+import { inspectEndpointSupervisor, shouldAllowOnDemandOnQueryFailure } from "./supervisor.js";
 
 export { classifyPidAsHq2Daemon, isHq2DaemonCommand, isPidHq2Daemon, type PidDaemonClassification };
 
@@ -354,8 +354,8 @@ export async function runDaemonCli(
       : (pid) => classifyPidAsHq2Daemon(pid));
   const inspectPid = options?.inspectExistingPid ?? inspectExistingDaemonPid;
 
+  const paths = getHq2Paths(options?.hq2Home);
   if (!isStdio && !parsed.replace) {
-    const paths = getHq2Paths(options?.hq2Home);
     // 1. Decide "already running" from the live socket handshake FIRST.
     const socketProbe = await probeHealthyDaemonSocket(paths.socketPath);
     const pidInfo = inspectPid(paths.pidPath);
@@ -370,7 +370,7 @@ export async function runDaemonCli(
     }
 
     if (pidInfo.pid && (pidInfo.alive || pidInfo.sandboxBlocked)) {
-      // 2. Socket is dead/absent: classify conservatively! Only unlink on verified non-hq2d / dead.
+      // A dead socket with a live PID can also mean the incumbent is starting.
       const kind = classifyPid(pidInfo.pid);
       if (kind === "hq2d") {
         stdout.write(
@@ -386,12 +386,28 @@ export async function runDaemonCli(
         );
         return setExitCode(1);
       }
-      // Verified unrelated recycled PID or dead process: unlink stale PID file and start cleanly!
-      try {
-        if (existsSync(paths.pidPath)) unlinkSync(paths.pidPath);
-      } catch {
-        // ignore
-      }
+    }
+  }
+
+  if (!isStdio) {
+    // An already-running client may predate supervisor-aware startup and exec this
+    // bundle directly. Verify the candidate before it can replace a PID or bind.
+    const owner = await inspectEndpointSupervisor({
+      hq2Home: paths.home,
+      socketPath: paths.socketPath,
+      env,
+    });
+    if (owner.kind === "managed" && owner.pid !== process.pid) {
+      stderr.write(
+        `Error: ${owner.manager} owns ${paths.socketPath} (${owner.state}). Run hq2 restart to start the managed daemon.\n`,
+      );
+      return setExitCode(1);
+    }
+    if (owner.kind === "manager_query_failed" && !shouldAllowOnDemandOnQueryFailure(paths.home, owner)) {
+      stderr.write(
+        `Error: Could not verify ${owner.manager} ownership of ${paths.socketPath}: ${owner.error}. Retry from a login session.\n`,
+      );
+      return setExitCode(1);
     }
   }
 
