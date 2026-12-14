@@ -2,7 +2,7 @@
 
 **A terminal headquarters for persistent teams of coding agents.**
 
-`hq2` runs your real coding CLIs (Claude Code, Codex, Antigravity and Grok) under a background daemon, `hq2d`, locally and over SSH. Agents are persistent: they keep learning your codebase instead of starting from zero on every task. You group them into standing teams that talk in threads, much like Slack. When an agent needs extra hands, it delegates isolated tasks to **ephemeral agents** (`hq2 spawn` helpers). You read the threads, answer what needs you, and review the work.
+`hq2` runs your real coding CLIs (Claude Code, Codex, Antigravity and Grok) under a background daemon, `hq2d`, locally and over SSH. Your agents work with you across threads and days, using a shared record of project decisions. You group them into standing teams that talk in threads, much like Slack. When an agent needs extra hands, it delegates isolated tasks to **ephemeral agents** (`hq2 spawn` helpers). You read the threads, answer what needs you, and review the work.
 
 ![hq2 demo showing Activity permission approvals on remote SSH, multi-model teams and threads with @mentions, inline review artifacts, active ephemeral helpers, live agent diffs with non-interrupting steering, Command Palette, Unified Settings, and the built-in Assistant](./docs/assets/hq2-demo.gif)
 
@@ -10,9 +10,10 @@
 
 ## What `hq2` Is Useful For
 
+- **Long-term team memory.** Decisions stay in threads, project files and team rules. In a new bug thread, ask a teammate, “Find last week’s decision about duplicate posts. Does this retry fix follow it?”
+- **Independent review across models.** Have Claude build the fix and Codex write a test that retries the same job and checks that only one result appears. Switch how they work together (`jam`, `spotlight`, `delivery`, `red-team`, `investigate`) as the work changes.
+- **Work can continue when an agent stops.** If an agent stalls or reaches its usage limit, a teammate can pick up the task from the same thread and see what remains.
 - **One place for all your coding CLIs.** They keep running when you close the terminal, reboot, or use a remote host. You can take over any agent's native CLI at any time.
-- **Persistent specialists.** Domain-scoped agents keep what they learned, and lasting decisions stay in the threads.
-- **Several models on one problem.** For example, Claude builds while Codex reviews. Switch how they work together (`jam`, `spotlight`, `delivery`, `red-team`, `investigate`) as the work changes.
 - **Async work with a human in the loop.** You are pulled in only for decisions, permissions and replies meant for you.
 - **Making it your own.** Cooperation models are editable Markdown, plugins are plain TypeScript, and the hq2 assistant can change `hq2` itself: open it in the sidebar and ask for a change. (Approving its code edits currently needs the previous screen, `hq2 --legacy`.) See [Assistant & Unified Settings](./docs/assistant-and-settings.md#making-hq2-change-itself).
 
@@ -41,7 +42,7 @@ Rather than wiring CLI flags or JSON presets by hand, open the built-in **`hq2` 
 A permanent 3-model team (`claude`, `agy`, `codex`) sits in one channel across 3–5 parallel threads:
 - **Jam:** Drop a half-formed product instinct and steer with one-line nudges (*"why option A over B?"*, *"what about failure recovery?"*). The models challenge each other against the live repo and converge on one living spec or prototype.
 - **Flip to build:** One sentence assigns implementation ownership to one lead—who stays immediately responsive across every sibling thread by delegating builds to isolated Git worktree helpers (`hq2 spawn`)—while the other two shift into independent adversarial reviewers attacking every commit.
-- **Continuity:** Decisions shipped in one thread inform sibling threads automatically, and quota failover hands the point-person baton to a backup lead when a vendor throttles.
+- **Continuity:** Teammates can pick up work in a new thread by looking up earlier decisions, and quota failover hands the point-person baton to a backup lead when a vendor throttles.
 
 > *In `hq2` assistant:* *"Create a standing `product-eng` jam team on this repo with Claude, Gemini, and Codex so they can debate designs together, delegate builds to isolated worktree helpers, and adversarially review each other's commits. Link it to our Slack channel too."*  
 > *Then in `#product-eng`:* *"Pull this week's open Linear bugs and GitHub PRs on billing sync. Our retry path feels fragile—debate the cleanest design together before anyone edits code."*  
