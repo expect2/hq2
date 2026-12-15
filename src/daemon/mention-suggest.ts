@@ -373,12 +373,15 @@ export function buildRedactionContext(params: {
     const clean = u.trim().replace(/^@/, "");
     if (clean) humanTokens.add(clean);
   }
+  const NON_HUMAN_SYSTEM_ACTORS = new Set(["hq2", "system", "you", "operator", "human"]);
   for (const msg of params.threadMessages ?? []) {
     const by = msg.by;
     if (!by) continue;
     for (const candidate of [by.name, by.handle, by.profile, by.email, by.actor, by.id]) {
       const clean = candidate?.trim();
       if (!clean) continue;
+      const normalized = clean.replace(/^@?(?:hq2\/)?/i, "").toLowerCase();
+      if (NON_HUMAN_SYSTEM_ACTORS.has(normalized)) continue;
       // Skip if already mapped as a known session
       const alreadySession = params.allSessions.some(
         (s) =>
@@ -386,7 +389,7 @@ export function buildRedactionContext(params: {
           s.boardProfile?.toLowerCase() === clean.toLowerCase() ||
           s.id.toLowerCase() === clean.toLowerCase(),
       );
-      if (!alreadySession && clean.toLowerCase() !== "human" && clean.toLowerCase() !== "you") {
+      if (!alreadySession) {
         humanTokens.add(clean.replace(/^@/, ""));
       }
     }

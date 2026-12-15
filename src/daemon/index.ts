@@ -18284,8 +18284,8 @@ export class Hq2Daemon {
         if (!isSettled && ws.decisionThreadAuthors?.[tid]) {
           return null;
         }
+        let thread: BoardThread | null = null;
         try {
-          let thread: BoardThread | null = null;
           if (tid.startsWith("local_")) {
             const found = this.workspaceStore.findLocalThread(tid);
             if (found) {
@@ -18319,21 +18319,24 @@ export class Hq2Daemon {
               }
             }
           }
-          if (thread) {
-            const rootReq = thread.root.labels?.request ?? thread.root.labels?.kind;
-            if (
-              !isSettled &&
-              (rootReq === "decision" ||
-                rootReq === "question" ||
-                normalizeChannel(thread.root.channel) === "decisions")
-            ) {
-              return null;
-            }
-            threadMessages = [thread.root, ...thread.replies];
-          }
         } catch {
-          // Best-effort history fetch; continue with empty history if unavailable
+          return null;
         }
+        // Fail-closed for existing threads on cold-cache miss: never treat an unread
+        // existing thread (possibly an open decision thread) as a brand-new opening post.
+        if (!thread) {
+          return null;
+        }
+        const rootReq = thread.root.labels?.request ?? thread.root.labels?.kind;
+        if (
+          !isSettled &&
+          (rootReq === "decision" ||
+            rootReq === "question" ||
+            normalizeChannel(thread.root.channel) === "decisions")
+        ) {
+          return null;
+        }
+        threadMessages = [thread.root, ...thread.replies];
       }
 
       let recentThreads: BoardThreadSummary[] = [];

@@ -1285,6 +1285,89 @@ describe("Mention suggestions config & daemon RPC", () => {
     expect(performance.now() - t2).toBeLessThan(150);
     expect(decRes).toBeNull();
   });
+
+  it("fails closed with 0 Jev calls on cold-cache miss for an existing threadId, while a brand-new thread without threadId still calls Jev", async () => {
+    const hq2Home = makeTempDir("hq2-ms-cold-");
+    process.env.TYPESAFE_API_KEY = "sk-daemon-cold-test-key";
+
+    const pendingReleases: Array<() => void> = [];
+    const cliCalls: string[][] = [];
+    const slowRunner = vi.fn(async (_cmd: string, args: string[]) => {
+      cliCalls.push([...args]);
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 2_000);
+        timer.unref?.();
+        pendingReleases.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      return { stdout: JSON.stringify({ messages: [] }), stderr: "" };
+    });
+    cleanups.push(() => {
+      for (const release of pendingReleases.splice(0)) release();
+    });
+
+    const boardRouter = new BoardRouter({
+      boardConfig: { scope: "acme", name: "main" },
+      runner: slowRunner,
+      useDirectHttp: false,
+    });
+
+    writeFileSync(
+      join(hq2Home, "config.json"),
+      JSON.stringify({
+        board: { scope: "acme", name: "main" },
+        mentionSuggestions: { enabled: true, scope: "all_and_peers", threshold: 0.9 },
+      }),
+    );
+
+    let jevCalls = 0;
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(),
+      boardRouter,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      mentionSuggestFetch: async () => {
+        jevCalls += 1;
+        return makeJevResponse("B", 0.96);
+      },
+    });
+    cleanups.push(() => daemon.shutdown());
+    seedTwoMemberTeam(daemon);
+
+    // (a) Cold existing threadId whose fetch misses the 350ms bounded wait -> returns null with 0 Jev calls
+    const coldRes = await daemon.suggestMention({
+      teamId: TEAM.id,
+      threadId: "th-cold-unread-999",
+      draft: "Can you double-check the payment retry backoff patch?",
+    });
+    expect(coldRes).toBeNull();
+    expect(jevCalls).toBe(0);
+    // Background refresh was still kicked off to warm cache for subsequent requests
+    expect(
+      cliCalls.some(
+        (args) => args[0] === "board" && args[1] === "read" && args[2] === "th-cold-unread-999",
+      ),
+    ).toBe(true);
+
+    // (b) Genuinely new thread (no threadId) -> still calls Jev and returns hint
+    const newThreadRes = await daemon.suggestMention({
+      teamId: TEAM.id,
+      draft: "Can you double-check the payment retry backoff patch?",
+    });
+    expect(jevCalls).toBe(1);
+    expect(newThreadRes).toEqual(
+      expect.objectContaining({
+        kind: "peer",
+        targetName: "trane",
+        insertText: "@trane ",
+        confidence: 0.96,
+      }),
+    );
+  });
 });
 
 describe("Hybrid History Window & Smart Trimming", () => {
@@ -1787,6 +1870,89 @@ describe("suggestMentionWithJev Engine Filtering & Resilience", () => {
       }),
     });
     expect(resLead).toBeNull();
+  });
+
+  it("does not treat Board system actor (by.profile/name 'hq2') as a forbidden human identifier when draft mentions 'hq2'", async () => {
+    const baseMs = Date.parse("2026-12-10T12:00:00.000Z");
+    const nowMs = baseMs + 5 * 60_000;
+    const threadMessages: BoardMessage[] = [
+      {
+        id: "th-sys-root",
+        channel: TEAM.boardChannel,
+        text: "Investigating hq2 daemon restart behavior.",
+        createdAt: new Date(baseMs).toISOString(),
+        by: { profile: "hq2-payments-trane", name: "trane" },
+      },
+      {
+        id: "th-sys-notice",
+        channel: TEAM.boardChannel,
+        threadId: "th-sys-root",
+        text: "Helper finished pass 1 cleanly.",
+        createdAt: new Date(baseMs + 2 * 60_000).toISOString(),
+        by: { profile: "hq2", name: "hq2" },
+      },
+    ];
+
+    const seats = buildAliasedRoster([lead, peer], lead.id);
+    const ctx = buildRedactionContext({
+      activeSeats: seats,
+      currentTeam: TEAM,
+      allTeams: [TEAM],
+      allSessions: [lead, peer],
+      threadMessages,
+    });
+    expect(ctx.forbiddenLiterals.map((l) => l.toLowerCase())).not.toContain("hq2");
+    expect(assertCleanForJev("Please verify the hq2 daemon restart behavior.", ctx)).toEqual({
+      clean: true,
+    });
+
+    let seenBody = "";
+    const res = await suggestMentionWithJev({
+      config: { enabled: true, threshold: 0.9, scope: "all_and_peers" },
+      env: { TYPESAFE_API_KEY: "ts-key" },
+      team: TEAM,
+      allTeams: [TEAM],
+      allSessions: [lead, peer],
+      teamMembers: [lead, peer],
+      threadMessages,
+      pointPersonId: lead.id,
+      nowMs,
+      draft: "Can you verify the hq2 daemon restart fix before we merge?",
+      fetchImpl: async (_url, init) => {
+        seenBody = String(init?.body ?? "");
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            model: JEV_MODEL,
+            answers: {
+              target: {
+                type: "choice",
+                choice: "B",
+                confidence: 0.82,
+                probabilities: { B: 0.94, A: 0.04, ALL: 0.02 },
+              },
+            },
+          }),
+        };
+      },
+    });
+
+    expect(res).toEqual(
+      expect.objectContaining({
+        kind: "peer",
+        targetName: "trane",
+        insertText: "@trane ",
+        confidence: 0.94,
+      }),
+    );
+    const parsedReq = JSON.parse(seenBody) as {
+      state: { incoming_operator_message: string; thread_history_before_message: string[] };
+    };
+    expect(parsedReq.state.incoming_operator_message).toContain("hq2");
+    expect(parsedReq.state.thread_history_before_message).toContain(
+      "[System, 3m ago] Helper finished pass 1 cleanly.",
+    );
   });
 
   it("returns @all result with memberCount and allows ALL in all_only scope while suppressing peers", async () => {
