@@ -41,6 +41,12 @@ import {
   type AnalyticsEventInput,
 } from "../../shared/analytics.js";
 import { OPTIMISTIC_ID_PREFIX } from "../BoardView.js";
+import {
+  activityLogEventToAnalytics,
+  createActivityLogTracker,
+  newActivityLogClientId,
+  type ActivityLogEvent,
+} from "./activity-log.js";
 import { findNextMatch, type SearchDirection } from "../less-pager.js";
 import { loadTuiPrefs } from "../prefs.js";
 import type { Hq2TuiBackend } from "../App.js";
@@ -530,6 +536,19 @@ export function WorkspaceApp({
       { ...input, src: "tui", ui: "redesign" },
       { configEnabled: analyticsEnabledRef.current },
     );
+  }, []);
+
+  // Activity log: which Activity rows appear, what clears them and how long they stay (`activity.item`).
+  const activityLogRef = useRef<{ tracker: ReturnType<typeof createActivityLogTracker>; clientId: string } | null>(null);
+  if (!activityLogRef.current) {
+    activityLogRef.current = {
+      tracker: createActivityLogTracker({ openedAtMs: Date.now() }),
+      clientId: newActivityLogClientId(),
+    };
+  }
+  /** This TUI answered or read something; rows with these clear keys that leave soon after count as cleared by you. */
+  const noteActivityClearedByYou = useCallback((...keys: string[]) => {
+    activityLogRef.current?.tracker.markClearedByYou(keys, Date.now());
   }, []);
 
   // UI session lifecycle: start timers strictly while opted in (never include disabled intervals)
@@ -1707,6 +1726,43 @@ export function WorkspaceApp({
   );
   const forYouUnread = forYou.filter((i) => i.unread).length;
 
+  // Activity log: diff the rows only when they are recomputed (a real input change, never every render); the diff
+  // itself emits nothing unless a row appeared or left. Rows that leave are reported after a short grace period.
+  const activityLogFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const emitActivityLog = useCallback(
+    (events: ActivityLogEvent[]) => {
+      const log = activityLogRef.current;
+      if (!log) return;
+      for (const ev of events) trackAnalytics(activityLogEventToAnalytics(ev, log.clientId));
+    },
+    [trackAnalytics],
+  );
+  const scheduleActivityLogFlush = useCallback(() => {
+    const log = activityLogRef.current;
+    if (!log) return;
+    if (activityLogFlushTimerRef.current) clearTimeout(activityLogFlushTimerRef.current);
+    activityLogFlushTimerRef.current = null;
+    const due = log.tracker.nextFlushAt();
+    if (due === null) return;
+    activityLogFlushTimerRef.current = setTimeout(() => {
+      activityLogFlushTimerRef.current = null;
+      emitActivityLog(log.tracker.flush(Date.now()));
+      scheduleActivityLogFlush();
+    }, Math.max(0, due - Date.now()) + 50);
+  }, [emitActivityLog]);
+  useEffect(() => {
+    const log = activityLogRef.current;
+    if (!log) return;
+    emitActivityLog(log.tracker.update([...awaiting, ...forYou], Date.now()));
+    scheduleActivityLogFlush();
+  }, [awaiting, forYou, emitActivityLog, scheduleActivityLogFlush]);
+  useEffect(
+    () => () => {
+      if (activityLogFlushTimerRef.current) clearTimeout(activityLogFlushTimerRef.current);
+    },
+    [],
+  );
+
   const pendingCleanupBySessionId = useMemo(
     () => new Map((snapshot.pendingWorkCleanups ?? []).map((r) => [r.workSessionId, r])),
     [snapshot.pendingWorkCleanups],
@@ -2443,6 +2499,7 @@ export function WorkspaceApp({
       opts?: { convId?: string; isRetry?: boolean },
     ): Promise<boolean> => {
       const convId = opts?.convId ?? activeConvIdRef.current;
+      noteActivityClearedByYou(`decision:${threadId}`, `thread:${threadId}`);
       setUnsettledDecisionRetries((prev) => {
         if (!(threadId in prev)) return prev;
         const next = { ...prev };
@@ -3665,6 +3722,7 @@ export function WorkspaceApp({
             }).catch(() => {});
           }
           // 2. Persist settlement (retry once automatically; if still failing, keep retry-settle-only scoped to the original decision!)
+          noteActivityClearedByYou(`decision:${answeringTarget.threadId}`, `thread:${answeringTarget.threadId}`);
           if (backend.markDecisionSettled) {
             try {
               await backend.markDecisionSettled(answeringTarget.threadId);
@@ -4194,6 +4252,7 @@ export function WorkspaceApp({
             const replyToast = formatDeliveryStatusToast(created.hq2Delivery, snapshot.sessions);
             if (replyToast) pushToast("info", replyToast);
             // The human wrote here: the thread is theirs to follow from now on, whatever its first post looks like.
+            noteActivityClearedByYou(`thread:${tid}`);
             updateReadState((prev) =>
               markThreadSeen(prev, tid, prev.threads[tid]?.seen ?? 0, new Date().toISOString(), { joined: true }),
             );
@@ -4252,6 +4311,7 @@ export function WorkspaceApp({
               return;
             }
             knownReceiptIdsRef.current.add(echo.id);
+            noteActivityClearedByYou(`thread:${tid}`);
             updateReadState((prev) =>
               markThreadSeen(prev, tid, prev.threads[tid]?.seen ?? 0, new Date().toISOString(), { joined: true }),
             );
@@ -4779,6 +4839,7 @@ export function WorkspaceApp({
       if (threadFilterRef.current) return;
       const th = activeThreadObjRef.current;
       if (!th || th.root.id !== threadId) return;
+      noteActivityClearedByYou(`thread:${threadId}`);
       const sb = threadScrollRef.current;
       const total = th.replies.filter((r) => !r.id.startsWith(OPTIMISTIC_ID_PREFIX)).length;
       const now = new Date().toISOString();
@@ -4821,7 +4882,7 @@ export function WorkspaceApp({
         });
       });
     },
-    [isScrollBoxScrolledUp, updateReadState],
+    [isScrollBoxScrolledUp, updateReadState, noteActivityClearedByYou],
   );
 
   const openThread = useCallback(
@@ -5146,6 +5207,7 @@ export function WorkspaceApp({
   const activateActivityItem = useCallback(
     (item: ActivityItem) => {
       if (item.group === "for_you" && item.unread) {
+        noteActivityClearedByYou(item.id);
         void backend.markActivityRead?.([item.id]).catch(() => {});
       }
       if (item.notificationAuth) {
@@ -9012,6 +9074,7 @@ export function WorkspaceApp({
                 pushToast("warn", "Already answered or expired elsewhere.");
                 return;
               }
+              noteActivityClearedByYou(`interaction:${dialog.request.sessionId}:${dialog.request.interaction.id}`);
               pushToast(
                 "info",
                 dialog.request.interaction.kind === "question"
@@ -9175,6 +9238,7 @@ export function WorkspaceApp({
               if (!res.ok) {
                 pushToast("warn", "Notification request already answered or expired.");
               } else {
+                noteActivityClearedByYou(`notify-auth:${req.id}`);
                 pushToast("info", decision === "allow"
                   ? `Permanently allowed desktop notifications for ${req.agentLabel}.`
                   : `Denied desktop notifications for ${req.agentLabel}.`);
@@ -9197,6 +9261,11 @@ export function WorkspaceApp({
           onClose={() => closeDialogTracked(dialog.kind, false)}
           onDone={(message, level) => {
             dialogActedRef.current = true;
+            if (level === "info") {
+              noteActivityClearedByYou(
+                `${dialog.kind === "assistant-code-edit" ? "asst-edit" : "asst-bug"}:${dialog.request.id}`,
+              );
+            }
             setDialog(null);
             pushToast(level, message);
           }}
@@ -9312,6 +9381,9 @@ export function WorkspaceApp({
                 pushToast("warn", res?.reason ?? "Failed to resolve cleanup request.");
                 return;
               }
+              noteActivityClearedByYou(
+                req.host && req.host !== "local" ? `work-cleanup:${req.host}:${req.id}` : `work-cleanup:${req.id}`,
+              );
               pushToast(
                 "info",
                 action === "remove"

@@ -75,7 +75,7 @@ Every preference in hq2 is reachable in `/settings` and maps 1:1 to its CLI comm
 | Notifications enabled, macOS banner, max/hr, `ntfy` server/topic, write-only `ntfy` token | **Notifications** | `hq2 notify setup` (`--server`, `--topic`, `--token`, `--max-per-hour`, `--no-macos`) | `~/.hq2/config.json` (global; token is write-only in UI, never echoed) |
 | Per-agent push notification allow/revoke | **Notifications → Agent allowlist** | `hq2 notify allow <agent>` / `hq2 notify revoke <agent>` | `~/.hq2/state.json` (per-session) |
 | Theme, mouse support, reduced motion | **Appearance** | Env: `HQ2_THEME`, `HQ2_MOUSE`, `HQ2_REDUCED_MOTION` | Env > `~/.hq2/tui.json` (client-local, never sent to `hq2d`) |
-| Local-only analytics | **Appearance → Local analytics** | `hq2 analytics on` / `off` (`HQ2_ANALYTICS`) | `HQ2_ANALYTICS` env > `~/.hq2/config.json` |
+| Local-only analytics (incl. the Activity log, `hq2 activity-log`) | **Appearance → Local analytics** | `hq2 analytics on` / `off` (`HQ2_ANALYTICS`) | `HQ2_ANALYTICS` env > `~/.hq2/config.json` |
 | Review viewer surface (`viewer` / `browser` / default) | **Appearance → Review viewer** | `hq2 config viewer-surface` (`HQ2_VIEWER_SURFACE`) | `HQ2_VIEWER_SURFACE` env > `~/.config/hq2/viewer.json` (blocked in Preview mode) |
 | `ide2` binary path | **Appearance → ide2 binary** | `hq2 config ide2-bin` (`HQ2_IDE2_BIN` / `IDE2_BIN`) | `HQ2_IDE2_BIN` / `IDE2_BIN` env > `~/.config/hq2/viewer.json` (blocked in Preview mode) |
 | Board connection (Vercel login, team scope, board name/URL) | **Board → Connection** | `hq2 board setup` / `hq2 board login` | `<repo>/.hq2/config.json` > `~/.hq2/config.json` |
@@ -157,6 +157,48 @@ HQ2_REDUCED_MOTION=1 hq2     # 1 or 0
 ```
 
 While one is set, Settings shows that value as `pinned by HQ2_…` and won't change it.
+
+---
+
+## Local analytics and the Activity log
+
+Local analytics (on by default; **Appearance → Local analytics**, `hq2 analytics on|off`, or `HQ2_ANALYTICS=0|1`) appends privacy-strict events to `~/.hq2/analytics/events.jsonl` (rotated at 5 MB, five old files kept). Nothing leaves the machine. Session, team and thread ids are stored only as salted hashes; titles, message text, paths and handles are never written.
+
+```bash
+hq2 analytics report [--days N]      # usage & friction summary
+hq2 activity-log [--days N] [--json] # Activity rows: what appeared, what cleared them, how long they stayed
+hq2 analytics activity [--days N]    # same as hq2 activity-log
+hq2 analytics clear --yes            # delete the logs and the salt
+```
+
+### The Activity log (`activity.item`)
+
+While the TUI is open it logs each row of **Activity** (NEEDS YOU and NEW FOR YOU) as it comes and goes:
+
+| Field | Meaning |
+|-------|---------|
+| `stage` | `appeared` (arrived while the TUI was open), `present_at_open` (already there when the TUI opened, including Board rows that load a moment later but predate the TUI), `cleared` (left the list) |
+| `group` | `awaiting` (NEEDS YOU) or `for_you` (NEW FOR YOU) |
+| `itemKind` | The row's kind: `native_prompt`, `permission`, `question`, `decision`, `assistant_request`, `notify_auth`, `work_cleanup`, `session_error`, `interrupted_turn`, `undelivered_message`, `pending_upgrade`, `chatter_hold`, `review`, `mention`, `new_replies`, `slack_assignment` |
+| `ageMs` | Now minus the row's own timestamp (when the request was made, the thread last changed, …) |
+| `visibleMs` | `cleared` only: how long this TUI showed the row |
+| `clearedBy` | `cleared` only: `you` when this TUI answered or resolved it (permission or question answered, decision settled, cleanup chosen, notification request decided, assistant consent decided, a NEW FOR YOU row read); otherwise `elsewhere` (the agent moved on, it was answered in the agent's terminal or another window) |
+| `anonItemId`, `anonSessionId`, `anonThreadId`, `anonTeamId` | Salted hashes, so the same row can be followed and matched across windows |
+| `anonClientId` | A random id per TUI process (`c_…`), so several open windows can be told apart |
+
+How rows are counted:
+
+- A Board row whose id changes when its thread gets a new reply (`board:<thread>:<updatedAt>`) is tracked by thread, so it stays one row while it is on screen.
+- A row has to be gone for 5 seconds before it is logged as cleared, so a refresh that briefly drops it logs nothing. Closing the TUI logs nothing.
+- `hq2 activity-log` merges the same row from several windows into one, counts `you` if any window cleared it, and shows the longest time on screen.
+
+```text
+Activity log — last 7 days
+
+NEEDS YOU
+kind                   new  at open  by you  elsewhere  still   median      max
+permission               2        0       1          1      0       6m      10m
+```
 
 ---
 

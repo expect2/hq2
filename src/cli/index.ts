@@ -60,6 +60,7 @@ import {
   getAnalyticsStatus,
   readAnalyticsEvents,
 } from "../shared/analytics.js";
+import { formatActivityLogReport, generateActivityLogReport } from "../shared/activity-log-report.js";
 import {
   classifyPidAsHq2Daemon,
   isPidHq2Daemon,
@@ -319,6 +320,11 @@ export async function runCli(argv: string[]): Promise<void> {
 
   if (cmd === "analytics") {
     await handleAnalytics(rest);
+    return;
+  }
+
+  if (cmd === "activity-log") {
+    await handleAnalytics(["activity", ...rest]);
     return;
   }
 
@@ -5339,6 +5345,7 @@ Usage:
   hq2 config [show | ide2-bin [<path> | --clear]]      Inspect or update operator-owned viewer preference (~/.config/hq2/viewer.json)
   hq2 config viewer-surface [viewer | browser]         Open review pages in the hq2 viewer window (macOS) or the browser
   hq2 analytics report|status|on|off|clear [--days N]  Inspect or manage local-only privacy-strict analytics
+  hq2 activity-log [--days N] [--json]                 Which Activity rows appeared, what cleared them, how long
   hq2 quota [status [--json] | clear <harness>]        Inspect or clear harness quota limits & auto-resume timers
   hq2 attach <agent-or-team/agent> [--wait | --force]  Step into an agent's native PTY (guards busy stream turns)
   hq2 move <agent> --standalone | --team <team>        Move an agent between teams or to standalone
@@ -5989,6 +5996,8 @@ async function handleAnalytics(args: string[]): Promise<void> {
         "",
         "Usage:",
         "  hq2 analytics report [--days <N>] [--json]  Print local usage & friction summary (default 7 days)",
+        "  hq2 analytics activity [--days <N>] [--json] Activity rows: appeared, cleared by you/elsewhere, time shown",
+        "                                              (alias: hq2 activity-log)",
         "  hq2 analytics status [--json]               Show effective analytics status & storage path",
         "  hq2 analytics on                            Enable local analytics in ~/.hq2/config.json",
         "  hq2 analytics off                           Disable local analytics in ~/.hq2/config.json",
@@ -6075,6 +6084,21 @@ async function handleAnalytics(args: string[]): Promise<void> {
     return;
   }
 
+  if (sub === "activity") {
+    const daysRaw = flags.get("days");
+    let days = 7;
+    if (daysRaw !== undefined) {
+      const parsed = Number.parseInt(daysRaw, 10);
+      if (!Number.isFinite(parsed) || parsed < 1) {
+        throw new Error(`Invalid --days value "${daysRaw}". Expected a positive integer.`);
+      }
+      days = parsed;
+    }
+    const report = generateActivityLogReport(paths.home, { days });
+    console.log(flags.has("json") ? JSON.stringify(report, null, 2) : formatActivityLogReport(report));
+    return;
+  }
+
   if (sub === "report") {
     const daysRaw = flags.get("days");
     let days = 7;
@@ -6145,7 +6169,7 @@ async function handleAnalytics(args: string[]): Promise<void> {
   }
 
   throw new Error(
-    "Usage: hq2 analytics report [--days <N>] [--json] | status [--json] | on | off | clear --yes",
+    "Usage: hq2 analytics report [--days <N>] [--json] | activity [--days <N>] [--json] | status [--json] | on | off | clear --yes",
   );
 }
 

@@ -103,6 +103,29 @@ export type AnalyticsDaemonStage = "started" | "restarted" | "shutdown";
 
 export type AnalyticsToastTone = "warn" | "danger" | "error";
 
+/** Activity log (`activity.item`): one row in the TUI's Activity list appearing, clearing, or already there at open. */
+export type AnalyticsActivityStage = "appeared" | "cleared" | "present_at_open";
+export type AnalyticsActivityGroup = "awaiting" | "for_you";
+export type AnalyticsActivityClearedBy = "you" | "elsewhere";
+export type AnalyticsActivityKind =
+  | "native_prompt"
+  | "permission"
+  | "question"
+  | "decision"
+  | "assistant_request"
+  | "notify_auth"
+  | "work_cleanup"
+  | "session_error"
+  | "interrupted_turn"
+  | "undelivered_message"
+  | "pending_upgrade"
+  | "chatter_hold"
+  | "review"
+  | "mention"
+  | "new_replies"
+  | "slack_assignment"
+  | "other";
+
 export type ToastFrictionCategory =
   | "send_failed"
   | "delivery_unconfirmed"
@@ -246,6 +269,21 @@ export type AnalyticsEvent =
       channel: AnalyticsMessageChannel;
       waitMs: number;
       failed?: boolean;
+    })
+  | (AnalyticsBaseEvent & {
+      type: "activity.item";
+      stage: AnalyticsActivityStage;
+      group: AnalyticsActivityGroup;
+      itemKind: AnalyticsActivityKind;
+      /** Salted hash of the row's stable key, so several TUIs (and repeat rows) can be matched up. */
+      anonItemId?: string;
+      /** Random per-TUI-process id (`c_` + 12 hex), never derived from the user or machine. */
+      anonClientId?: string;
+      /** Now minus the row's own timestamp (request time, thread update, …). */
+      ageMs?: number;
+      /** For `cleared`: how long this TUI showed the row. */
+      visibleMs?: number;
+      clearedBy?: AnalyticsActivityClearedBy;
     });
 
 export type AnalyticsEventType = AnalyticsEvent["type"];
@@ -305,6 +343,16 @@ export type AnalyticsEventInput = {
   repeatCount?: number;
   // friction.dialog_abandoned
   dialog?: string;
+  // activity.item
+  group?: string;
+  itemKind?: string;
+  /** Raw stable row key; only its salted hash (`anonItemId`) is stored. */
+  itemKey?: string;
+  anonItemId?: string;
+  anonClientId?: string;
+  ageMs?: number;
+  visibleMs?: number;
+  clearedBy?: string;
 };
 
 export interface AnalyticsStatus {
@@ -581,6 +629,30 @@ const VALID_DIALOGS = new Set<AnalyticsDialogKind>([
   "other",
 ]);
 
+const VALID_ACTIVITY_STAGES = new Set<AnalyticsActivityStage>(["appeared", "cleared", "present_at_open"]);
+const VALID_ACTIVITY_GROUPS = new Set<AnalyticsActivityGroup>(["awaiting", "for_you"]);
+const VALID_ACTIVITY_CLEARED_BY = new Set<AnalyticsActivityClearedBy>(["you", "elsewhere"]);
+const VALID_ACTIVITY_KINDS = new Set<AnalyticsActivityKind>([
+  "native_prompt",
+  "permission",
+  "question",
+  "decision",
+  "assistant_request",
+  "notify_auth",
+  "work_cleanup",
+  "session_error",
+  "interrupted_turn",
+  "undelivered_message",
+  "pending_upgrade",
+  "chatter_hold",
+  "review",
+  "mention",
+  "new_replies",
+  "slack_assignment",
+  "other",
+]);
+const ANON_CLIENT_ID_RE = /^c_[0-9a-f]{12}$/;
+
 const VALID_NAMED_KEYS = new Set<string>([
   "escape",
   "enter",
@@ -612,7 +684,7 @@ const VALID_NAMED_KEYS = new Set<string>([
   "f12",
 ]);
 
-const ANON_TOKEN_RE = /^(t|s|th)_[0-9a-f]{12}$/;
+const ANON_TOKEN_RE = /^(t|s|th|i)_[0-9a-f]{12}$/;
 
 interface CachedSaltEntry {
   salt: string;
@@ -783,12 +855,18 @@ export function getOrCreateAnalyticsSalt(hq2Home = getHq2Home()): string {
   }
 }
 
+export type AnonIdKind = "team" | "session" | "thread" | "item";
+
+function anonPrefix(kind: AnonIdKind): string {
+  return kind === "team" ? "t_" : kind === "session" ? "s_" : kind === "thread" ? "th_" : "i_";
+}
+
 export function anonymizeId(
-  kind: "team" | "session" | "thread",
+  kind: AnonIdKind,
   rawId: string,
   hq2Home = getHq2Home(),
 ): string {
-  const prefix = kind === "team" ? "t_" : kind === "session" ? "s_" : "th_";
+  const prefix = anonPrefix(kind);
   const salt = getOrCreateAnalyticsSalt(hq2Home);
   const hex = createHmac("sha256", salt).update(`${kind}:${rawId}`).digest("hex").slice(0, 12);
   return `${prefix}${hex}`;
@@ -945,13 +1023,13 @@ export function categorizeToastMessage(rawText: string): ToastFrictionCategory {
 }
 
 function resolveAnonToken(
-  kind: "team" | "session" | "thread",
+  kind: AnonIdKind,
   preAnon: unknown,
   rawId: unknown,
   hq2Home: string,
 ): string | undefined {
   if (typeof preAnon === "string" && ANON_TOKEN_RE.test(preAnon)) {
-    const expectedPrefix = kind === "team" ? "t_" : kind === "session" ? "s_" : "th_";
+    const expectedPrefix = anonPrefix(kind);
     if (preAnon.startsWith(expectedPrefix)) return preAnon;
   }
   if (typeof rawId === "string" && rawId.trim().length > 0) {
@@ -1207,6 +1285,42 @@ export function sanitizeAnalyticsEvent(
         channel: input.channel as AnalyticsMessageChannel,
         waitMs,
         ...(failed !== undefined ? { failed } : {}),
+      };
+    }
+
+    case "activity.item": {
+      if (!input.stage || !VALID_ACTIVITY_STAGES.has(input.stage as AnalyticsActivityStage)) return null;
+      if (!input.group || !VALID_ACTIVITY_GROUPS.has(input.group as AnalyticsActivityGroup)) return null;
+      const stage = input.stage as AnalyticsActivityStage;
+      const itemKind =
+        typeof input.itemKind === "string" && VALID_ACTIVITY_KINDS.has(input.itemKind as AnalyticsActivityKind)
+          ? (input.itemKind as AnalyticsActivityKind)
+          : "other";
+      const anonItemId = resolveAnonToken("item", input.anonItemId, input.itemKey, hq2Home);
+      const anonClientId =
+        typeof input.anonClientId === "string" && ANON_CLIENT_ID_RE.test(input.anonClientId)
+          ? input.anonClientId
+          : undefined;
+      const ageMs = clampInt(input.ageMs);
+      // Visible time and who cleared it only exist for a row that left the list.
+      const visibleMs = stage === "cleared" ? clampInt(input.visibleMs) : undefined;
+      const clearedBy =
+        stage === "cleared"
+          ? VALID_ACTIVITY_CLEARED_BY.has(input.clearedBy as AnalyticsActivityClearedBy)
+            ? (input.clearedBy as AnalyticsActivityClearedBy)
+            : "elsewhere"
+          : undefined;
+      return {
+        ...base,
+        type: "activity.item",
+        stage,
+        group: input.group as AnalyticsActivityGroup,
+        itemKind,
+        ...(anonItemId ? { anonItemId } : {}),
+        ...(anonClientId ? { anonClientId } : {}),
+        ...(ageMs !== undefined ? { ageMs } : {}),
+        ...(visibleMs !== undefined ? { visibleMs } : {}),
+        ...(clearedBy ? { clearedBy } : {}),
       };
     }
 
