@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TextareaRenderable } from "@opentui/core";
 import { createRef } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readAnalyticsEvents } from "../src/shared/analytics.js";
 import { computeEligibleMentionRosterKey } from "../src/shared/mention-suggest.js";
 import type {
@@ -29,6 +29,11 @@ const TAB = "\t";
 const ENTER = "\r";
 
 const cleanups: Array<() => Promise<void> | void> = [];
+
+// Every test runs against a throwaway HQ2_HOME so analytics and config writes never reach the real ~/.hq2.
+beforeEach(() => {
+  process.env.HQ2_HOME = makeTempHome("hq2-ms-default-");
+});
 
 afterEach(async () => {
   delete process.env.HQ2_HOME;
