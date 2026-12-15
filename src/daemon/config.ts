@@ -85,9 +85,24 @@ export function loadHq2Config(options?: { hq2Home?: string; repoRoot?: string })
   };
 }
 
+function stripLegacyJevApiKey(config: Hq2Config): Hq2Config {
+  const next: Record<string, unknown> = { ...(config as Record<string, unknown>) };
+  const rawJev = next.jev;
+  if (rawJev && typeof rawJev === "object" && !Array.isArray(rawJev)) {
+    const nextJev: Record<string, unknown> = { ...(rawJev as Record<string, unknown>) };
+    delete nextJev.apiKey;
+    if (Object.keys(nextJev).length === 0) {
+      delete next.jev;
+    } else {
+      next.jev = nextJev;
+    }
+  }
+  return next as Hq2Config;
+}
+
 export function saveGlobalHq2Config(config: Hq2Config, hq2Home?: string): void {
   const paths = getHq2Paths(hq2Home);
-  writeJsonAtomic(paths.configPath, config, { mode: 0o600 });
+  writeJsonAtomic(paths.configPath, stripLegacyJevApiKey(config), { mode: 0o600 });
 }
 
 function mergeBoardConfig(a?: BoardConfig, b?: BoardConfig): BoardConfig | undefined {

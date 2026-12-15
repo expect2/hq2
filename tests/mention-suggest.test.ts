@@ -1,4 +1,15 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -6,6 +17,7 @@ import { forwardJevEnvToDaemon, handleDaemonRestart } from "../src/cli/index.js"
 import { Hq2Client } from "../src/daemon/client.js";
 import { loadHq2Config, saveGlobalHq2Config } from "../src/daemon/config.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
+import { NdjsonRpcPeer } from "../src/shared/rpc-stdio.js";
 import {
   assertCleanForJev,
   buildAliasedRoster,
@@ -52,6 +64,8 @@ afterEach(async () => {
   delete process.env.TYPESAFE_API_KEY;
   delete process.env.JEV_API_KEY;
   delete process.env.HQ2_JEV_ENDPOINT;
+  delete process.env.HQ2_SOCKET;
+  delete process.env.HQ2_HOME;
   for (const fn of cleanups.splice(0).reverse()) {
     await fn();
   }
@@ -570,6 +584,304 @@ describe("Mention suggestions config & daemon RPC", () => {
     expect(daemon.getSnapshot().mentionSuggestionsHasKey).toBe(true);
     expect(JSON.stringify(daemon.getSnapshot())).not.toContain(CANARY_RESTART);
     expect(collectAllFilesText(hq2Home)).not.toContain(CANARY_RESTART);
+  });
+
+  it("strips legacy jev.apiKey from config.json on normal Settings/config save while preserving other settings and mode 0600 (loadHq2Config stays read-only)", async () => {
+    const hq2Home = makeTempDir("hq2-jev-strip-");
+    const configPath = join(hq2Home, "config.json");
+    const legacyRaw = JSON.stringify(
+      {
+        jev: { apiKey: "legacy-canary" },
+        mentionSuggestions: { enabled: true },
+        analytics: { enabled: true },
+      },
+      null,
+      2,
+    );
+    writeFileSync(configPath, `${legacyRaw}\n`, { mode: 0o644 });
+
+    // loadHq2Config() MUST remain strictly read-only (never rewrites files on startup)
+    const loaded = loadHq2Config({ hq2Home });
+    expect(loaded.mentionSuggestions).toEqual({ enabled: true });
+    expect(loaded.analytics).toEqual({ enabled: true });
+    expect(readFileSync(configPath, "utf8")).toContain("legacy-canary");
+
+    // Normal daemon.updateConfig (Settings save) strips legacy jev.apiKey & empty jev, preserves others, tightens to 0600
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      env: {},
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    cleanups.push(() => daemon.shutdown());
+
+    await daemon.updateConfig({ mentionSuggestions: { enabled: true, scope: "all_only" } });
+
+    const afterUpdateRaw = readFileSync(configPath, "utf8");
+    expect(afterUpdateRaw).not.toContain("legacy-canary");
+    expect(afterUpdateRaw).not.toContain("apiKey");
+    const afterUpdate = JSON.parse(afterUpdateRaw);
+    expect(afterUpdate.jev).toBeUndefined();
+    expect(afterUpdate.mentionSuggestions).toEqual({ enabled: true, scope: "all_only" });
+    expect(afterUpdate.analytics).toEqual({ enabled: true });
+    if (process.platform !== "win32") {
+      expect(statSync(configPath).mode & 0o777).toBe(0o600);
+    }
+
+    // Direct saveGlobalHq2Config() also strips legacy jev.apiKey without mutating caller input
+    const callerObj = {
+      jev: { apiKey: "legacy-canary-direct" },
+      mentionSuggestions: { enabled: true },
+      analytics: { enabled: true },
+    } as Record<string, unknown>;
+    saveGlobalHq2Config(callerObj as import("../src/shared/protocol.js").Hq2Config, hq2Home);
+    const afterDirectRaw = readFileSync(configPath, "utf8");
+    expect(afterDirectRaw).not.toContain("legacy-canary-direct");
+    expect(afterDirectRaw).not.toContain("apiKey");
+    const afterDirect = JSON.parse(afterDirectRaw);
+    expect(afterDirect.jev).toBeUndefined();
+    expect(afterDirect.mentionSuggestions).toEqual({ enabled: true });
+    expect(afterDirect.analytics).toEqual({ enabled: true });
+    expect((callerObj.jev as Record<string, unknown>).apiKey).toBe("legacy-canary-direct");
+    if (process.platform !== "win32") {
+      expect(statSync(configPath).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  it("refuses daemon.provideEnv on custom HQ2_SOCKET with 0755 permissions or symlink socket while snapshot still succeeds", async () => {
+    const CANARY = "sk-canary-socket-guard-755";
+    const hq2Home = makeTempDir("hq2-jev-sock-");
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      env: {},
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.shutdown());
+
+    // 1. Custom HQ2_SOCKET with 0755 permissions -> 0 daemon.provideEnv calls, snapshot succeeds
+    const realSocket = daemon.socketPath;
+    chmodSync(realSocket, 0o755);
+    process.env.HQ2_SOCKET = realSocket;
+
+    const client755 = new Hq2Client({ autoStart: false, autoReconnect: false });
+    expect(client755.socketPath).toBe(realSocket);
+    await client755.connect();
+    cleanups.push(() => client755.close());
+
+    const spy755 = vi.spyOn(client755, "call");
+    expect(await forwardJevEnvToDaemon(client755, { TYPESAFE_API_KEY: CANARY })).toBe(false);
+    expect(spy755.mock.calls.filter(([m]) => m === "daemon.provideEnv")).toHaveLength(0);
+    // Normal connection / snapshot still succeeds completely unaffected
+    const snap755 = await client755.snapshot();
+    expect(snap755.mentionSuggestionsHasKey).toBe(false);
+
+    // 2. Restore 0600 on real socket, point custom HQ2_SOCKET to a symlink -> 0 daemon.provideEnv calls, snapshot succeeds
+    chmodSync(realSocket, 0o600);
+    const symlinkPath = join(hq2Home, "link.sock");
+    symlinkSync(realSocket, symlinkPath);
+    process.env.HQ2_SOCKET = symlinkPath;
+
+    const clientLink = new Hq2Client({ autoStart: false, autoReconnect: false });
+    expect(clientLink.socketPath).toBe(symlinkPath);
+    await clientLink.connect();
+    cleanups.push(() => clientLink.close());
+
+    const spyLink = vi.spyOn(clientLink, "call");
+    expect(await forwardJevEnvToDaemon(clientLink, { TYPESAFE_API_KEY: CANARY })).toBe(false);
+    expect(spyLink.mock.calls.filter(([m]) => m === "daemon.provideEnv")).toHaveLength(0);
+    const snapLink = await clientLink.snapshot();
+    expect(snapLink.mentionSuggestionsHasKey).toBe(false);
+
+    // 3. UID mismatch on 0600 real socket -> 0 daemon.provideEnv calls
+    if (typeof process.getuid === "function") {
+      const clientUid = new Hq2Client({ hq2Home, autoStart: false, autoReconnect: false });
+      await clientUid.connect();
+      cleanups.push(() => clientUid.close());
+      const spyUid = vi.spyOn(clientUid, "call");
+      expect(
+        await forwardJevEnvToDaemon(
+          clientUid,
+          { TYPESAFE_API_KEY: CANARY },
+          { getuid: () => process.getuid!() + 1 },
+        ),
+      ).toBe(false);
+      expect(spyUid.mock.calls.filter(([m]) => m === "daemon.provideEnv")).toHaveLength(0);
+    }
+  });
+
+  it("skips daemon.provideEnv on older daemon omitting mentionSuggestionsHasKey (undefined) and on daemon already reporting true", async () => {
+    const CANARY = "sk-canary-cap-guard-991";
+
+    // 1. Older daemon whose snapshot omits mentionSuggestionsHasKey (undefined) -> 0 daemon.provideEnv calls
+    const legacyDir = makeTempDir("hq2-jev-old-");
+    const legacySock = join(legacyDir, "hq2d.sock");
+    const receivedMethods: string[] = [];
+    const legacyServer = createServer((sock) => {
+      const peer = new NdjsonRpcPeer(sock, sock, {
+        role: "server",
+        onRequest: (method) => {
+          receivedMethods.push(method);
+          if (method === "snapshot") {
+            return {
+              daemonPid: process.pid,
+              hostAlias: "local",
+              sessions: [],
+              teams: [],
+              hosts: [],
+              harnesses: [],
+              boardConfigured: false,
+              pluginViews: [],
+              plugins: [],
+              // Note: mentionSuggestionsHasKey intentionally omitted (undefined)
+            };
+          }
+          throw new Error(`Unknown RPC method: ${method}`);
+        },
+      });
+      peer.sendHandshake({
+        version: "0.0.1-legacy",
+        protocolVersion: 1,
+        pid: process.pid,
+        platform: process.platform,
+        hostAlias: "local",
+      });
+    });
+    await new Promise<void>((resolveListen, rejectListen) => {
+      legacyServer.once("error", rejectListen);
+      legacyServer.listen(legacySock, () => {
+        chmodSync(legacySock, 0o600);
+        resolveListen();
+      });
+    });
+    cleanups.push(
+      () =>
+        new Promise<void>((resolveClose) => {
+          legacyServer.close(() => resolveClose());
+        }),
+    );
+
+    const legacyClient = new Hq2Client({
+      hq2Home: legacyDir,
+      autoStart: false,
+      autoReconnect: false,
+    });
+    await legacyClient.connect();
+    cleanups.push(() => legacyClient.close());
+
+    expect(await forwardJevEnvToDaemon(legacyClient, { TYPESAFE_API_KEY: CANARY })).toBe(false);
+    expect(receivedMethods).toEqual(["snapshot"]);
+    expect(receivedMethods).not.toContain("daemon.provideEnv");
+    // Normal connection continues unaffected
+    const legacySnap = await legacyClient.snapshot();
+    expect(legacySnap.mentionSuggestionsHasKey).toBeUndefined();
+
+    // 2. Daemon already reporting mentionSuggestionsHasKey: true -> 0 daemon.provideEnv calls
+    const keyedHome = makeTempDir("hq2-jev-has-");
+    const keyedDaemon = new Hq2Daemon({
+      hq2Home: keyedHome,
+      env: { TYPESAFE_API_KEY: "sk-existing-daemon-key" },
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    await keyedDaemon.start();
+    cleanups.push(() => keyedDaemon.shutdown());
+
+    const keyedClient = new Hq2Client({
+      hq2Home: keyedHome,
+      autoStart: false,
+      autoReconnect: false,
+    });
+    await keyedClient.connect();
+    cleanups.push(() => keyedClient.close());
+
+    const keyedSpy = vi.spyOn(keyedClient, "call");
+    expect(await forwardJevEnvToDaemon(keyedClient, { TYPESAFE_API_KEY: CANARY })).toBe(false);
+    expect(keyedSpy.mock.calls.filter(([m]) => m === "daemon.provideEnv")).toHaveLength(0);
+    expect((await keyedClient.snapshot()).mentionSuggestionsHasKey).toBe(true);
+  });
+
+  it("live reconnect to a freshly restarted keyless daemon over a 0600 user-owned socket runs guarded handoff and flips mentionSuggestionsHasKey to true", async () => {
+    const CANARY_RECONN = "sk-canary-live-reconnect-4421";
+    const hq2Home = makeTempDir("hq2-jev-rcn-");
+
+    const daemon1 = new Hq2Daemon({
+      hq2Home,
+      env: {},
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    await daemon1.start();
+
+    const connectedEvents: Array<{ isReconnect: boolean; socketPath: string; accepted: boolean }> = [];
+    const client = new Hq2Client({
+      hq2Home,
+      autoStart: false,
+      autoReconnect: true,
+      reconnectIntervalMs: 30,
+      onConnected: async (peer, { isReconnect, socketPath }) => {
+        const accepted = await forwardJevEnvToDaemon(
+          peer,
+          { TYPESAFE_API_KEY: CANARY_RECONN },
+          { socketPath },
+        );
+        connectedEvents.push({ isReconnect, socketPath, accepted });
+      },
+    });
+    await client.connect();
+    cleanups.push(() => client.close());
+
+    const snapshots: DaemonSnapshot[] = [];
+    const unsub = client.onEvent((evt: DaemonEvent) => {
+      if (evt.type === "snapshot") snapshots.push(evt.snapshot);
+    });
+    cleanups.push(unsub);
+
+    // First connect succeeded over 0600 socket and flipped daemon1 to hasKey: true
+    expect(connectedEvents).toHaveLength(1);
+    expect(connectedEvents[0]?.isReconnect).toBe(false);
+    expect(connectedEvents[0]?.accepted).toBe(true);
+    expect(daemon1.getSnapshot().mentionSuggestionsHasKey).toBe(true);
+
+    // Shut down daemon1 and start a fresh keyless daemon2 on the same hq2Home
+    await daemon1.shutdown();
+    const daemon2 = new Hq2Daemon({
+      hq2Home,
+      env: {},
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    await daemon2.start();
+    cleanups.push(() => daemon2.shutdown());
+    expect(daemon2.getSnapshot().mentionSuggestionsHasKey).toBe(false);
+
+    // Wait for auto-reconnect + guarded onConnected handoff + fresh snapshot broadcast
+    const deadline = Date.now() + 3_000;
+    while (
+      Date.now() < deadline &&
+      (!connectedEvents.some((e) => e.isReconnect && e.accepted) ||
+        !daemon2.getSnapshot().mentionSuggestionsHasKey ||
+        !snapshots.some((s) => s.mentionSuggestionsHasKey === true))
+    ) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    expect(connectedEvents.some((e) => e.isReconnect && e.accepted)).toBe(true);
+    expect(daemon2.getSnapshot().mentionSuggestionsHasKey).toBe(true);
+    expect(snapshots.some((s) => s.mentionSuggestionsHasKey === true)).toBe(true);
+    expect(JSON.stringify(daemon2.getSnapshot())).not.toContain(CANARY_RECONN);
+    expect(collectAllFilesText(hq2Home)).not.toContain(CANARY_RECONN);
   });
 
   it("exposes mentionSuggestions defaults & hasKey on DaemonSnapshot without leaking the API key and persists via config.update", async () => {

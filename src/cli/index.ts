@@ -385,8 +385,8 @@ export async function runCli(argv: string[]): Promise<void> {
     ...(cmd === "doctor" || cmd === "diag" ? { autoStart: false } : {}),
     ...(shouldForwardEnv
       ? {
-          onConnected: async (peer) => {
-            await forwardJevEnvToDaemon(peer);
+          onConnected: async (peer, { socketPath }) => {
+            await forwardJevEnvToDaemon(peer, process.env, { socketPath });
           },
         }
       : {}),
@@ -1139,20 +1139,75 @@ export async function runCli(argv: string[]): Promise<void> {
 
 export interface ProvideEnvClientLike {
   call<T = unknown>(method: string, params?: unknown, timeoutMs?: number): Promise<T>;
+  readonly socketPath?: string;
+  getSocketPath?(): string;
+}
+
+export interface ForwardJevEnvOptions {
+  /** Explicit Unix socket path to verify (defaults to `client.getSocketPath?.() ?? client.socketPath`). */
+  socketPath?: string;
+  /** Optional already-fetched daemon snapshot to check `mentionSuggestionsHasKey` without an extra RPC. */
+  snapshot?: Pick<DaemonSnapshot, "mentionSuggestionsHasKey"> | null;
+  /** Injectable `lstatSync` for unit testing socket ownership/mode guards. */
+  lstat?: typeof lstatSync;
+  /** Injectable `getuid` for unit testing socket UID ownership guards. */
+  getuid?: () => number;
+}
+
+function isVerifiedUserOnlySocket(
+  socketPath: string | undefined,
+  opts?: Pick<ForwardJevEnvOptions, "lstat" | "getuid">,
+): boolean {
+  if (!socketPath || socketPath.trim().length === 0) return false;
+  const statFn = opts?.lstat ?? lstatSync;
+  try {
+    const st = statFn(socketPath);
+    // Reject symlinks and non-socket paths (lstat does not follow symlinks).
+    if (!st.isSocket()) return false;
+    // Reject sockets with any group or world permission bits (strictly 0600 or tighter).
+    if ((st.mode & 0o077) !== 0) return false;
+    const getuidFn =
+      opts?.getuid ?? (typeof process.getuid === "function" ? process.getuid : undefined);
+    if (getuidFn && st.uid !== getuidFn()) return false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
  * Extracts strictly allow-listed, non-blank Jev API key env vars from `env` (default `process.env`)
- * and hands them to `hq2d` in memory over the local user-only socket via `daemon.provideEnv`.
- * Makes zero RPC calls when the caller shell has no key, and never throws or blocks on older daemons.
+ * and hands them to `hq2d` in memory over a verified local user-only socket (`daemon.provideEnv`).
+ *
+ * Security & compatibility guards (fail-closed, best-effort):
+ * 1. Makes 0 RPC calls when the caller shell has no allow-listed key.
+ * 2. Inspects the resolved socket path via `lstatSync`: requires a real Unix socket (no symlinks),
+ *    owned by the current UID, with mode `0600` (zero group/world bits).
+ * 3. Checks `snapshot.mentionSuggestionsHasKey === false` first: skips older daemons (`undefined`)
+ *    and daemons that already have a key (`true`).
  */
 export async function forwardJevEnvToDaemon(
   client: ProvideEnvClientLike,
   env: NodeJS.ProcessEnv = process.env,
+  opts?: ForwardJevEnvOptions,
 ): Promise<boolean> {
   const forwarded = pickForwardedJevEnv(env);
   if (Object.keys(forwarded).length === 0) return false;
+
+  const socketPath = opts?.socketPath ?? client.getSocketPath?.() ?? client.socketPath;
+  if (!isVerifiedUserOnlySocket(socketPath, opts)) {
+    return false;
+  }
+
   try {
+    const snap =
+      opts?.snapshot !== undefined
+        ? opts.snapshot
+        : await client.call<Partial<DaemonSnapshot>>("snapshot", undefined, 2_000);
+    // Only send when the peer explicitly advertises key support AND lacks a key.
+    if (snap?.mentionSuggestionsHasKey !== false) {
+      return false;
+    }
     const res = await client.call<{ accepted?: boolean }>(
       "daemon.provideEnv",
       { env: forwarded },
@@ -1190,14 +1245,11 @@ async function forwardJevEnvToSocket(
 
 async function launchTui(options?: { legacy?: boolean }): Promise<void> {
   const client = new Hq2Client({
-    onConnected: async (peer, { isReconnect }) => {
-      if (isReconnect) {
-        await forwardJevEnvToDaemon(peer);
-      }
+    onConnected: async (peer, { socketPath }) => {
+      await forwardJevEnvToDaemon(peer, process.env, { socketPath });
     },
   });
   await client.connect();
-  await forwardJevEnvToDaemon(client);
   const initialSnapshot = await client.snapshot();
 
   // hq2 viewer (macOS): local review pages open in one native window beside the terminal.

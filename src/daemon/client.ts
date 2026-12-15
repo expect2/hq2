@@ -73,7 +73,7 @@ export interface Hq2ClientOptions {
   /** Optional best-effort hook invoked right after each successful socket handshake (before reconnect snapshot refresh). */
   onConnected?: (
     peer: { call<T = unknown>(method: string, params?: unknown, timeoutMs?: number): Promise<T> },
-    meta: { isReconnect: boolean },
+    meta: { isReconnect: boolean; socketPath: string },
   ) => Promise<void> | void;
 }
 
@@ -551,7 +551,7 @@ export class Hq2Client {
   private socket: Socket | null = null;
   private peer: NdjsonRpcPeer | null = null;
   private handshakeMeta: Hq2HandshakePayload | null = null;
-  private readonly socketPath: string;
+  readonly socketPath: string;
   private readonly pidPath: string;
   private readonly hq2Home: string;
   private readonly autoStart: boolean;
@@ -582,6 +582,10 @@ export class Hq2Client {
 
   get handshake(): Hq2HandshakePayload | null {
     return this.handshakeMeta;
+  }
+
+  getSocketPath(): string {
+    return this.socketPath;
   }
 
   hasCapability(capability: string): boolean {
@@ -897,7 +901,7 @@ export class Hq2Client {
 
         if (this.onConnected) {
           try {
-            await this.onConnected(peer, { isReconnect: wasReconnect });
+            await this.onConnected(peer, { isReconnect: wasReconnect, socketPath: this.socketPath });
           } catch {
             // Best-effort hook must never break a healthy daemon connection
           }
