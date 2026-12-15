@@ -213,6 +213,9 @@ export interface Hq2TuiBackend {
     reason?: string;
   }>;
   updateConfig?(params: UpdateHq2ConfigParams): Promise<DaemonSnapshot>;
+  suggestMention?(
+    params: import("../shared/protocol.js").SuggestMentionParams,
+  ): Promise<import("../shared/protocol.js").MentionSuggestionResult | null>;
   setPluginApprovals?(
     params: import("../shared/protocol.js").SetPluginApprovalsParams,
   ): Promise<import("../shared/protocol.js").PluginApprovalConfig>;

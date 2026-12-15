@@ -6,6 +6,7 @@ import type {
   BoardMessage,
   BoardThread,
   LocalSlackAssignmentSummary,
+  MentionSuggestionResult,
   PendingWorkCleanupRequest,
   SlackPrivateAssignmentStatus,
 } from "../../shared/protocol.js";
@@ -191,6 +192,7 @@ export interface ThreadDrawerProps {
   textareaRef?: MutableRefObject<TextareaRenderable | null>;
   promptControlRef?: MutableRefObject<PromptBoxHandle | null>;
   onUserDraftEdit?: (draftKey: string, nextText: string) => void;
+  mentionHint?: MentionSuggestionResult | null;
   onFocusComposer: () => void;
   onRemoveGuest: (profile: string) => void;
   onOpenArtifactPassage?: (passage: ArtifactPassageLink) => void;
@@ -1167,6 +1169,7 @@ export const ThreadDrawer = memo(function ThreadDrawer(props: ThreadDrawerProps)
         computeCompletions={thread ? props.computeCompletions : undefined}
         onSubmit={props.onSubmitDraft}
         onUserDraftEdit={props.onUserDraftEdit}
+        mentionHint={props.mentionHint}
         sending={props.sending || !thread}
         maxLines={height >= 36 ? 8 : height >= 28 ? 6 : 4}
         textareaRef={props.textareaRef}

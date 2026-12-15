@@ -890,6 +890,34 @@ export interface AnalyticsConfig {
   enabled?: boolean;
 }
 
+export type MentionSuggestionsScope = "all_and_peers" | "all_only";
+
+export interface MentionSuggestionsConfig {
+  /** Opt-in Jev keyboard-only @mention recommendations (default: false; global config only). */
+  enabled?: boolean;
+  /** Minimum confidence threshold in [0, 1] (default: 0.90). */
+  threshold?: number;
+  /** Whether to suggest both @all and peer @mentions, or @all only (default: "all_and_peers"). */
+  scope?: MentionSuggestionsScope;
+}
+
+export interface SuggestMentionParams {
+  teamId: string;
+  conversationId?: string;
+  threadId?: string;
+  draft: string;
+}
+
+export interface MentionSuggestionResult {
+  kind: "all" | "peer";
+  targetName: string;
+  insertText: string;
+  memberCount?: number;
+  confidence: number;
+  latencyMs: number;
+  eligibleRosterKey: string;
+}
+
 export interface Hq2Config {
   board?: BoardConfig;
   defaultHarness?: HarnessId;
@@ -897,6 +925,7 @@ export interface Hq2Config {
   quota?: QuotaConfig;
   notifications?: NotificationsConfig;
   analytics?: AnalyticsConfig;
+  mentionSuggestions?: MentionSuggestionsConfig;
   /** Auto-approve built-in hq2 coordination MCP tools for Antigravity (`agy`) sessions (default: true; global config only). */
   agyAutoApproveHq2Tools?: boolean;
   /** Paired external human actor IDs (e.g. `slack:user:U01234567`, `slack:U01234567`) recognized as "You" and authorized for Board wakeups (global config only). */
@@ -982,6 +1011,7 @@ export interface UpdateHq2ConfigParams {
   defaultHarness?: HarnessId | null;
   assistant?: Partial<AssistantConfig> | null;
   analytics?: Partial<AnalyticsConfig> | null;
+  mentionSuggestions?: Partial<MentionSuggestionsConfig> | null;
   agyAutoApproveHq2Tools?: boolean | null;
   quota?: Partial<QuotaConfig> | null;
   notifications?: {
@@ -1339,6 +1369,14 @@ export interface DaemonSnapshot {
   analyticsSource?: "env" | "config" | "default";
   /** True when the daemon's analytics state is pinned by the HQ2_ANALYTICS environment variable. */
   analyticsEnvPinned?: boolean;
+  /** Opt-in keyboard-only mention recommendations toggle (default: false). */
+  mentionSuggestionsEnabled?: boolean;
+  /** Minimum confidence threshold for mention recommendations (default: 0.90). */
+  mentionSuggestionsThreshold?: number;
+  /** Scope for mention recommendations (default: "all_and_peers"). */
+  mentionSuggestionsScope?: MentionSuggestionsScope;
+  /** True when TYPESAFE_API_KEY or JEV_API_KEY is detected in the daemon environment (never exposes the key). */
+  mentionSuggestionsHasKey?: boolean;
   /** Global setting: auto-approve built-in hq2 coordination MCP tools for Antigravity (`agy`) sessions (default: true). */
   agyAutoApproveHq2Tools?: boolean;
   /** Paired external human actor IDs (e.g. `slack:user:U01234567`). */

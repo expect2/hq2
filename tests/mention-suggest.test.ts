@@ -1,0 +1,762 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { loadHq2Config } from "../src/daemon/config.js";
+import { Hq2Daemon } from "../src/daemon/index.js";
+import {
+  assertCleanForJev,
+  buildAliasedRoster,
+  buildHybridHistoryWindow,
+  buildRedactionContext,
+  compactMarkdownForHistory,
+  DEFAULT_JEV_ENDPOINT,
+  HYBRID_FULL_TURN_MAX_CHARS,
+  HYBRID_OLDER_TURN_MAX_CHARS,
+  HYBRID_ROOT_MAX_CHARS,
+  HYBRID_TOTAL_HISTORY_BUDGET,
+  JEV_MODEL,
+  redactTextForJev,
+  smartTrimOlderTurn,
+  suggestMentionWithJev,
+  type MentionFetchLike,
+} from "../src/daemon/mention-suggest.js";
+import type { TmuxController } from "../src/daemon/tmux.js";
+import {
+  bucketMentionConfidence,
+  readAnalyticsEvents,
+  recordAnalyticsEvent,
+  sanitizeAnalyticsEvent,
+} from "../src/shared/analytics.js";
+import { computeEligibleMentionRosterKey } from "../src/shared/mention-suggest.js";
+import type { AgentSession, BoardMessage, BoardThreadSummary, Team } from "../src/shared/protocol.js";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  delete process.env.TYPESAFE_API_KEY;
+  delete process.env.JEV_API_KEY;
+  delete process.env.HQ2_JEV_ENDPOINT;
+  for (const fn of cleanups.splice(0).reverse()) {
+    await fn();
+  }
+});
+
+function makeTempDir(prefix = "hq2-mention-suggest-"): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanups.push(() => {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  });
+  return dir;
+}
+
+function makeFakeTmux(): TmuxController {
+  return {
+    listSessions: async () => [],
+    hasSession: async () => false,
+    createSession: async () => {},
+    killSession: async () => {},
+    sendText: async () => {},
+    sendKey: async () => {},
+    capturePane: async () => "",
+    setWaitingBanner: async () => {},
+    setSessionOption: async () => {},
+    setSessionEnv: async () => {},
+    getPaneCurrentPath: async () => null,
+    switchClient: async () => {},
+  } as unknown as TmuxController;
+}
+
+const TEAM: Team = {
+  id: "t-payments",
+  name: "payments-core",
+  boardChannel: "hq/payments-core",
+  createdAt: "2026-12-01T00:00:00.000Z",
+};
+
+const OTHER_TEAM: Team = {
+  id: "t-infra",
+  name: "infra-ops",
+  boardChannel: "hq/infra-ops",
+  createdAt: "2026-12-01T00:00:00.000Z",
+};
+
+function makeSession(overrides: Partial<AgentSession> = {}): AgentSession {
+  return {
+    id: "s-lead",
+    name: "miles",
+    teamId: TEAM.id,
+    boardProfile: "hq2-payments-miles",
+    host: "local",
+    harness: "claude",
+    model: "claude-opus-4-6",
+    settings: {},
+    cwd: "/Users/alice/git/payments",
+    tmuxSession: "hq2-s-lead",
+    runtimeMode: "protocol",
+    desiredState: "running",
+    status: "completed",
+    attachedClients: 0,
+    queuedWakeups: [],
+    restartCountWindow: [],
+    createdAt: "2026-12-01T00:00:01.000Z",
+    lastActivityAt: "2026-12-10T10:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function makeJevResponse(choice: string, confidence: number): ReturnType<MentionFetchLike> {
+  return Promise.resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      model: JEV_MODEL,
+      answers: {
+        recipient: {
+          type: "choice",
+          choice,
+          confidence,
+          probabilities: { [choice]: confidence },
+        },
+      },
+    }),
+  });
+}
+
+describe("Mention suggestions config & daemon RPC", () => {
+  it("keeps mentionSuggestions strictly in global ~/.hq2/config.json (never repo .hq2/config.json)", () => {
+    const hq2Home = makeTempDir("hq2-ms-home-");
+    const repoRoot = makeTempDir("hq2-ms-repo-");
+    mkdirSync(join(repoRoot, ".hq2"), { recursive: true });
+    writeFileSync(
+      join(hq2Home, "config.json"),
+      JSON.stringify({ mentionSuggestions: { enabled: false, scope: "all_only" } }),
+    );
+    writeFileSync(
+      join(repoRoot, ".hq2", "config.json"),
+      JSON.stringify({ mentionSuggestions: { enabled: true, scope: "all_and_peers", threshold: 0.5 } }),
+    );
+
+    const loaded = loadHq2Config({ hq2Home, repoRoot });
+    expect(loaded.mentionSuggestions).toEqual({ enabled: false, scope: "all_only" });
+  });
+
+  it("exposes mentionSuggestions defaults & hasKey on DaemonSnapshot without leaking the API key and persists via config.update", async () => {
+    const hq2Home = makeTempDir("hq2-ms-daemon-");
+    process.env.TYPESAFE_API_KEY = "sk-typesafe-super-secret-value-12345";
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    cleanups.push(() => daemon.shutdown());
+
+    const snap0 = daemon.getSnapshot();
+    expect(snap0.mentionSuggestionsEnabled).toBe(false);
+    expect(snap0.mentionSuggestionsThreshold).toBe(0.9);
+    expect(snap0.mentionSuggestionsScope).toBe("all_and_peers");
+    expect(snap0.mentionSuggestionsHasKey).toBe(true);
+    expect(JSON.stringify(snap0)).not.toContain("sk-typesafe-super-secret-value-12345");
+
+    const snap1 = await daemon.updateConfig({
+      mentionSuggestions: { enabled: true, scope: "all_only", threshold: 0.94 },
+    });
+    expect(snap1.mentionSuggestionsEnabled).toBe(true);
+    expect(snap1.mentionSuggestionsScope).toBe("all_only");
+    expect(snap1.mentionSuggestionsThreshold).toBe(0.94);
+
+    const saved = JSON.parse(readFileSync(join(hq2Home, "config.json"), "utf8"));
+    expect(saved.mentionSuggestions).toEqual({
+      enabled: true,
+      scope: "all_only",
+      threshold: 0.94,
+    });
+  });
+
+  it("handles composer.suggestMention end-to-end on Hq2Daemon and excludes open decision threads", async () => {
+    const hq2Home = makeTempDir("hq2-ms-rpc-");
+    process.env.TYPESAFE_API_KEY = "sk-daemon-rpc-test-key";
+    let fetchCalls = 0;
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      mentionSuggestFetch: async () => {
+        fetchCalls += 1;
+        return makeJevResponse("Agent-B", 0.95);
+      },
+    });
+    cleanups.push(() => daemon.shutdown());
+
+    // Seed team + 2 active members via state
+    const internalState = (daemon as unknown as { state: { teams: Team[]; sessions: AgentSession[] } }).state;
+    internalState.teams.push(TEAM);
+    const s1 = makeSession({ id: "s-d1", name: "miles", boardProfile: "hq2-payments-miles" });
+    const s2 = makeSession({
+      id: "s-d2",
+      name: "trane",
+      boardProfile: "hq2-payments-trane",
+      createdAt: "2026-12-01T00:00:02.000Z",
+    });
+    internalState.sessions.push(s1, s2);
+    daemon.workspaceStore.setPointPerson(`team:${TEAM.id}`, s1.id);
+
+    // Disabled by default -> returns null without calling fetch
+    expect(
+      await daemon.suggestMention({
+        teamId: TEAM.id,
+        draft: "Please audit the checkout webhook retry logic",
+      }),
+    ).toBeNull();
+    expect(fetchCalls).toBe(0);
+
+    // Enable via updateConfig -> returns peer suggestion for Agent-B (trane)
+    await daemon.updateConfig({
+      mentionSuggestions: { enabled: true, scope: "all_and_peers", threshold: 0.9 },
+    });
+    const result = await daemon.suggestMention({
+      teamId: TEAM.id,
+      draft: "Please audit the checkout webhook retry logic",
+    });
+    expect(fetchCalls).toBe(1);
+    expect(result).toEqual(
+      expect.objectContaining({
+        kind: "peer",
+        targetName: "trane",
+        insertText: "@trane ",
+        confidence: 0.95,
+      }),
+    );
+
+    // Open decision thread -> suppressed without calling fetch
+    const decMsg = daemon.workspaceStore.appendLocalMessage(`team:${TEAM.id}`, {
+      channel: TEAM.boardChannel,
+      text: "Approve deploy?",
+      labels: { request: "decision" },
+      by: { profile: "hq2-payments-trane", name: "trane" },
+    });
+    const decResult = await daemon.suggestMention({
+      teamId: TEAM.id,
+      threadId: decMsg.id,
+      draft: "Yes go ahead and deploy it right now",
+    });
+    expect(decResult).toBeNull();
+    expect(fetchCalls).toBe(1);
+  });
+});
+
+describe("Hybrid History Window & Smart Trimming", () => {
+  it("compacts fenced code blocks >260 chars to [code] and markdown tables to [table]", () => {
+    const longCode = "```ts\n" + "const x = 1;\n".repeat(30) + "```";
+    const shortCode = "```ts\nconst ok = true;\n```";
+    const table = [
+      "| Service | Latency | Status |",
+      "| --- | --- | --- |",
+      "| auth | 12ms | ok |",
+      "| billing | 48ms | slow |",
+    ].join("\n");
+    const raw = `Intro line\n\n${longCode}\n\n${shortCode}\n\n${table}\n\nOutro line`;
+    const compacted = compactMarkdownForHistory(raw);
+    expect(compacted).toContain("[code]");
+    expect(compacted).toContain(shortCode);
+    expect(compacted).toContain("[table]");
+    expect(compacted).not.toContain("const x = 1;");
+    expect(compacted).not.toContain("| billing |");
+  });
+
+  it("smart-trims older turns to <=340 chars keeping head, routing lines, and tail", () => {
+    const longTurn = [
+      "Opening summary of the migration rollout plan with extra context words.",
+      "Filler line 1 ".repeat(15),
+      "Can @Agent-B review the checkout retry question before we assign approval?",
+      "Filler line 2 ".repeat(15),
+      "Final status line waiting for confirmation.",
+    ].join("\n");
+    const trimmed = smartTrimOlderTurn(longTurn);
+    expect(trimmed.length).toBeLessThanOrEqual(HYBRID_OLDER_TURN_MAX_CHARS);
+    expect(trimmed).toContain("Opening summary");
+    expect(trimmed).toContain("@Agent-B");
+    expect(trimmed).toContain("Final status line");
+  });
+
+  it("enforces root <=1200, last 12 full <=2200, up to 120 older smart-trimmed, strictly before now, and 42,000 total budget", () => {
+    const lead = makeSession({ id: "s1", name: "miles" });
+    const peer = makeSession({ id: "s2", name: "trane", boardProfile: "hq2-payments-trane" });
+    const seats = buildAliasedRoster([lead, peer], lead.id);
+    const ctx = buildRedactionContext({
+      activeSeats: seats,
+      currentTeam: TEAM,
+      allTeams: [TEAM],
+      allSessions: [lead, peer],
+    });
+
+    const baseMs = Date.parse("2026-12-10T12:00:00.000Z");
+    const nowMs = baseMs + 200 * 1000;
+    const messages: BoardMessage[] = [
+      {
+        id: "m0",
+        channel: TEAM.boardChannel,
+        text: `ROOT_MARKER ${"A".repeat(2000)}`,
+        createdAt: new Date(baseMs).toISOString(),
+        by: { name: "alice" },
+      },
+    ];
+
+    // Add 150 older/recent turns strictly before now
+    for (let i = 1; i <= 150; i += 1) {
+      messages.push({
+        id: `m${i}`,
+        channel: TEAM.boardChannel,
+        threadId: "m0",
+        text:
+          i <= 138
+            ? `OLD_TURN_${i} head\n${"x".repeat(400)}\nQuestion for @hq2/hq2-payments-trane review?\nTAIL_${i}`
+            : `RECENT_TURN_${i} ${"B".repeat(2500)}`,
+        createdAt: new Date(baseMs + i * 1000).toISOString(),
+        by: { profile: i % 2 === 0 ? "hq2-payments-trane" : "hq2-payments-miles" },
+      });
+    }
+    // Add a message at/after nowMs — must be strictly excluded
+    messages.push({
+      id: "m-future",
+      channel: TEAM.boardChannel,
+      threadId: "m0",
+      text: "FUTURE_MESSAGE_SHOULD_NOT_APPEAR",
+      createdAt: new Date(nowMs).toISOString(),
+      by: { name: "alice" },
+    });
+
+    const history = buildHybridHistoryWindow(messages, ctx, nowMs);
+    expect(history.length).toBeLessThanOrEqual(HYBRID_TOTAL_HISTORY_BUDGET);
+    expect(history).not.toContain("FUTURE_MESSAGE_SHOULD_NOT_APPEAR");
+
+    const lines = history.split("\n");
+    const rootLine = lines.find((l) => l.startsWith("[ROOT] "))!;
+    expect(rootLine).toBeDefined();
+    expect(rootLine.length).toBeLessThanOrEqual(HYBRID_ROOT_MAX_CHARS + 32);
+
+    // Last 12 turns (139..150) present in full (capped at 2200)
+    for (let i = 139; i <= 150; i += 1) {
+      const turnLine = lines.find((l) => l.startsWith(`[T${i}] `))!;
+      expect(turnLine).toBeDefined();
+      expect(turnLine.length).toBeLessThanOrEqual(HYBRID_FULL_TURN_MAX_CHARS + 32);
+    }
+    // Older turns capped at <=120 (turns 1..18 should be dropped since 138 - 120 = 18)
+    expect(history).not.toContain("[T1] ");
+    expect(history).not.toContain("[T18] ");
+    // Smart-trimmed older turns retain aliased @Agent-B routing lines
+    expect(history).toContain("@Agent-B");
+  });
+});
+
+describe("Dynamic Aliasing, Generic Redaction & Fail-Closed Guard", () => {
+  it("aliases active non-stopped members to Agent-A..Z and scrubs all sensitive patterns & live identifiers", () => {
+    const lead = makeSession({ id: "s1", name: "miles", boardProfile: "hq2-payments-miles" });
+    const peer = makeSession({
+      id: "s2",
+      name: "trane",
+      boardProfile: "hq2-payments-trane",
+      createdAt: "2026-12-01T00:00:02.000Z",
+    });
+    const stopped = makeSession({
+      id: "s3",
+      name: "monk",
+      boardProfile: "hq2-payments-monk",
+      desiredState: "stopped",
+      status: "stopped",
+    });
+
+    const seats = buildAliasedRoster([peer, lead, stopped], lead.id);
+    expect(seats.map((s) => [s.alias, s.session.name, s.isDefaultLead])).toEqual([
+      ["Agent-A", "miles", true],
+      ["Agent-B", "trane", false],
+    ]);
+
+    const ctx = buildRedactionContext({
+      activeSeats: seats,
+      currentTeam: TEAM,
+      allTeams: [TEAM, OTHER_TEAM],
+      allSessions: [lead, peer, stopped],
+      pairedHumanHandles: ["bob_ops"],
+      pairedHumanActorIds: ["slack:user:U9999"],
+      humanUsernames: ["alice_owner"],
+      apiKey: "ts-live-key-987654",
+    });
+
+    const dirty = [
+      "Team payments-core and infra-ops: ping @hq2/hq2-payments-trane and @hq2/unknown-bot and monk.",
+      "Paired human bob_ops (alice_owner, slack:user:U9999) emailed dev@example.com from 10.20.30.40.",
+      "Paths: /Users/alice/repo /home/bob/app ~/secrets/key /tmp/out.log /private/tmp/x.txt",
+      "Secrets: sk-abc123456789 ghp_1234567890abcdef xoxb-111-222 Bearer tok_xyz AKIAIOSFODNN7EXAMPLE vcp_99887766",
+      "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+      "Msg ID msg_01ABCXYZ using claude-opus-4-6, codex-mini, gemini-2.5, antigravity, agy, gpt-5, sonnet, haiku.",
+      "Leaked key: ts-live-key-987654",
+    ].join("\n");
+
+    const redacted = redactTextForJev(dirty, ctx);
+    expect(redacted).toContain("@Agent-B");
+    expect(assertCleanForJev(redacted, ctx)).toEqual({ clean: true });
+    for (const forbidden of [
+      "payments-core",
+      "infra-ops",
+      "miles",
+      "trane",
+      "monk",
+      "bob_ops",
+      "alice_owner",
+      "dev@example.com",
+      "10.20.30.40",
+      "/Users/",
+      "/home/",
+      "~/",
+      "/tmp/",
+      "/private/tmp/",
+      "sk-abc",
+      "ghp_",
+      "xoxb-",
+      "Bearer",
+      "AKIA",
+      "PRIVATE KEY",
+      "vcp_",
+      "@hq2/",
+      "msg_01ABCXYZ",
+      "claude",
+      "codex",
+      "gemini",
+      "antigravity",
+      "agy",
+      "gpt-5",
+      "opus",
+      "sonnet",
+      "haiku",
+      "ts-live-key-987654",
+    ]) {
+      expect(redacted.toLowerCase()).not.toContain(forbidden.toLowerCase());
+    }
+  });
+
+  it("assertCleanForJev fails closed if any sensitive pattern or live identifier leaks", () => {
+    const lead = makeSession({ id: "s1", name: "miles" });
+    const peer = makeSession({ id: "s2", name: "trane" });
+    const seats = buildAliasedRoster([lead, peer], lead.id);
+    const ctx = buildRedactionContext({
+      activeSeats: seats,
+      currentTeam: TEAM,
+      allTeams: [TEAM],
+      allSessions: [lead, peer],
+      pairedHumanHandles: ["carol"],
+      apiKey: "secret-key-xyz",
+    });
+
+    expect(assertCleanForJev("clean Agent-A text", ctx).clean).toBe(true);
+    expect(assertCleanForJev("path /Users/bob/foo", ctx).clean).toBe(false);
+    expect(assertCleanForJev("email a@b.co", ctx).clean).toBe(false);
+    expect(assertCleanForJev("ip 192.168.1.5", ctx).clean).toBe(false);
+    expect(assertCleanForJev("secret sk-1234567890", ctx).clean).toBe(false);
+    expect(assertCleanForJev("mention @hq2/foo", ctx).clean).toBe(false);
+    expect(assertCleanForJev("id msg_12345", ctx).clean).toBe(false);
+    expect(assertCleanForJev("model claude-sonnet-4", ctx).clean).toBe(false);
+    expect(assertCleanForJev("member trane leaked", ctx).clean).toBe(false);
+    expect(assertCleanForJev("team payments-core leaked", ctx).clean).toBe(false);
+    expect(assertCleanForJev("human carol leaked", ctx).clean).toBe(false);
+    expect(assertCleanForJev("raw secret-key-xyz", ctx).clean).toBe(false);
+  });
+});
+
+describe("suggestMentionWithJev Engine Filtering & Resilience", () => {
+  const lead = makeSession({ id: "s1", name: "miles", role: "driver" });
+  const peer = makeSession({
+    id: "s2",
+    name: "trane",
+    boardProfile: "hq2-payments-trane",
+    role: "reviewer",
+    activeBoardThreadId: "th-auth",
+    createdAt: "2026-12-01T00:00:02.000Z",
+  });
+  const helper = makeSession({
+    id: "w1",
+    name: "w-1",
+    kind: "work",
+    work: {
+      workId: "w123",
+      ownerSessionId: peer.id,
+      ownerName: peer.name,
+      title: "Fix Stripe webhook retries",
+      brief: "Audit retry backoff in payments-core",
+      worktreePath: "/Users/alice/.hq2/worktrees/w123",
+      branch: "hq2-work/w123",
+      baseRef: "main",
+      state: "running",
+      subagentsAllowed: true,
+      passSeq: 1,
+    },
+  });
+  const recentThreads: BoardThreadSummary[] = [
+    {
+      id: "th-auth",
+      channel: TEAM.boardChannel,
+      title: "Stripe webhook retry regression",
+      preview: "Investigating 502 backoff",
+      authorLabel: "hq2-payments-trane",
+      isHuman: false,
+      labels: {},
+      replyCount: 3,
+      createdAt: "2026-12-10T09:00:00.000Z",
+      updatedAt: "2026-12-10T09:30:00.000Z",
+    },
+  ];
+
+  it("maps Agent-B prediction back to real member, includes helpers & recent threads, and respects custom endpoint + JEV_API_KEY", async () => {
+    let seenUrl = "";
+    let seenAuth = "";
+    let seenBody = "";
+    const fetchMock: MentionFetchLike = async (url, init) => {
+      seenUrl = String(url);
+      seenAuth = String((init?.headers as Record<string, string>)?.Authorization ?? "");
+      seenBody = String(init?.body ?? "");
+      return makeJevResponse("Agent-B", 0.94);
+    };
+
+    const res = await suggestMentionWithJev({
+      config: { enabled: true, threshold: 0.9, scope: "all_and_peers" },
+      env: { JEV_API_KEY: "jev-test-key", HQ2_JEV_ENDPOINT: "https://stub.local/systemone" },
+      team: TEAM,
+      allTeams: [TEAM],
+      allSessions: [lead, peer, helper],
+      teamMembers: [lead, peer],
+      teamHelpers: [helper],
+      recentThreads,
+      pointPersonId: lead.id,
+      draft: "Can you check why the webhook retry backoff is still hitting 502s?",
+      fetchImpl: fetchMock,
+    });
+
+    expect(seenUrl).toBe("https://stub.local/systemone");
+    expect(seenAuth).toBe("Bearer jev-test-key");
+    expect(seenBody).toContain(JEV_MODEL);
+    expect(seenBody).toContain("Fix Stripe webhook retries");
+    expect(seenBody).toContain("Stripe webhook retry regression");
+    expect(seenBody).not.toContain("trane");
+    expect(seenBody).not.toContain("miles");
+    expect(seenBody).not.toContain("payments-core");
+
+    expect(res).toEqual(
+      expect.objectContaining({
+        kind: "peer",
+        targetName: "trane",
+        insertText: "@trane ",
+        confidence: 0.94,
+        eligibleRosterKey: computeEligibleMentionRosterKey([lead, peer], lead.id),
+      }),
+    );
+  });
+
+  it("returns @all result with memberCount and allows ALL in all_only scope while suppressing peers", async () => {
+    const fetchAll: MentionFetchLike = async (url) => {
+      expect(String(url)).toBe(DEFAULT_JEV_ENDPOINT);
+      return makeJevResponse("ALL", 0.96);
+    };
+    const resAll = await suggestMentionWithJev({
+      config: { enabled: true, threshold: 0.9, scope: "all_only" },
+      env: { TYPESAFE_API_KEY: "ts-key" },
+      team: TEAM,
+      allTeams: [TEAM],
+      allSessions: [lead, peer],
+      teamMembers: [lead, peer],
+      pointPersonId: lead.id,
+      draft: "Everyone please drop a quick status update before standup.",
+      fetchImpl: fetchAll,
+    });
+    expect(resAll).toEqual(
+      expect.objectContaining({
+        kind: "all",
+        targetName: "all",
+        insertText: "@all ",
+        memberCount: 2,
+        confidence: 0.96,
+      }),
+    );
+
+    const fetchPeer: MentionFetchLike = async () => makeJevResponse("Agent-B", 0.97);
+    const suppressed = await suggestMentionWithJev({
+      config: { enabled: true, threshold: 0.9, scope: "all_only" },
+      env: { TYPESAFE_API_KEY: "ts-key" },
+      team: TEAM,
+      allTeams: [TEAM],
+      allSessions: [lead, peer],
+      teamMembers: [lead, peer],
+      pointPersonId: lead.id,
+      draft: "Can you check the webhook retry backoff implementation?",
+      fetchImpl: fetchPeer,
+    });
+    expect(suppressed).toBeNull();
+  });
+
+  it("returns null for disabled, missing key, short draft, existing @mention, slash command, <2 members, low confidence, default lead, or stopped seat", async () => {
+    const fetchSpy = vi.fn(async () => makeJevResponse("Agent-B", 0.95));
+    const base = {
+      config: { enabled: true, threshold: 0.9, scope: "all_and_peers" as const },
+      env: { TYPESAFE_API_KEY: "ts-key" },
+      team: TEAM,
+      allTeams: [TEAM],
+      allSessions: [lead, peer],
+      teamMembers: [lead, peer],
+      pointPersonId: lead.id,
+      draft: "Can you verify the webhook retry implementation?",
+      fetchImpl: fetchSpy,
+    };
+
+    // Disabled
+    expect(await suggestMentionWithJev({ ...base, config: { enabled: false } })).toBeNull();
+    // Missing key
+    expect(await suggestMentionWithJev({ ...base, env: {} })).toBeNull();
+    // Short draft (<15 chars)
+    expect(await suggestMentionWithJev({ ...base, draft: "short msg" })).toBeNull();
+    // Already has @mention
+    expect(await suggestMentionWithJev({ ...base, draft: "@trane please check this webhook" })).toBeNull();
+    // Starts with /
+    expect(await suggestMentionWithJev({ ...base, draft: "/review the latest artifact please" })).toBeNull();
+    // <2 active members
+    expect(await suggestMentionWithJev({ ...base, teamMembers: [lead] })).toBeNull();
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Below threshold
+    expect(
+      await suggestMentionWithJev({ ...base, fetchImpl: async () => makeJevResponse("Agent-B", 0.89) }),
+    ).toBeNull();
+
+    // Predicted seat is already default lead (Agent-A)
+    expect(
+      await suggestMentionWithJev({ ...base, fetchImpl: async () => makeJevResponse("Agent-A", 0.98) }),
+    ).toBeNull();
+
+    // Predicted seat stops before response returns
+    expect(
+      await suggestMentionWithJev({
+        ...base,
+        getLiveTeamMembers: () => [lead, { ...peer, desiredState: "stopped", status: "stopped" }],
+        fetchImpl: async () => makeJevResponse("Agent-B", 0.96),
+      }),
+    ).toBeNull();
+  });
+
+  it("fails silently to null on timeout, HTTP error, or network error", async () => {
+    const base = {
+      config: { enabled: true, threshold: 0.9, scope: "all_and_peers" as const },
+      env: { TYPESAFE_API_KEY: "ts-key" },
+      team: TEAM,
+      allTeams: [TEAM],
+      allSessions: [lead, peer],
+      teamMembers: [lead, peer],
+      pointPersonId: lead.id,
+      draft: "Can you verify the webhook retry implementation?",
+    };
+
+    // HTTP 500
+    expect(
+      await suggestMentionWithJev({
+        ...base,
+        fetchImpl: async () => ({ ok: false, status: 500, json: async () => ({}) }),
+      }),
+    ).toBeNull();
+
+    // Network throw
+    expect(
+      await suggestMentionWithJev({
+        ...base,
+        fetchImpl: async () => {
+          throw new Error("ECONNRESET");
+        },
+      }),
+    ).toBeNull();
+
+    // AbortSignal timeout
+    let aborted = false;
+    expect(
+      await suggestMentionWithJev({
+        ...base,
+        timeoutMs: 25,
+        fetchImpl: (_url, init) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              aborted = true;
+              reject(new Error("AbortError"));
+            });
+          }),
+      }),
+    ).toBeNull();
+    expect(aborted).toBe(true);
+  });
+});
+
+describe("Privacy-Safe Mention Hint Local Analytics", () => {
+  it("records only targetKind, confidenceBucket, and latencyMs with zero message text or handles", () => {
+    const hq2Home = makeTempDir("hq2-ms-analytics-");
+    expect(bucketMentionConfidence(0.9)).toBe("0.90-0.94");
+    expect(bucketMentionConfidence(0.949)).toBe("0.90-0.94");
+    expect(bucketMentionConfidence(0.95)).toBe("0.95+");
+
+    const eventTypes = [
+      "mention_hint_shown",
+      "mention_hint_accepted",
+      "mention_hint_dismissed",
+      "mention_hint_ignored",
+      "mention_hint_overridden",
+    ] as const;
+
+    for (const type of eventTypes) {
+      const ev = recordAnalyticsEvent(
+        {
+          type,
+          src: "tui",
+          ui: "redesign",
+          targetKind: type === "mention_hint_accepted" ? "all" : "peer",
+          confidenceBucket: type === "mention_hint_accepted" ? "0.95+" : "0.90-0.94",
+          latencyMs: 245,
+          // Attempt to smuggle extra fields — must be stripped
+          teamId: "t-secret-team",
+          threadId: "th-secret-thread",
+          ...({ draft: "secret draft text", handle: "@trane" } as Record<string, unknown>),
+        },
+        { hq2Home, configEnabled: true },
+      );
+      expect(ev).not.toBeNull();
+    }
+
+    const stored = readAnalyticsEvents(hq2Home);
+    expect(stored).toHaveLength(5);
+    const raw = JSON.stringify(stored);
+    expect(raw).not.toContain("secret draft text");
+    expect(raw).not.toContain("@trane");
+    expect(raw).not.toContain("anonTeamId");
+    expect(raw).not.toContain("anonThreadId");
+    expect(stored[0]).toMatchObject({
+      type: "mention_hint_shown",
+      targetKind: "peer",
+      confidenceBucket: "0.90-0.94",
+      latencyMs: 245,
+    });
+    expect(stored[1]).toMatchObject({
+      type: "mention_hint_accepted",
+      targetKind: "all",
+      confidenceBucket: "0.95+",
+      latencyMs: 245,
+    });
+
+    // Reject invalid targetKind or confidenceBucket
+    expect(
+      sanitizeAnalyticsEvent(
+        { type: "mention_hint_shown", src: "tui", targetKind: "trane", confidenceBucket: "0.95+", latencyMs: 10 },
+        hq2Home,
+      ),
+    ).toBeNull();
+  });
+});

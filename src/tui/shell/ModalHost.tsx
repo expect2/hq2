@@ -291,6 +291,9 @@ export function ModalHost(props: ModalHostProps) {
           analyticsEnabled={snapshot.analyticsEnabled}
           analyticsEnvPinned={snapshot.analyticsEnvPinned}
           agyAutoApproveHq2Tools={snapshot.agyAutoApproveHq2Tools}
+          mentionSuggestionsEnabled={snapshot.mentionSuggestionsEnabled}
+          mentionSuggestionsScope={snapshot.mentionSuggestionsScope}
+          mentionSuggestionsHasKey={snapshot.mentionSuggestionsHasKey}
           pointPersonRanking={snapshot.workspace?.pointPersonRanking}
           pointPersonByConversation={snapshot.workspace?.pointPersonByConversation}
           groups={snapshot.workspace?.groups}

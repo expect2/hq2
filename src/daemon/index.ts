@@ -74,6 +74,9 @@ import type {
   HeldRoleMessage,
   InterruptedTurnRecord,
   LocalSlackAssignmentSummary,
+  MentionSuggestionResult,
+  MentionSuggestionsConfig,
+  MentionSuggestionsScope,
   PendingInteractionSnapshotItem,
   PendingRemoteRoleHandoff,
   PluginApprovalConfig,
@@ -105,6 +108,7 @@ import type {
   RestartAgentsForPromptResult,
   SpawnWorkParams,
   SpawnWorkResult,
+  SuggestMentionParams,
   SystemPromptSection,
   Team,
   TeamAddMemberParams,
@@ -294,6 +298,11 @@ import {
   inferSessionStateFromPane,
 } from "./hooks-receiver.js";
 import { discoverAllExternalSessions, resolveImportCollisionPolicy } from "./importer.js";
+import {
+  DEFAULT_MENTION_SUGGESTIONS_SCOPE,
+  DEFAULT_MENTION_SUGGESTIONS_THRESHOLD,
+} from "../shared/mention-suggest.js";
+import { suggestMentionWithJev, type MentionFetchLike } from "./mention-suggest.js";
 import { PluginHost } from "./plugins/plugin-host.js";
 import {
   generateNtfyTopic,
@@ -386,6 +395,7 @@ export interface Hq2DaemonOptions {
   execGh?: ExecGhFn;
   openBrowser?: (url: string) => boolean;
   notifyFetch?: NotifyFetchFn;
+  mentionSuggestFetch?: MentionFetchLike;
   macosNotify?: MacosNotifyFn;
   /** Optional injected Living Pages authority store (defaults to `<hq2Home>/pages`). */
   pageStore?: PageAuthorityStore;
@@ -547,6 +557,7 @@ export class Hq2Daemon {
   private readonly spawnRemoteTransport?: RemoteHostConnectionOptions["spawnTransport"];
   private readonly execGh?: ExecGhFn;
   private readonly openBrowser?: (url: string) => boolean;
+  private readonly mentionSuggestFetch?: MentionFetchLike;
 
   private state: Hq2DaemonState;
   private config: Hq2Config;
@@ -717,6 +728,7 @@ export class Hq2Daemon {
     this.spawnRemoteTransport = options?.spawnRemoteTransport;
     this.execGh = options?.execGh;
     this.openBrowser = options?.openBrowser;
+    this.mentionSuggestFetch = options?.mentionSuggestFetch;
 
     const previewSocket = process.env.HQ2_TMUX_SOCKET?.trim();
     const previewCliForTmux = this.previewMode
@@ -3390,6 +3402,23 @@ export class Hq2Daemon {
         };
       })(),
       agyAutoApproveHq2Tools: this.config.agyAutoApproveHq2Tools !== false,
+      ...(() => {
+        const ms = this.config.mentionSuggestions;
+        const thresholdRaw = ms?.threshold;
+        const threshold =
+          typeof thresholdRaw === "number" && Number.isFinite(thresholdRaw)
+            ? Math.max(0, Math.min(1, thresholdRaw))
+            : DEFAULT_MENTION_SUGGESTIONS_THRESHOLD;
+        const scope: MentionSuggestionsScope =
+          ms?.scope === "all_only" ? "all_only" : DEFAULT_MENTION_SUGGESTIONS_SCOPE;
+        const hasKey = Boolean((process.env.TYPESAFE_API_KEY || process.env.JEV_API_KEY || "").trim());
+        return {
+          mentionSuggestionsEnabled: Boolean(ms?.enabled),
+          mentionSuggestionsThreshold: threshold,
+          mentionSuggestionsScope: scope,
+          mentionSuggestionsHasKey: hasKey,
+        };
+      })(),
       ...(this.config.pairedHumanActorIds?.length
         ? { pairedHumanActorIds: [...this.config.pairedHumanActorIds] }
         : {}),
@@ -8164,6 +8193,34 @@ export class Hq2Daemon {
           ...(existingGlobal.analytics ?? {}),
           ...params.analytics,
         };
+      }
+    }
+
+    if (params.mentionSuggestions !== undefined) {
+      if (params.mentionSuggestions === null) {
+        delete nextConfig.mentionSuggestions;
+      } else {
+        const merged: MentionSuggestionsConfig = {
+          ...(existingGlobal.mentionSuggestions ?? {}),
+        };
+        if (params.mentionSuggestions.enabled !== undefined) {
+          merged.enabled = Boolean(params.mentionSuggestions.enabled);
+        }
+        if (params.mentionSuggestions.threshold !== undefined) {
+          const raw = Number(params.mentionSuggestions.threshold);
+          if (Number.isFinite(raw)) {
+            merged.threshold = Math.max(0, Math.min(1, raw));
+          }
+        }
+        if (params.mentionSuggestions.scope !== undefined) {
+          if (
+            params.mentionSuggestions.scope === "all_and_peers" ||
+            params.mentionSuggestions.scope === "all_only"
+          ) {
+            merged.scope = params.mentionSuggestions.scope;
+          }
+        }
+        nextConfig.mentionSuggestions = merged;
       }
     }
 
@@ -18147,6 +18204,88 @@ export class Hq2Daemon {
     return true;
   }
 
+  async suggestMention(params: SuggestMentionParams): Promise<MentionSuggestionResult | null> {
+    try {
+      if (!this.config.mentionSuggestions?.enabled) return null;
+      const teamId = params.teamId?.trim();
+      if (!teamId) return null;
+
+      const allTeams = this.getMergedTeams();
+      const team = allTeams.find((t) => t.id === teamId);
+      if (!team) return null;
+
+      const convId = params.conversationId?.trim() || teamConversationId(team.id);
+      const getTeamMembers = () =>
+        this.getMergedSessions().filter(
+          (s) => s.teamId === team.id && s.kind !== "assistant" && s.kind !== "work",
+        );
+
+      const allSessions = this.getMergedSessions();
+      const teamMembers = getTeamMembers();
+      const teamHelpers = allSessions.filter((s) => s.kind === "work" && s.teamId === team.id);
+      const pointPersonId = this.resolvePointPersonForConversation(convId).effective?.id;
+
+      let threadMessages: BoardMessage[] = [];
+      const tid = params.threadId?.trim();
+      if (tid) {
+        const ws = this.workspaceStore.getState();
+        const isSettled = ws.settledDecisionIds.includes(tid);
+        if (!isSettled && ws.decisionThreadAuthors?.[tid]) {
+          return null;
+        }
+        try {
+          const thread = await this.readBoardThread(tid, { tail: 140 });
+          if (thread) {
+            const rootReq = thread.root.labels?.request ?? thread.root.labels?.kind;
+            if (
+              !isSettled &&
+              (rootReq === "decision" ||
+                rootReq === "question" ||
+                normalizeChannel(thread.root.channel) === "decisions")
+            ) {
+              return null;
+            }
+            threadMessages = [thread.root, ...thread.replies];
+          }
+        } catch {
+          // Best-effort history fetch; continue with empty history if unavailable
+        }
+      }
+
+      let recentThreads: BoardThreadSummary[] = [];
+      try {
+        recentThreads = await this.listBoardThreads(team.boardChannel || convId, { limit: 25 });
+      } catch {
+        // Best-effort channel thread summaries
+      }
+
+      const humanUsernames: string[] = [];
+      if (this.cachedBoardAuth?.vercelUser) humanUsernames.push(this.cachedBoardAuth.vercelUser);
+      if (this.cachedBoardAuth?.vercelUserId) humanUsernames.push(this.cachedBoardAuth.vercelUserId);
+
+      return await suggestMentionWithJev({
+        config: this.config.mentionSuggestions,
+        team,
+        allTeams,
+        allSessions,
+        teamMembers,
+        getLiveTeamMembers: getTeamMembers,
+        teamHelpers,
+        recentThreads,
+        threadMessages,
+        pointPersonId,
+        getLivePointPersonId: () => this.resolvePointPersonForConversation(convId).effective?.id,
+        pairedHumanHandles: this.config.pairedHumanHandles,
+        pairedHumanActorIds: this.config.pairedHumanActorIds,
+        humanUsernames,
+        draft: params.draft ?? "",
+        fetchImpl: this.mentionSuggestFetch,
+      });
+    } catch {
+      return null;
+    }
+  }
+
   readBoardThread(
     threadId: string,
     options?: { tail?: number; after?: string; authoritative?: boolean; fresh?: boolean },
@@ -22209,6 +22348,13 @@ export class Hq2Daemon {
         }
         return this.updateConfig(params as UpdateHq2ConfigParams);
       }
+      case "composer.suggestMention":
+        return this.suggestMention({
+          teamId: typeof p.teamId === "string" ? p.teamId : "",
+          conversationId: typeof p.conversationId === "string" ? p.conversationId : undefined,
+          threadId: typeof p.threadId === "string" ? p.threadId : undefined,
+          draft: typeof p.draft === "string" ? p.draft : "",
+        });
       case "config.setPairedHumans":
         return this.setPairedHumans((params ?? {}) as SetPairedHumansParams);
       case "config.setSlackSyncedChannels":

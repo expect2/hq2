@@ -8,6 +8,7 @@ import type {
   BoardThread,
   BoardThreadSummary,
   DaemonSnapshot,
+  MentionSuggestionResult,
   PendingInteraction,
   PendingWorkCleanupRequest,
   PendingNotificationAuthRequest,
@@ -35,11 +36,19 @@ import {
 } from "../../shared/workspace.js";
 import { normalizeChannel } from "../../daemon/board-router.js";
 import {
+  bucketMentionConfidence,
   categorizeToastMessage,
   isAnalyticsEnabled,
   recordAnalyticsEvent,
   type AnalyticsEventInput,
+  type AnalyticsMentionHintEventType,
 } from "../../shared/analytics.js";
+import {
+  computeEligibleMentionRosterKey,
+  draftHasExplicitMention,
+  isEligibleMentionMember,
+  isMentionSuggestDraftEligible,
+} from "../../shared/mention-suggest.js";
 import { OPTIMISTIC_ID_PREFIX } from "../BoardView.js";
 import {
   activityLogEventToAnalytics,
@@ -304,6 +313,50 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
 
 const EMPTY_TYPING_NAMES: readonly string[] = [];
 const ASSISTANT_TYPING_NAMES: readonly string[] = ["hq2"];
+const MENTION_SUGGEST_DEBOUNCE_MS = 400;
+
+interface ActiveMentionHint extends MentionSuggestionResult {
+  draftKey: string;
+  draftRev: number;
+  requestSeq: number;
+}
+
+interface LastShownMentionHint {
+  draftKey: string;
+  targetKind: "all" | "peer";
+  confidence: number;
+  latencyMs: number;
+  outcomeRecorded: boolean;
+}
+
+interface MentionSlotState {
+  draftKey: string;
+  draftRev: number;
+  requestSeq: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  dismissedRev: number | null;
+  visibleHint: ActiveMentionHint | null;
+  lastShown: LastShownMentionHint | null;
+}
+
+interface MentionSuggestContext {
+  teamId: string;
+  conversationId: string;
+  threadId?: string;
+  eligibleRosterKey: string;
+}
+
+function createEmptyMentionSlot(): MentionSlotState {
+  return {
+    draftKey: "",
+    draftRev: 0,
+    requestSeq: 0,
+    timer: null,
+    dismissedRev: null,
+    visibleHint: null,
+    lastShown: null,
+  };
+}
 export interface PendingSessionSend {
   id: string;
   sessionId: string;
@@ -2748,24 +2801,25 @@ export function WorkspaceApp({
     [target, snapshot, workspace, answeringRequest],
   );
 
+  const activeThreadDecisionAuthorProfile = useMemo(() => {
+    if (sidePanel?.kind !== "thread") return undefined;
+    const tid = sidePanel.threadId;
+    const summ = threads.find((th) => th.id === tid);
+    const root =
+      threadCache[tid]?.root ??
+      (summ
+        ? {
+            channel: summ.channel,
+            labels: summ.labels,
+            by: summ.isHuman ? undefined : { profile: summ.authorLabel.replace(/^@?(?:hq2\/)?/, "") },
+          }
+        : undefined);
+    return threadDecisionAuthorProfile(tid, root, workspace);
+  }, [sidePanel, threads, threadCache, workspace]);
+
   const resolveThreadAudience = useCallback(
     (draftText: string) => {
       // A thread that asks the human for a decision: the daemon delivers the unmentioned reply to the asker.
-      let decisionAuthorProfile: string | undefined;
-      if (sidePanel?.kind === "thread") {
-        const tid = sidePanel.threadId;
-        const summ = threads.find((th) => th.id === tid);
-        const root =
-          threadCache[tid]?.root ??
-          (summ
-            ? {
-                channel: summ.channel,
-                labels: summ.labels,
-                by: summ.isHuman ? undefined : { profile: summ.authorLabel.replace(/^@?(?:hq2\/)?/, "") },
-              }
-            : undefined);
-        decisionAuthorProfile = threadDecisionAuthorProfile(tid, root, workspace);
-      }
       const base = resolveComposerAudience({
         target,
         draft: draftText,
@@ -2773,7 +2827,7 @@ export function WorkspaceApp({
         activeThreadId: sidePanel?.kind === "thread" ? sidePanel.threadId : undefined,
         snapshot,
         workspace,
-        decisionAuthorProfile,
+        decisionAuthorProfile: activeThreadDecisionAuthorProfile,
       });
       if (sidePanel?.kind !== "thread") return base;
       const pendingSettle = unsettledDecisionRetries[sidePanel.threadId];
@@ -2788,7 +2842,7 @@ export function WorkspaceApp({
       // The thread's title is in the header of the view, so the label only says what sending does and who answers.
       return base;
     },
-    [target, snapshot, workspace, sidePanel, unsettledDecisionRetries, threadCache, threads, localMessagesByConv, activeConvId],
+    [target, snapshot, workspace, sidePanel, unsettledDecisionRetries, activeThreadDecisionAuthorProfile],
   );
 
   // Inline `@` mention & `/` slash-command completions (run locally inside PromptBox)
@@ -2838,6 +2892,401 @@ export function WorkspaceApp({
     const key = isPanel ? activeThreadDraftKeyRef.current : activeMainDraftKeyRef.current;
     return key ? (draftsRef.current[key] ?? "") : "";
   }, []);
+
+  // ── Keyboard-only Jev mention recommendations (team composers only; zero extra rows) ────────
+  const teamEligibleMembersCount = useMemo(
+    () => (activeTeam ? activeMembers.filter(isEligibleMentionMember).length : 0),
+    [activeTeam, activeMembers],
+  );
+  const teamEligibleRosterKey = useMemo(
+    () =>
+      activeTeam ? computeEligibleMentionRosterKey(activeMembers, activePointPerson?.id) : "",
+    [activeTeam, activeMembers, activePointPerson?.id],
+  );
+  const mentionSuggestFeatureEnabled = Boolean(
+    snapshot.mentionSuggestionsEnabled &&
+      snapshot.mentionSuggestionsHasKey !== false &&
+      backend.suggestMention,
+  );
+  const mainMentionContext = useMemo<MentionSuggestContext | null>(() => {
+    if (
+      !mentionSuggestFeatureEnabled ||
+      target.kind !== "team" ||
+      !activeTeam ||
+      answeringRequest ||
+      teamEligibleMembersCount < 2
+    ) {
+      return null;
+    }
+    return {
+      teamId: activeTeam.id,
+      conversationId: activeConvId,
+      eligibleRosterKey: teamEligibleRosterKey,
+    };
+  }, [
+    mentionSuggestFeatureEnabled,
+    target.kind,
+    activeTeam,
+    answeringRequest,
+    teamEligibleMembersCount,
+    activeConvId,
+    teamEligibleRosterKey,
+  ]);
+  const panelMentionContext = useMemo<MentionSuggestContext | null>(() => {
+    if (
+      !mentionSuggestFeatureEnabled ||
+      sidePanel?.kind !== "thread" ||
+      target.kind !== "team" ||
+      !activeTeam ||
+      isHelperWithThread ||
+      activeThreadDecisionAuthorProfile ||
+      teamEligibleMembersCount < 2
+    ) {
+      return null;
+    }
+    return {
+      teamId: activeTeam.id,
+      conversationId: activeConvId,
+      threadId: sidePanel.threadId,
+      eligibleRosterKey: teamEligibleRosterKey,
+    };
+  }, [
+    mentionSuggestFeatureEnabled,
+    sidePanel,
+    target.kind,
+    activeTeam,
+    isHelperWithThread,
+    activeThreadDecisionAuthorProfile,
+    teamEligibleMembersCount,
+    activeConvId,
+    teamEligibleRosterKey,
+  ]);
+
+  const mentionCtxRef = useRef<{
+    main: MentionSuggestContext | null;
+    panel: MentionSuggestContext | null;
+  }>({ main: mainMentionContext, panel: panelMentionContext });
+  mentionCtxRef.current = { main: mainMentionContext, panel: panelMentionContext };
+
+  const computeCompletionsRef = useRef(computeCompletions);
+  computeCompletionsRef.current = computeCompletions;
+
+  const [mentionHints, setMentionHints] = useState<{
+    main: ActiveMentionHint | null;
+    panel: ActiveMentionHint | null;
+  }>({ main: null, panel: null });
+
+  const mentionSlotsRef = useRef<{ main: MentionSlotState; panel: MentionSlotState }>({
+    main: createEmptyMentionSlot(),
+    panel: createEmptyMentionSlot(),
+  });
+
+  const recordMentionTelemetry = useCallback(
+    (
+      type: AnalyticsMentionHintEventType,
+      meta: { targetKind: "all" | "peer"; confidence: number; latencyMs: number },
+    ) => {
+      trackAnalytics({
+        type,
+        targetKind: meta.targetKind,
+        confidenceBucket: bucketMentionConfidence(meta.confidence),
+        latencyMs: meta.latencyMs,
+      });
+    },
+    [trackAnalytics],
+  );
+
+  const setSlotVisibleHint = useCallback(
+    (slotName: "main" | "panel", next: ActiveMentionHint | null) => {
+      const slot = mentionSlotsRef.current[slotName];
+      const prev = slot.visibleHint;
+      slot.visibleHint = next;
+      if (prev === null && next === null) return;
+      setMentionHints((cur) => {
+        if (cur[slotName] === next) return cur;
+        return { ...cur, [slotName]: next };
+      });
+    },
+    [],
+  );
+
+  const invalidateMentionSlot = useCallback(
+    (slotName: "main" | "panel", opts?: { resetDraftTracking?: boolean; nextDraftKey?: string }) => {
+      const slot = mentionSlotsRef.current[slotName];
+      if (slot.timer !== null) {
+        clearTimeout(slot.timer);
+        slot.timer = null;
+      }
+      slot.requestSeq += 1;
+      setSlotVisibleHint(slotName, null);
+      if (opts?.resetDraftTracking) {
+        slot.draftKey = opts.nextDraftKey ?? "";
+        slot.draftRev = 0;
+        slot.dismissedRev = null;
+        slot.lastShown = null;
+      }
+    },
+    [setSlotVisibleHint],
+  );
+
+  // Drop stale timers/hints on destination switch, roster change, decision reply, or setting change
+  useEffect(() => {
+    const slot = mentionSlotsRef.current.main;
+    const keyChanged = slot.draftKey !== mainDraftKey;
+    if (keyChanged) {
+      invalidateMentionSlot("main", { resetDraftTracking: true, nextDraftKey: mainDraftKey });
+      return;
+    }
+    const curHint = slot.visibleHint;
+    if (
+      !mainMentionContext ||
+      (curHint && curHint.eligibleRosterKey !== mainMentionContext.eligibleRosterKey)
+    ) {
+      invalidateMentionSlot("main");
+    } else if (slot.timer !== null) {
+      // Roster changed while debounce or request was active — drop stale pending work
+      invalidateMentionSlot("main");
+    }
+  }, [mainDraftKey, mainMentionContext, teamEligibleRosterKey, invalidateMentionSlot]);
+
+  useEffect(() => {
+    const slot = mentionSlotsRef.current.panel;
+    const keyChanged = slot.draftKey !== threadDraftKey;
+    if (keyChanged) {
+      invalidateMentionSlot("panel", { resetDraftTracking: true, nextDraftKey: threadDraftKey });
+      return;
+    }
+    const curHint = slot.visibleHint;
+    if (
+      !panelMentionContext ||
+      (curHint && curHint.eligibleRosterKey !== panelMentionContext.eligibleRosterKey)
+    ) {
+      invalidateMentionSlot("panel");
+    } else if (slot.timer !== null) {
+      invalidateMentionSlot("panel");
+    }
+  }, [threadDraftKey, panelMentionContext, teamEligibleRosterKey, invalidateMentionSlot]);
+
+  useEffect(
+    () => () => {
+      for (const slotName of ["main", "panel"] as const) {
+        const t = mentionSlotsRef.current[slotName].timer;
+        if (t !== null) {
+          clearTimeout(t);
+          mentionSlotsRef.current[slotName].timer = null;
+        }
+      }
+    },
+    [],
+  );
+
+  const scheduleMentionSuggestForSlot = useCallback(
+    (slotName: "main" | "panel", draftKey: string, nextText: string) => {
+      const slot = mentionSlotsRef.current[slotName];
+      if (slot.draftKey !== draftKey) {
+        slot.draftKey = draftKey;
+        slot.draftRev = 0;
+        slot.dismissedRev = null;
+        slot.lastShown = null;
+      }
+      slot.draftRev += 1;
+      if (slot.timer !== null) {
+        clearTimeout(slot.timer);
+        slot.timer = null;
+      }
+      slot.requestSeq += 1;
+      // Typing any edit (including `@`) hides any currently displayed hint immediately.
+      setSlotVisibleHint(slotName, null);
+
+      const ctx = mentionCtxRef.current[slotName];
+      if (!ctx || !backend.suggestMention) return;
+      if (inFlightSendKeysRef.current.has(draftKey)) return;
+      if (!isMentionSuggestDraftEligible(nextText)) return;
+      if (computeCompletionsRef.current(nextText).length > 0) return;
+
+      const capturedDraftKey = draftKey;
+      const capturedDraftRev = slot.draftRev;
+      const capturedReqSeq = slot.requestSeq;
+      const capturedRosterKey = ctx.eligibleRosterKey;
+      const capturedText = nextText;
+
+      slot.timer = setTimeout(() => {
+        slot.timer = null;
+        const liveCtx = mentionCtxRef.current[slotName];
+        const prompt = slotName === "panel" ? panelPromptRef.current : mainPromptRef.current;
+        if (
+          !liveCtx ||
+          !backend.suggestMention ||
+          slot.draftKey !== capturedDraftKey ||
+          slot.draftRev !== capturedDraftRev ||
+          slot.requestSeq !== capturedReqSeq ||
+          slot.dismissedRev === capturedDraftRev ||
+          liveCtx.eligibleRosterKey !== capturedRosterKey ||
+          inFlightSendKeysRef.current.has(capturedDraftKey) ||
+          prompt?.hasCompletions()
+        ) {
+          return;
+        }
+        const liveText = prompt ? prompt.getText() : (draftsRef.current[capturedDraftKey] ?? "");
+        if (liveText !== capturedText || !isMentionSuggestDraftEligible(liveText)) {
+          return;
+        }
+
+        void backend
+          .suggestMention({
+            teamId: liveCtx.teamId,
+            conversationId: liveCtx.conversationId,
+            ...(liveCtx.threadId ? { threadId: liveCtx.threadId } : {}),
+            draft: capturedText,
+          })
+          .then((res) => {
+            if (!res) return;
+            const afterCtx = mentionCtxRef.current[slotName];
+            const afterPrompt = slotName === "panel" ? panelPromptRef.current : mainPromptRef.current;
+            const afterText = afterPrompt
+              ? afterPrompt.getText()
+              : (draftsRef.current[capturedDraftKey] ?? "");
+            if (
+              !afterCtx ||
+              slot.draftKey !== capturedDraftKey ||
+              slot.draftRev !== capturedDraftRev ||
+              slot.requestSeq !== capturedReqSeq ||
+              slot.dismissedRev === capturedDraftRev ||
+              afterCtx.eligibleRosterKey !== capturedRosterKey ||
+              res.eligibleRosterKey !== capturedRosterKey ||
+              inFlightSendKeysRef.current.has(capturedDraftKey) ||
+              afterPrompt?.hasCompletions() ||
+              afterText !== capturedText ||
+              !isMentionSuggestDraftEligible(afterText)
+            ) {
+              return;
+            }
+            const nextHint: ActiveMentionHint = {
+              ...res,
+              draftKey: capturedDraftKey,
+              draftRev: capturedDraftRev,
+              requestSeq: capturedReqSeq,
+            };
+            slot.lastShown = {
+              draftKey: capturedDraftKey,
+              targetKind: res.kind,
+              confidence: res.confidence,
+              latencyMs: res.latencyMs,
+              outcomeRecorded: false,
+            };
+            setSlotVisibleHint(slotName, nextHint);
+            recordMentionTelemetry("mention_hint_shown", {
+              targetKind: res.kind,
+              confidence: res.confidence,
+              latencyMs: res.latencyMs,
+            });
+          })
+          .catch(() => {
+            // Silent fail-closed on suggestion errors
+          });
+      }, MENTION_SUGGEST_DEBOUNCE_MS);
+    },
+    [backend, recordMentionTelemetry, setSlotVisibleHint],
+  );
+
+  const handleMainUserDraftEdit = useCallback(
+    (draftKey: string, nextText: string) => {
+      handleUserDraftEdit(draftKey, nextText);
+      scheduleMentionSuggestForSlot("main", draftKey, nextText);
+    },
+    [handleUserDraftEdit, scheduleMentionSuggestForSlot],
+  );
+
+  const handlePanelUserDraftEdit = useCallback(
+    (draftKey: string, nextText: string) => {
+      handleUserDraftEdit(draftKey, nextText);
+      scheduleMentionSuggestForSlot("panel", draftKey, nextText);
+    },
+    [handleUserDraftEdit, scheduleMentionSuggestForSlot],
+  );
+
+  const acceptMentionHint = useCallback(
+    (slotName: "main" | "panel"): boolean => {
+      const slot = mentionSlotsRef.current[slotName];
+      const hint = slot.visibleHint;
+      const liveCtx = mentionCtxRef.current[slotName];
+      const prompt = slotName === "panel" ? panelPromptRef.current : mainPromptRef.current;
+      if (
+        !hint ||
+        !liveCtx ||
+        !prompt ||
+        slot.draftKey !== hint.draftKey ||
+        slot.draftRev !== hint.draftRev ||
+        hint.eligibleRosterKey !== liveCtx.eligibleRosterKey ||
+        inFlightSendKeysRef.current.has(hint.draftKey)
+      ) {
+        return false;
+      }
+      if (slot.timer !== null) {
+        clearTimeout(slot.timer);
+        slot.timer = null;
+      }
+      slot.requestSeq += 1;
+      slot.draftRev += 1;
+      setSlotVisibleHint(slotName, null);
+      prompt.prependPrefix(hint.insertText);
+      if (slot.lastShown && slot.lastShown.draftKey === hint.draftKey && !slot.lastShown.outcomeRecorded) {
+        slot.lastShown.outcomeRecorded = true;
+      }
+      recordMentionTelemetry("mention_hint_accepted", {
+        targetKind: hint.kind,
+        confidence: hint.confidence,
+        latencyMs: hint.latencyMs,
+      });
+      return true;
+    },
+    [recordMentionTelemetry, setSlotVisibleHint],
+  );
+
+  const dismissMentionHint = useCallback(
+    (slotName: "main" | "panel"): boolean => {
+      const slot = mentionSlotsRef.current[slotName];
+      const hint = slot.visibleHint;
+      if (!hint) return false;
+      if (slot.timer !== null) {
+        clearTimeout(slot.timer);
+        slot.timer = null;
+      }
+      slot.requestSeq += 1;
+      slot.dismissedRev = slot.draftRev;
+      setSlotVisibleHint(slotName, null);
+      if (slot.lastShown && slot.lastShown.draftKey === hint.draftKey && !slot.lastShown.outcomeRecorded) {
+        slot.lastShown.outcomeRecorded = true;
+      }
+      recordMentionTelemetry("mention_hint_dismissed", {
+        targetKind: hint.kind,
+        confidence: hint.confidence,
+        latencyMs: hint.latencyMs,
+      });
+      return true;
+    },
+    [recordMentionTelemetry, setSlotVisibleHint],
+  );
+
+  const settleMentionOnSubmit = useCallback(
+    (slotName: "main" | "panel", submittedKey: string, submittedText: string) => {
+      const slot = mentionSlotsRef.current[slotName];
+      const shown = slot.lastShown;
+      if (shown && shown.draftKey === submittedKey && !shown.outcomeRecorded) {
+        shown.outcomeRecorded = true;
+        const eventType: AnalyticsMentionHintEventType = draftHasExplicitMention(submittedText)
+          ? "mention_hint_overridden"
+          : "mention_hint_ignored";
+        recordMentionTelemetry(eventType, {
+          targetKind: shown.targetKind,
+          confidence: shown.confidence,
+          latencyMs: shown.latencyMs,
+        });
+      }
+      invalidateMentionSlot(slotName, { resetDraftTracking: true, nextDraftKey: submittedKey });
+    },
+    [invalidateMentionSlot, recordMentionTelemetry],
+  );
 
   // Actions: open focused view for artifact, open tmux Panes, Take control
   const handleOpenArtifactBrowser = useCallback(
@@ -3523,6 +3972,7 @@ export function WorkspaceApp({
       }
 
       if (hasAmbiguousRecipient(text, false)) return;
+      settleMentionOnSubmit("main", submittedKey, text);
 
       // Capture destination & clear draft synchronously BEFORE the first await
       const answeringTarget = answeringRequest;
@@ -4033,6 +4483,7 @@ export function WorkspaceApp({
       snapshot.assistant?.session?.id,
       transcripts,
       setPendingSessionSends,
+      settleMentionOnSubmit,
     ],
   );
 
@@ -4089,6 +4540,9 @@ export function WorkspaceApp({
       const settleRetry = !text ? unsettledDecisionRetries[tid] ?? null : null;
       if ((!text && !settleRetry) || inFlightSendKeysRef.current.has(submittedKey)) return;
       if (!settleRetry && hasAmbiguousRecipient(text, true)) return;
+      if (!settleRetry) {
+        settleMentionOnSubmit("panel", submittedKey, text);
+      }
 
       const currentConvId = activeConvId;
       const currentTeam = activeTeam;
@@ -4398,6 +4852,7 @@ export function WorkspaceApp({
       scrollPaneTo,
       openTeleportForCurrentView,
       runSlashCommand,
+      settleMentionOnSubmit,
     ],
   );
 
@@ -6999,12 +7454,18 @@ export function WorkspaceApp({
       return;
     }
 
-    // Tab only completes: a name after @ or a command after /. It never moves focus and never types a tab.
+    // Tab only completes: a name after @, a command after /, or a visible Jev mention hint.
+    // Manual @ and / completions keep strict priority; Tab never moves focus and never types a tab.
     if (key.name === "tab") {
       key.preventDefault();
-      if (focusRegion === "composer" || focusRegion === "panel-composer") {
-        const prompt = focusRegion === "panel-composer" ? panelPromptRef.current : mainPromptRef.current;
-        if (prompt?.hasCompletions()) prompt.acceptCompletion();
+      if (curFocus === "composer" || curFocus === "panel-composer") {
+        const isPanel = curFocus === "panel-composer";
+        const prompt = isPanel ? panelPromptRef.current : mainPromptRef.current;
+        if (prompt?.hasCompletions()) {
+          prompt.acceptCompletion();
+        } else {
+          acceptMentionHint(isPanel ? "panel" : "main");
+        }
       }
       return;
     }
@@ -7029,12 +7490,14 @@ export function WorkspaceApp({
         setAnsweringRequest(null);
         return;
       }
-      // One step back each time: stop typing, then up one level, then the list. The list is where it ends.
-      if (focusRegion === "panel-composer") {
+      // One step back each time: dismiss visible mention hint first (staying in composer), then stop typing, then up one level.
+      if (curFocus === "panel-composer") {
+        if (dismissMentionHint("panel")) return;
         setFocusRegion("panel");
         return;
       }
       if (curFocus === "composer") {
+        if (dismissMentionHint("main")) return;
         setFocusRegionSync("main");
         return;
       }
@@ -8384,7 +8847,8 @@ export function WorkspaceApp({
         resolveAudience={resolveThreadAudience}
         computeCompletions={computeCompletions}
         onSubmitDraft={submitThreadDraft}
-        onUserDraftEdit={handleUserDraftEdit}
+        onUserDraftEdit={handlePanelUserDraftEdit}
+        mentionHint={panelMentionContext ? mentionHints.panel : null}
         sending={sendingKeys.has(threadDraftKey)}
         typingNames={threadTypingNames}
         reducedMotion={reducedMotion}
@@ -8613,7 +9077,8 @@ export function WorkspaceApp({
               resolveAudience={resolveMainAudience}
               computeCompletions={computeCompletions}
               onSubmitDraft={submitMainDraft}
-              onUserDraftEdit={handleUserDraftEdit}
+              onUserDraftEdit={handleMainUserDraftEdit}
+              mentionHint={mainMentionContext ? mentionHints.main : null}
               sending={sendingKeys.has(mainDraftKey)}
               textareaRef={mainComposerRef}
               promptControlRef={mainPromptRef}
@@ -8714,7 +9179,8 @@ export function WorkspaceApp({
               resolveAudience={resolveMainAudience}
               computeCompletions={computeCompletions}
               onSubmitDraft={submitMainDraft}
-              onUserDraftEdit={handleUserDraftEdit}
+              onUserDraftEdit={handleMainUserDraftEdit}
+              mentionHint={mainMentionContext ? mentionHints.main : null}
               sending={sendingKeys.has(mainDraftKey)}
               standalonePendingStatus={
                 activeSolo?.status === "working"

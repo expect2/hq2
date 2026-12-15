@@ -69,10 +69,11 @@ export function loadHq2Config(options?: { hq2Home?: string; repoRoot?: string })
     ...repoCfg,
     board: mergeBoardConfig(globalCfg.board, repoCfg.board),
     assistant: mergeAssistantConfig(globalCfg.assistant, repoCfg.assistant),
-    // Keep notification secrets, analytics preference, agy MCP auto-approval, paired human identity,
-    // and plugin approval policy strictly in global ~/.hq2/config.json (never repo config)
+    // Keep notification secrets, analytics preference, mention suggestions, agy MCP auto-approval,
+    // paired human identity, and plugin approval policy strictly in global ~/.hq2/config.json (never repo config)
     notifications: globalCfg.notifications,
     analytics: globalCfg.analytics,
+    mentionSuggestions: globalCfg.mentionSuggestions,
     agyAutoApproveHq2Tools: globalCfg.agyAutoApproveHq2Tools,
     pairedHumanActorIds: globalCfg.pairedHumanActorIds,
     pairedHumanHandles: globalCfg.pairedHumanHandles,

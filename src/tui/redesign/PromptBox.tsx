@@ -9,6 +9,7 @@ import {
   type MutableRefObject,
   useLayoutEffect,
 } from "react";
+import type { MentionSuggestionResult } from "../../shared/protocol.js";
 import { ComposerTextarea, syncTextareaValue } from "../TextInputBox.js";
 import { T } from "../tokens.js";
 import { displayWidth, truncateToWidth } from "../text-wrap.js";
@@ -24,6 +25,8 @@ export interface PromptCompletionItem {
 export interface PromptBoxHandle {
   /** Authoritatively replaces the mounted textarea text and local derived state (only call for the active draftKey). */
   setText: (next: string) => void;
+  /** Prepends `prefix` at index 0 while shifting the live caret offset by `prefix.length` (preserving body & focus). */
+  prependPrefix: (prefix: string) => void;
   /** Reads the live native editor text directly (never stale React state). */
   getText: () => string;
   hasCompletions: () => boolean;
@@ -47,6 +50,8 @@ export interface PromptBoxProps {
   onSubmit: (plainText: string) => void;
   /** Fired only on user edits to the draft (never on programmatic `controlRef.setText` restores/clears). */
   onUserDraftEdit?: (draftKey: string, nextText: string) => void;
+  /** Optional keyboard-only Jev mention hint rendered on the right of the header row (zero extra vertical rows). */
+  mentionHint?: MentionSuggestionResult | null;
   extraTopBar?: { label: string; actionLabel?: string; onAction?: () => void } | null;
   sending?: boolean;
   /** Maximum visible wrapped lines before internal scrolling kicks in (default 6; 4 on 24-row terminals, 8 on tall terminals). */
@@ -96,6 +101,7 @@ export const PromptBox = memo(function PromptBox({
   computeCompletions,
   onSubmit,
   onUserDraftEdit,
+  mentionHint,
   extraTopBar,
   sending,
   maxLines = 6,
@@ -187,11 +193,44 @@ export const PromptBox = memo(function PromptBox({
     [effectiveTextareaRef, draftsRef, applyProgrammaticText],
   );
 
+  const applyPrependedPrefix = useCallback(
+    (prefix: string) => {
+      if (!prefix) return;
+      const node = effectiveTextareaRef.current;
+      const live =
+        node && !node.isDestroyed ? node.plainText : (draftsRef.current[draftKeyRef.current] ?? "");
+      const prevOffset = node && !node.isDestroyed ? node.cursorOffset : live.length;
+      const next = `${prefix}${live}`;
+      const targetOffset = Math.min(next.length, prevOffset + prefix.length);
+      draftsRef.current[draftKeyRef.current] = next;
+      const willChange = Boolean(node && !node.isDestroyed && node.plainText !== next);
+      if (willChange) {
+        lastProgrammaticTextRef.current = next;
+      }
+      programmaticSyncRef.current = true;
+      try {
+        if (node && !node.isDestroyed) {
+          if (node.plainText !== next) {
+            node.setText(next);
+          }
+          node.cursorOffset = targetOffset;
+        }
+      } finally {
+        programmaticSyncRef.current = false;
+      }
+      caretsFor(draftsRef).set(draftKeyRef.current, targetOffset);
+      setDerivedText(next);
+      setCompletionIndex(0);
+    },
+    [draftsRef, effectiveTextareaRef],
+  );
+
   // Expose imperative handle for WorkspaceApp (clear on submit, restore on active-key failure, completion ↑/↓)
   useEffect(() => {
     if (!controlRef) return;
     controlRef.current = {
       setText: applyProgrammaticText,
+      prependPrefix: applyPrependedPrefix,
       getText: () => {
         const node = effectiveTextareaRef.current;
         if (node && !node.isDestroyed) return node.plainText;
@@ -214,7 +253,7 @@ export const PromptBox = memo(function PromptBox({
     return () => {
       controlRef.current = null;
     };
-  }, [controlRef, applyProgrammaticText, effectiveTextareaRef, draftsRef, pickCompletion]);
+  }, [controlRef, applyProgrammaticText, applyPrependedPrefix, effectiveTextareaRef, draftsRef, pickCompletion]);
 
   const handleContentChange = useCallback(
     (next: string) => {
@@ -291,6 +330,37 @@ export const PromptBox = memo(function PromptBox({
   const edgeRail = Array.from({ length: lineCount }, () => "▎ ").join("\n");
   const bg = focused ? T.elevated : T.pane;
   const edgeColor = focused ? T.focus : T.border;
+
+  // Two-tone keyboard-only mention hint on the right side of the existing header row (zero extra rows).
+  const mentionHintLabel =
+    focused && mentionHint && !sending && completions.length === 0
+      ? innerW < 52
+        ? mentionHint.kind === "all"
+          ? " @all"
+          : ` @${mentionHint.targetName}`
+        : mentionHint.kind === "all"
+          ? mentionHint.memberCount
+            ? ` add @all · ${mentionHint.memberCount}`
+            : " add @all"
+          : ` add @${mentionHint.targetName}`
+      : null;
+  const mentionHintWidth = mentionHintLabel ? displayWidth("tab") + displayWidth(mentionHintLabel) : 0;
+  const overflowBadgeWidth = overflowBadge ? displayWidth(overflowBadge) : 0;
+  const combinedRightWidth =
+    mentionHintLabel && overflowBadge
+      ? overflowBadgeWidth + 2 + mentionHintWidth
+      : mentionHintLabel
+        ? mentionHintWidth
+        : overflowBadgeWidth;
+  // Require enough room for the left '→ who' audience label so neither side collides or wraps.
+  const showMentionHint = Boolean(mentionHintLabel && labelRoom - combinedRightWidth - 2 >= 16);
+  const rightReserve = sending
+    ? 12
+    : showMentionHint
+      ? combinedRightWidth + 2
+      : overflowBadge
+        ? overflowBadgeWidth + 3
+        : 0;
 
   return (
     <box flexDirection="column" flexShrink={0} width={width} backgroundColor={T.paper}>
@@ -369,19 +439,22 @@ export const PromptBox = memo(function PromptBox({
         onMouseDown={onFocusClick}
       >
         <box height={1} flexDirection="row" justifyContent="space-between">
-          <text>
+          <text wrapMode="none">
             <span fg={edgeColor}>▎ </span>
             <span fg={labelColor}>
-              {truncateToWidth(
-                labelText,
-                Math.max(16, labelRoom - (sending ? 12 : overflowBadge ? overflowBadge.length + 3 : 0)),
-              )}
+              {truncateToWidth(labelText, Math.max(16, labelRoom - rightReserve))}
             </span>
           </text>
           {sending ? (
-            <text fg={T.muted}>sending…</text>
+            <text fg={T.muted} wrapMode="none">sending…</text>
+          ) : showMentionHint && mentionHintLabel ? (
+            <text wrapMode="none">
+              {overflowBadge ? <span fg={T.muted}>{overflowBadge}  </span> : null}
+              <span fg={T.focus}>tab</span>
+              <span fg={T.dim}>{mentionHintLabel}</span>
+            </text>
           ) : overflowBadge ? (
-            <text fg={T.muted}>{overflowBadge}</text>
+            <text fg={T.muted} wrapMode="none">{overflowBadge}</text>
           ) : null}
         </box>
         <box height={lineCount} flexDirection="row">

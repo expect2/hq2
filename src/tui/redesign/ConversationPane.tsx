@@ -7,6 +7,7 @@ import type {
   BoardMessage,
   HarnessId,
   HarnessProbeResult,
+  MentionSuggestionResult,
   PendingInteraction,
 } from "../../shared/protocol.js";
 import {
@@ -139,6 +140,7 @@ export interface ConversationPaneProps {
   textareaRef?: MutableRefObject<TextareaRenderable | null>;
   promptControlRef?: MutableRefObject<PromptBoxHandle | null>;
   onUserDraftEdit?: (draftKey: string, nextText: string) => void;
+  mentionHint?: MentionSuggestionResult | null;
   onJumpBottom?: () => void;
   onFocusComposer: () => void;
   onOpenMenu?: () => void;
@@ -1148,6 +1150,7 @@ export const ConversationPane = memo(function ConversationPane(props: Conversati
         computeCompletions={props.computeCompletions}
         onSubmit={props.onSubmitDraft}
         onUserDraftEdit={props.onUserDraftEdit}
+        mentionHint={props.mentionHint}
         sending={sending}
         maxLines={height >= 36 ? 8 : height >= 28 ? 6 : 4}
         extraTopBar={

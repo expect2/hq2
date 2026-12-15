@@ -1230,6 +1230,11 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
         params,
       ),
     updateConfig: (params) => client.call<DaemonSnapshot>("config.update", params),
+    suggestMention: (params) =>
+      client.call<import("../shared/protocol.js").MentionSuggestionResult | null>(
+        "composer.suggestMention",
+        params,
+      ),
     refreshHarnesses: () =>
       client.call<import("../shared/protocol.js").HarnessProbeResult[]>("harnesses.refresh"),
     setPluginApprovals: (params) =>

@@ -1,5 +1,6 @@
 import { MouseButton, type MouseEvent, type ScrollBoxRenderable, type TextareaRenderable } from "@opentui/core";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
+import type { MentionSuggestionResult } from "../../shared/protocol.js";
 import { T } from "../tokens.js";
 import { displayWidth, truncateToWidth } from "../text-wrap.js";
 import { Hq2CompactBadge } from "../wordmark.js";
@@ -54,6 +55,7 @@ export interface TeamPageProps {
   computeCompletions?: (draftText: string) => PromptCompletionItem[];
   onSubmitDraft: (plainText: string) => void;
   onUserDraftEdit?: (draftKey: string, nextText: string) => void;
+  mentionHint?: MentionSuggestionResult | null;
   sending?: boolean;
   textareaRef?: MutableRefObject<TextareaRenderable | null>;
   promptControlRef?: MutableRefObject<PromptBoxHandle | null>;
@@ -659,6 +661,7 @@ export const TeamPage = memo(function TeamPage(props: TeamPageProps) {
         computeCompletions={props.computeCompletions}
         onSubmit={props.onSubmitDraft}
         onUserDraftEdit={props.onUserDraftEdit}
+        mentionHint={props.mentionHint}
         sending={props.sending}
         textareaRef={props.textareaRef}
         controlRef={props.promptControlRef}

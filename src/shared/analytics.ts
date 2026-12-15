@@ -174,6 +174,19 @@ export type AnalyticsDialogKind =
   | "teleport"
   | "other";
 
+export type AnalyticsMentionHintEventType =
+  | "mention_hint_shown"
+  | "mention_hint_accepted"
+  | "mention_hint_dismissed"
+  | "mention_hint_ignored"
+  | "mention_hint_overridden";
+export type AnalyticsMentionTargetKind = "all" | "peer";
+export type AnalyticsMentionConfidenceBucket = "0.90-0.94" | "0.95+";
+
+export function bucketMentionConfidence(confidence: number): AnalyticsMentionConfidenceBucket {
+  return confidence >= 0.95 ? "0.95+" : "0.90-0.94";
+}
+
 export interface AnalyticsBaseEvent {
   v: typeof ANALYTICS_SCHEMA_VERSION;
   ts: string;
@@ -284,6 +297,12 @@ export type AnalyticsEvent =
       /** For `cleared`: how long this TUI showed the row. */
       visibleMs?: number;
       clearedBy?: AnalyticsActivityClearedBy;
+    })
+  | (AnalyticsBaseEvent & {
+      type: AnalyticsMentionHintEventType;
+      targetKind: AnalyticsMentionTargetKind;
+      confidenceBucket: AnalyticsMentionConfidenceBucket;
+      latencyMs: number;
     });
 
 export type AnalyticsEventType = AnalyticsEvent["type"];
@@ -353,6 +372,10 @@ export type AnalyticsEventInput = {
   ageMs?: number;
   visibleMs?: number;
   clearedBy?: string;
+  // mention_hint_*
+  targetKind?: string;
+  confidenceBucket?: string;
+  latencyMs?: number;
 };
 
 export interface AnalyticsStatus {
@@ -632,6 +655,8 @@ const VALID_DIALOGS = new Set<AnalyticsDialogKind>([
 const VALID_ACTIVITY_STAGES = new Set<AnalyticsActivityStage>(["appeared", "cleared", "present_at_open"]);
 const VALID_ACTIVITY_GROUPS = new Set<AnalyticsActivityGroup>(["awaiting", "for_you"]);
 const VALID_ACTIVITY_CLEARED_BY = new Set<AnalyticsActivityClearedBy>(["you", "elsewhere"]);
+const VALID_MENTION_TARGET_KINDS = new Set<AnalyticsMentionTargetKind>(["all", "peer"]);
+const VALID_MENTION_CONFIDENCE_BUCKETS = new Set<AnalyticsMentionConfidenceBucket>(["0.90-0.94", "0.95+"]);
 const VALID_ACTIVITY_KINDS = new Set<AnalyticsActivityKind>([
   "native_prompt",
   "permission",
@@ -1321,6 +1346,39 @@ export function sanitizeAnalyticsEvent(
         ...(ageMs !== undefined ? { ageMs } : {}),
         ...(visibleMs !== undefined ? { visibleMs } : {}),
         ...(clearedBy ? { clearedBy } : {}),
+      };
+    }
+
+    case "mention_hint_shown":
+    case "mention_hint_accepted":
+    case "mention_hint_dismissed":
+    case "mention_hint_ignored":
+    case "mention_hint_overridden": {
+      if (
+        !input.targetKind ||
+        !VALID_MENTION_TARGET_KINDS.has(input.targetKind as AnalyticsMentionTargetKind)
+      ) {
+        return null;
+      }
+      if (
+        !input.confidenceBucket ||
+        !VALID_MENTION_CONFIDENCE_BUCKETS.has(
+          input.confidenceBucket as AnalyticsMentionConfidenceBucket,
+        )
+      ) {
+        return null;
+      }
+      const latencyMs = clampInt(input.latencyMs);
+      if (latencyMs === undefined) return null;
+      return {
+        v: base.v,
+        ts: base.ts,
+        src: base.src,
+        ...(base.ui ? { ui: base.ui } : {}),
+        type: input.type,
+        targetKind: input.targetKind as AnalyticsMentionTargetKind,
+        confidenceBucket: input.confidenceBucket as AnalyticsMentionConfidenceBucket,
+        latencyMs,
       };
     }
 

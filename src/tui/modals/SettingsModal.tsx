@@ -16,6 +16,7 @@ import {
   type HostConfig,
   type HostRuntimeState,
   type InstalledPluginStatus,
+  type MentionSuggestionsScope,
   type PluginApprovalConfig,
   type QuotaConfig,
   type RenderedSystemPromptPreview,
@@ -245,6 +246,12 @@ export interface SettingsModalProps {
   analyticsEnvPinned?: boolean;
   /** Global Antigravity auto-approve built-in hq2 coordination MCP tools setting (default: true). */
   agyAutoApproveHq2Tools?: boolean;
+  /** Opt-in Jev mention hints enabled state from daemon snapshot (default: false). */
+  mentionSuggestionsEnabled?: boolean;
+  /** Scope for Jev mention hints from daemon snapshot (default: "all_and_peers"). */
+  mentionSuggestionsScope?: MentionSuggestionsScope;
+  /** True when TYPESAFE_API_KEY or JEV_API_KEY is detected in daemon environment. */
+  mentionSuggestionsHasKey?: boolean;
   /** Point-person ranking configuration from workspace state. */
   pointPersonRanking?: PointPersonRankingConfig;
   /** Saves updated point-person ranking configuration (`workspace.updatePointPersonRanking`). */
@@ -335,7 +342,7 @@ const THEME_NOTES: Record<ThemeName, string> = {
   soft: "gentler surfaces & ink",
 };
 
-const APPEARANCE_FIELD_COUNT = 6;
+const APPEARANCE_FIELD_COUNT = 8;
 const POINT_PERSON_FIELD_COUNT = 3;
 const QUOTA_FIELD_COUNT = 5;
 const NOTIFICATIONS_FIELD_COUNT = 7;
@@ -585,6 +592,19 @@ export function SettingsModal(props: SettingsModalProps) {
   );
   const [analyticsOn, setAnalyticsOn] = useState(initialAnalyticsEnabled);
   const analyticsOnRef = useRef(initialAnalyticsEnabled);
+  const initialMentionSuggestionsEnabled = Boolean(props.mentionSuggestionsEnabled);
+  const [mentionSuggestionsOn, setMentionSuggestionsOn] = useState(initialMentionSuggestionsEnabled);
+  const mentionSuggestionsOnRef = useRef(initialMentionSuggestionsEnabled);
+  const initialMentionSuggestionsScope: MentionSuggestionsScope =
+    props.mentionSuggestionsScope === "all_only" ? "all_only" : "all_and_peers";
+  const [mentionSuggestionsScope, setMentionSuggestionsScope] = useState<MentionSuggestionsScope>(
+    initialMentionSuggestionsScope,
+  );
+  const mentionSuggestionsScopeRef = useRef<MentionSuggestionsScope>(initialMentionSuggestionsScope);
+  const mentionSuggestionsHasKey =
+    props.mentionSuggestionsHasKey !== undefined
+      ? props.mentionSuggestionsHasKey
+      : Boolean((process.env.TYPESAFE_API_KEY || process.env.JEV_API_KEY || "").trim());
   const initialAgyAutoApprove = props.agyAutoApproveHq2Tools !== false;
   const [agyAutoApproveOn, setAgyAutoApproveOn] = useState(initialAgyAutoApprove);
   const agyAutoApproveOnRef = useRef(initialAgyAutoApprove);
@@ -1349,6 +1369,40 @@ export function SettingsModal(props: SettingsModalProps) {
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }
+    } else if (field === 6) {
+      const prev = mentionSuggestionsOnRef.current;
+      const next = !prev;
+      mentionSuggestionsOnRef.current = next;
+      setMentionSuggestionsOn(next);
+      setError(null);
+      setStatusMsg(null);
+      void props
+        .onUpdateConfig({ mentionSuggestions: { enabled: next } })
+        .then(() => {
+          setStatusMsg(`Saved mention hints ${next ? "on" : "off"}`);
+        })
+        .catch((err) => {
+          mentionSuggestionsOnRef.current = prev;
+          setMentionSuggestionsOn(prev);
+          setError(err instanceof Error ? err.message : String(err));
+        });
+    } else if (field === 7) {
+      const prev = mentionSuggestionsScopeRef.current;
+      const next: MentionSuggestionsScope = prev === "all_and_peers" ? "all_only" : "all_and_peers";
+      mentionSuggestionsScopeRef.current = next;
+      setMentionSuggestionsScope(next);
+      setError(null);
+      setStatusMsg(null);
+      void props
+        .onUpdateConfig({ mentionSuggestions: { scope: next } })
+        .then(() => {
+          setStatusMsg(`Saved mention scope: ${next === "all_only" ? "@all only" : "all & peers"}`);
+        })
+        .catch((err) => {
+          mentionSuggestionsScopeRef.current = prev;
+          setMentionSuggestionsScope(prev);
+          setError(err instanceof Error ? err.message : String(err));
+        });
     }
   };
 
@@ -2773,16 +2827,35 @@ export function SettingsModal(props: SettingsModalProps) {
                 }
                 inputRef={ide2BinInputRef}
               />
+              <FieldRow focused={contentFocused && appearanceField === 6} label="Mention hints" labelWidth={labelW}>
+                <ToggleValue
+                  on={mentionSuggestionsOn}
+                  note={
+                    mentionSuggestionsHasKey
+                      ? valueW >= 48
+                        ? "TYPESAFE_API_KEY / JEV_API_KEY detected"
+                        : "TYPESAFE/JEV API key detected"
+                      : valueW >= 48
+                        ? "no TYPESAFE_API_KEY / JEV_API_KEY detected"
+                        : "no TYPESAFE/JEV API key detected"
+                  }
+                  width={valueW}
+                />
+              </FieldRow>
+              <FieldRow focused={contentFocused && appearanceField === 7} label="Mention scope" labelWidth={labelW}>
+                <CycleValue
+                  value={mentionSuggestionsScope === "all_only" ? "@all only" : "all & peers"}
+                  note="Tab inserts @mention in team composers"
+                  focused={contentFocused && appearanceField === 7}
+                  width={valueW}
+                />
+              </FieldRow>
 
               <box marginTop={1} flexDirection="column" flexShrink={0}>
                 <Note width={contentW} text="Drag across text and release to copy. Hold Shift/Option for terminal selection." />
                 <Note
                   width={contentW}
                   text="Env overrides (HQ2_THEME, HQ2_MOUSE, HQ2_REDUCED_MOTION, HQ2_ANALYTICS) always win."
-                />
-                <Note
-                  width={contentW}
-                  text="Viewer env overrides (HQ2_VIEWER_SURFACE, HQ2_IDE2_BIN) also win over viewer.json."
                 />
               </box>
 
