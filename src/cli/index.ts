@@ -53,6 +53,7 @@ import {
   resolveDaemonEndpoint,
 } from "../daemon/client.js";
 import { loadHq2Config, loadRosterPresets, readGlobalConfigStrict, saveGlobalHq2Config } from "../daemon/config.js";
+import { pickForwardedJevEnv } from "../shared/jev.js";
 import {
   clearAnalyticsData,
   formatAnalyticsReport,
@@ -379,9 +380,17 @@ export async function runCli(argv: string[]): Promise<void> {
     return;
   }
 
-  const client = new Hq2Client(
-    cmd === "doctor" || cmd === "diag" ? { autoStart: false } : undefined,
-  );
+  const shouldForwardEnv = !process.env.HQ2_SESSION_ID && cmd !== "down";
+  const client = new Hq2Client({
+    ...(cmd === "doctor" || cmd === "diag" ? { autoStart: false } : {}),
+    ...(shouldForwardEnv
+      ? {
+          onConnected: async (peer) => {
+            await forwardJevEnvToDaemon(peer);
+          },
+        }
+      : {}),
+  });
   try {
     switch (cmd) {
       case "doctor":
@@ -1128,9 +1137,67 @@ export async function runCli(argv: string[]): Promise<void> {
   }
 }
 
+export interface ProvideEnvClientLike {
+  call<T = unknown>(method: string, params?: unknown, timeoutMs?: number): Promise<T>;
+}
+
+/**
+ * Extracts strictly allow-listed, non-blank Jev API key env vars from `env` (default `process.env`)
+ * and hands them to `hq2d` in memory over the local user-only socket via `daemon.provideEnv`.
+ * Makes zero RPC calls when the caller shell has no key, and never throws or blocks on older daemons.
+ */
+export async function forwardJevEnvToDaemon(
+  client: ProvideEnvClientLike,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<boolean> {
+  const forwarded = pickForwardedJevEnv(env);
+  if (Object.keys(forwarded).length === 0) return false;
+  try {
+    const res = await client.call<{ accepted?: boolean }>(
+      "daemon.provideEnv",
+      { env: forwarded },
+      2_000,
+    );
+    return res?.accepted === true;
+  } catch {
+    return false;
+  }
+}
+
+async function forwardJevEnvToSocket(
+  hq2Home: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<boolean> {
+  const forwarded = pickForwardedJevEnv(env);
+  if (Object.keys(forwarded).length === 0) return false;
+  const paths = getHq2Paths(hq2Home);
+  if (!existsSync(paths.socketPath)) return false;
+  const client = new Hq2Client({
+    hq2Home: paths.home,
+    autoStart: false,
+    autoReconnect: false,
+    connectTimeoutMs: 1_500,
+  });
+  try {
+    await client.connect();
+    return await forwardJevEnvToDaemon(client, env);
+  } catch {
+    return false;
+  } finally {
+    client.close();
+  }
+}
+
 async function launchTui(options?: { legacy?: boolean }): Promise<void> {
-  const client = new Hq2Client();
+  const client = new Hq2Client({
+    onConnected: async (peer, { isReconnect }) => {
+      if (isReconnect) {
+        await forwardJevEnvToDaemon(peer);
+      }
+    },
+  });
   await client.connect();
+  await forwardJevEnvToDaemon(client);
   const initialSnapshot = await client.snapshot();
 
   // hq2 viewer (macOS): local review pages open in one native window beside the terminal.
@@ -3141,6 +3208,9 @@ async function handleInternal(args: string[]): Promise<void> {
       ...(flags.has("changed") ? { changed: true } : {}),
       dryRun: flags.has("dry-run"),
     });
+    if (res.activated && !flags.has("dry-run")) {
+      await forwardJevEnvToSocket(getHq2Paths().home);
+    }
     console.log(res.message);
     if (res.unmanagedDaemonWarning) {
       console.warn(`Warning: ${res.unmanagedDaemonWarning}`);
@@ -4415,6 +4485,8 @@ export interface DaemonRestartDeps {
   pollIntervalMs?: number;
   /** Max time (ms) to wait for incumbent hq2d exit on unmanaged restart (default 5000ms). */
   unmanagedExitTimeoutMs?: number;
+  /** Optional caller environment override for in-memory Jev key handoff (defaults to `process.env`). */
+  env?: NodeJS.ProcessEnv;
 }
 
 export async function handleDaemonRestart(
@@ -4470,6 +4542,7 @@ export async function handleDaemonRestart(
   const timeoutMs = deps?.timeoutMs ?? 10_000;
   const pollIntervalMs = deps?.pollIntervalMs ?? 100;
   const unmanagedExitTimeoutMs = deps?.unmanagedExitTimeoutMs ?? 5_000;
+  const callerEnv = deps?.env ?? process.env;
 
   const previousPidInfo = readPid(paths.pidPath);
   const previousPid = previousPidInfo.pid;
@@ -4621,6 +4694,7 @@ export async function handleDaemonRestart(
       serviceFilePath: opts.serviceFilePath,
       confirmedAt: new Date().toISOString(),
     });
+    await forwardJevEnvToSocket(paths.home, callerEnv);
     console.log(
       `Handed over hq2d to ${opts.manager} (pid ${verified.pid}; tmux sessions preserved).`,
     );
@@ -4773,6 +4847,7 @@ export async function handleDaemonRestart(
           isPidHq2Daemon: checkIsHq2Daemon,
         });
         clearPendingUpgradeNotice(paths.home);
+        await forwardJevEnvToSocket(paths.home, callerEnv);
         console.log(
           `Restarted hq2d via launchd (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
         );
@@ -4814,6 +4889,7 @@ export async function handleDaemonRestart(
         isPidHq2Daemon: checkIsHq2Daemon,
       });
       clearPendingUpgradeNotice(paths.home);
+      await forwardJevEnvToSocket(paths.home, callerEnv);
       console.log(
         `Restarted hq2d via launchd (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
       );
@@ -4965,6 +5041,7 @@ export async function handleDaemonRestart(
           }
         }
         clearPendingUpgradeNotice(paths.home);
+        await forwardJevEnvToSocket(paths.home, callerEnv);
         console.log(
           `Restarted hq2d via systemd (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
         );
@@ -5046,6 +5123,7 @@ export async function handleDaemonRestart(
   }
 
   const newPid = await waitUnmanaged(paths.home, timeoutMs);
+  await forwardJevEnvToSocket(paths.home, callerEnv);
   console.log(
     `Restarted hq2d (${newPid ? `pid ${newPid}` : "ready"}; tmux sessions preserved).`,
   );

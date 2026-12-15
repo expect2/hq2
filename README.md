@@ -154,21 +154,24 @@ The previous interface is still available with `hq2 --legacy` (or `HQ2_UI=legacy
 - **What you gain:** When your draft is clearly meant for a non-lead teammate or the whole team, the composer header shows a keyboard-only hint (`tab add @<name>` or `tab add @all · <N>`). Press `Tab` to insert it, `Esc` to dismiss it, or `Enter` to send your draft untouched. Future optional Jev features share the same key gate (`jevAvailable()`).
 - **Nothing runs without a key:** Without a Jev API key, `hq2` makes zero Jev API calls, shows zero hints, and emits zero hint telemetry.
 
-**Enable (recommended for launchd / systemd installs):**
+**Enable:**
 
-Exporting an env var in your shell and running `hq2 restart` does **not** pass that variable into a launchd/systemd-managed `hq2d` service. For managed installs (macOS LaunchAgent / Linux systemd), put your key in global `~/.hq2/config.json` (never repo `.hq2/config.json`; `hq2` preserves `0600` permissions on every save):
+Export `TYPESAFE_API_KEY` (or `JEV_API_KEY`) in your shell profile (`~/.zshrc` or `~/.bashrc`), then run `hq2 restart` or open `hq2`:
 
 ```bash
-# Add "jev": { "apiKey": "your-key-here" } to ~/.hq2/config.json, then lock permissions:
-chmod 600 ~/.hq2/config.json
+# Add to ~/.zshrc or ~/.bashrc:
+export TYPESAFE_API_KEY="your-key-here"   # or JEV_API_KEY
+
+# Reload your shell, then restart hq2d or open the TUI:
 hq2 restart
+hq2
 ```
 
-For foreground or shell-started daemons (or service environment files), you can instead export `TYPESAFE_API_KEY` (or `JEV_API_KEY`) in the process environment that starts `hq2d`.
+`hq2 restart`, opening the `hq2` TUI, and other shell-started `hq2` commands hand the key to `hq2d` **in memory only** over the local user-only Unix socket — nothing is written to disk (`config.json`, `state.json`, service files, or logs). After a reboot on managed installs (macOS LaunchAgent / Linux systemd), hints stay off until a shell-started `hq2` command or the TUI connects.
 
 Next, open **Settings (`S`) → Appearance**, verify the **Mention hints** row shows the key as detected (instead of `needs a Jev API key`), turn **Mention hints** on, and pick **Mention scope** (`all & peers` or `@all only`).
 
-**What is sent & how to turn it off:** When enabled with a key, `hq2d` sends a redacted, aliased (`Agent-A..Z`) thread context window and your unsent draft to TypeSafe (`https://api.typesafe.ai/v1/systemone`) — scrubbing team names, agent names/profiles, human handles, paths, emails, IPs, secrets, message IDs, and model names fail-closed before any request leaves your machine. To turn it off, toggle **Mention hints** off in Settings or remove `jev.apiKey` from `~/.hq2/config.json` (and unset `TYPESAFE_API_KEY` / `JEV_API_KEY`). See [Jev Mention Hints](./docs/jev.md).
+**What is sent & how to turn it off:** When enabled with a key, `hq2d` sends a redacted, aliased (`Agent-A..Z`) thread context window and your unsent draft to TypeSafe (`https://api.typesafe.ai/v1/systemone`) — scrubbing team names, agent names/profiles, human handles, paths, emails, IPs, secrets, message IDs, and model names fail-closed before any request leaves your machine. To turn it off, toggle **Mention hints** off in **Settings (`S`) → Appearance**, or unset `TYPESAFE_API_KEY` / `JEV_API_KEY` in your shell and run `hq2 restart`. See [Jev Mention Hints](./docs/jev.md).
 
 ---
 

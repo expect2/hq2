@@ -101,6 +101,7 @@ import type {
   PendingNotificationAuthRequest,
   PendingUpgradeNotice,
   PendingWorkCleanupRequest,
+  ProvideDaemonEnvResult,
   QuotaSignal,
   RenderedSystemPromptPreview,
   ResolveIde2TargetsParams,
@@ -302,7 +303,7 @@ import {
   DEFAULT_MENTION_SUGGESTIONS_SCOPE,
   DEFAULT_MENTION_SUGGESTIONS_THRESHOLD,
 } from "../shared/mention-suggest.js";
-import { jevAvailable } from "../shared/jev.js";
+import { jevAvailable, pickForwardedJevEnv } from "../shared/jev.js";
 import { suggestMentionWithJev, type MentionFetchLike } from "./mention-suggest.js";
 import { PluginHost } from "./plugins/plugin-host.js";
 import {
@@ -418,6 +419,8 @@ export interface Hq2DaemonOptions {
   buildId?: string;
   /** Optional `dist/` directory override for runtime bundle pinning (useful in tests). */
   distDir?: string;
+  /** Optional process environment override (defaults to live `process.env`; useful for isolated tests). */
+  env?: NodeJS.ProcessEnv;
 }
 
 // `PidDaemonClassification`, `classifyPidAsHq2Daemon`, and `isPidHq2Daemon` are defined in `./boot.js` and re-exported above.
@@ -559,6 +562,9 @@ export class Hq2Daemon {
   private readonly execGh?: ExecGhFn;
   private readonly openBrowser?: (url: string) => boolean;
   private readonly mentionSuggestFetch?: MentionFetchLike;
+  private readonly envOverride?: NodeJS.ProcessEnv;
+  /** Strictly in-memory allow-listed env vars handed over the local socket (`daemon.provideEnv`). NEVER persisted or logged. */
+  private readonly runtimeForwardedEnv = new Map<string, string>();
 
   private state: Hq2DaemonState;
   private config: Hq2Config;
@@ -730,6 +736,7 @@ export class Hq2Daemon {
     this.execGh = options?.execGh;
     this.openBrowser = options?.openBrowser;
     this.mentionSuggestFetch = options?.mentionSuggestFetch;
+    this.envOverride = options?.env;
 
     const previewSocket = process.env.HQ2_TMUX_SOCKET?.trim();
     const previewCliForTmux = this.previewMode
@@ -3412,7 +3419,7 @@ export class Hq2Daemon {
             : DEFAULT_MENTION_SUGGESTIONS_THRESHOLD;
         const scope: MentionSuggestionsScope =
           ms?.scope === "all_only" ? "all_only" : DEFAULT_MENTION_SUGGESTIONS_SCOPE;
-        const hasKey = jevAvailable({ config: this.config });
+        const hasKey = this.hasJevKey();
         return {
           mentionSuggestionsEnabled: Boolean(ms?.enabled),
           mentionSuggestionsThreshold: threshold,
@@ -18205,10 +18212,51 @@ export class Hq2Daemon {
     return true;
   }
 
+  private getDaemonEnv(): NodeJS.ProcessEnv {
+    return this.envOverride ?? process.env;
+  }
+
+  hasJevKey(): boolean {
+    return jevAvailable({
+      env: this.getDaemonEnv(),
+      runtimeEnv: this.runtimeForwardedEnv,
+    });
+  }
+
+  /**
+   * Accepts allow-listed Jev API key env vars (`TYPESAFE_API_KEY`, `JEV_API_KEY`) strictly in memory
+   * over the local user-only socket. Never persists to disk, logs, analytics, or snapshots, and never
+   * overwrites a key already present in `hq2d`'s own environment.
+   */
+  provideEnv(params?: { env?: Record<string, unknown> }): ProvideDaemonEnvResult {
+    const allowed = pickForwardedJevEnv(params?.env ?? null);
+    const entries = Object.entries(allowed);
+    if (entries.length === 0) {
+      return {
+        accepted: false,
+        mentionSuggestionsHasKey: this.hasJevKey(),
+      };
+    }
+    if (this.hasJevKey()) {
+      return {
+        accepted: false,
+        mentionSuggestionsHasKey: true,
+      };
+    }
+    for (const [key, value] of entries) {
+      this.runtimeForwardedEnv.set(key, value);
+    }
+    this.broadcastSnapshot();
+    return {
+      accepted: true,
+      mentionSuggestionsHasKey: this.hasJevKey(),
+    };
+  }
+
   async suggestMention(params: SuggestMentionParams): Promise<MentionSuggestionResult | null> {
     try {
       if (!this.config.mentionSuggestions?.enabled) return null;
-      if (!jevAvailable({ config: this.config })) return null;
+      if (!this.hasJevKey()) return null;
       const teamId = params.teamId?.trim();
       if (!teamId) return null;
 
@@ -18267,7 +18315,8 @@ export class Hq2Daemon {
 
       return await suggestMentionWithJev({
         config: this.config.mentionSuggestions,
-        jevConfig: this.config.jev,
+        env: this.getDaemonEnv(),
+        runtimeEnv: this.runtimeForwardedEnv,
         team,
         allTeams,
         allSessions,
@@ -22105,6 +22154,11 @@ export class Hq2Daemon {
       server.once("error", rejectListen);
       server.listen(sock, () => {
         server.off("error", rejectListen);
+        try {
+          chmodSync(sock, 0o600);
+        } catch {
+          // Best-effort tightening to user-only socket permissions
+        }
         resolveListen();
       });
     });
@@ -22443,6 +22497,13 @@ export class Hq2Daemon {
       }
       case "daemon.diag":
         return this.getDiagnostics();
+      case "daemon.provideEnv":
+        return this.provideEnv({
+          env:
+            p.env && typeof p.env === "object" && !Array.isArray(p.env)
+              ? (p.env as Record<string, unknown>)
+              : undefined,
+        });
       case "harnesses.refresh":
         return this.refreshHarnesses({
           reason: typeof p.reason === "string" ? p.reason : "rpc",

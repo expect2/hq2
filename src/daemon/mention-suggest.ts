@@ -2,13 +2,12 @@ import type {
   AgentSession,
   BoardMessage,
   BoardThreadSummary,
-  JevConfig,
   MentionSuggestionResult,
   MentionSuggestionsConfig,
   MentionSuggestionsScope,
   Team,
 } from "../shared/protocol.js";
-import { resolveJevApiKey } from "../shared/jev.js";
+import { resolveJevApiKey, type JevRuntimeEnvSource } from "../shared/jev.js";
 import {
   computeEligibleMentionRosterKey,
   DEFAULT_MENTION_SUGGESTIONS_SCOPE,
@@ -62,8 +61,8 @@ export interface CleanCheckResult {
 
 export interface MentionSuggestEngineInput {
   config?: MentionSuggestionsConfig;
-  jevConfig?: JevConfig;
   env?: NodeJS.ProcessEnv;
+  runtimeEnv?: JevRuntimeEnvSource | null;
   team: Team;
   allTeams: readonly Team[];
   allSessions: readonly AgentSession[];
@@ -789,7 +788,7 @@ export async function suggestMentionWithJev(
 
     const apiKey = resolveJevApiKey({
       env,
-      config: input.jevConfig ? { jev: input.jevConfig } : undefined,
+      runtimeEnv: input.runtimeEnv,
     });
     if (!apiKey) return null;
 

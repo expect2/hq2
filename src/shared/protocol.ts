@@ -892,9 +892,14 @@ export interface AnalyticsConfig {
 
 export type MentionSuggestionsScope = "all_and_peers" | "all_only";
 
-export interface JevConfig {
-  /** Optional Jev API key stored strictly in global ~/.hq2/config.json (never repo config, never exposed in snapshots/logs). */
-  apiKey?: string;
+export interface ProvideDaemonEnvParams {
+  /** Allow-listed in-memory environment variables handed over the local user-only socket (never persisted). */
+  env: Record<string, string>;
+}
+
+export interface ProvideDaemonEnvResult {
+  accepted: boolean;
+  mentionSuggestionsHasKey: boolean;
 }
 
 export interface MentionSuggestionsConfig {
@@ -930,7 +935,6 @@ export interface Hq2Config {
   quota?: QuotaConfig;
   notifications?: NotificationsConfig;
   analytics?: AnalyticsConfig;
-  jev?: JevConfig;
   mentionSuggestions?: MentionSuggestionsConfig;
   /** Auto-approve built-in hq2 coordination MCP tools for Antigravity (`agy`) sessions (default: true; global config only). */
   agyAutoApproveHq2Tools?: boolean;

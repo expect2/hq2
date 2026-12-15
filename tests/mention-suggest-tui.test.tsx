@@ -336,6 +336,7 @@ describe("SettingsModal Mention Hints controls", () => {
     );
     await tuiNoKey.settle();
     expect(tuiNoKey.lastFrame()).toContain("needs a Jev API key");
+    expect(tuiNoKey.lastFrame()).not.toContain("config.json");
     tuiNoKey.stdin.write("\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B");
     await tuiNoKey.settle();
     tuiNoKey.stdin.write(" ");
@@ -1035,5 +1036,51 @@ describe("WorkspaceApp Mention Suggestions E2E (Keyboard-Only)", () => {
     expect(eventsAfterSend).toHaveLength(1);
     expect(eventsAfterSend[0]?.type).toBe("mention_hint_shown");
     await tuiLive.unmount();
+  });
+
+  it("enables mention hints live when snapshot flips mentionSuggestionsHasKey from false to true (e.g. after daemon.provideEnv handoff)", async () => {
+    const hq2Home = makeTempHome("hq2-ms-live-flip-");
+    process.env.HQ2_HOME = hq2Home;
+    const rosterKey = computeEligibleMentionRosterKey([LEAD, PEER], LEAD.id);
+    const suggestLive = vi.fn(async () => ({
+      kind: "peer" as const,
+      targetName: "trane",
+      insertText: "@trane ",
+      confidence: 0.96,
+      latencyMs: 95,
+      eligibleRosterKey: rosterKey,
+    }));
+    const snapInitial = makeSnapshot({
+      mentionSuggestionsEnabled: true,
+      mentionSuggestionsHasKey: false,
+    });
+    const backend = makeBackend(snapInitial, { suggestMention: suggestLive });
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snapInitial} backend={backend} />,
+      { columns: 100, rows: 30 },
+    );
+    await tui.settle();
+
+    // While daemon lacks a key, typing produces 0 suggestMention calls
+    await typeText(tui, "Can you inspect the checkout retry logic");
+    await waitMs(460);
+    await tui.settle();
+    expect(suggestLive).not.toHaveBeenCalled();
+    expect(tui.lastFrame()).not.toContain("tab add @trane");
+
+    // Daemon receives key via daemon.provideEnv and broadcasts updated snapshot with hasKey: true
+    backend.emit({
+      type: "snapshot",
+      snapshot: { ...snapInitial, mentionSuggestionsHasKey: true },
+    });
+    await tui.settle();
+
+    // Continue typing -> hint appears live
+    await typeText(tui, " today?");
+    await waitMs(460);
+    await tui.settle();
+    expect(suggestLive).toHaveBeenCalledTimes(1);
+    expect(tui.lastFrame()).toContain("tab add @trane");
+    await tui.unmount();
   });
 });

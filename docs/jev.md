@@ -19,46 +19,33 @@ This feature is strictly **opt-in** and gated behind a shared key check (`jevAva
 
 ## Setup
 
-### 1. Provide a Jev API key
+### 1. Export your Jev API key in your shell
 
-> **Important for managed installs (macOS LaunchAgent / Linux systemd):** Exporting an environment variable in your shell and running `hq2 restart` does **not** pass that variable into a launchd- or systemd-managed `hq2d` service.
-
-**Option A — Global `~/.hq2/config.json` (recommended for managed installs):**
-
-Add `jev.apiKey` to your global `~/.hq2/config.json` (never a repository's `.hq2/config.json`; `hq2` ignores repo-level `jev` and `mentionSuggestions` settings, preserves `0600` permissions on every save, and never exposes keys in snapshots or logs):
-
-```json
-{
-  "jev": {
-    "apiKey": "your-key-here"
-  },
-  "mentionSuggestions": {
-    "enabled": true,
-    "scope": "all_and_peers",
-    "threshold": 0.9
-  }
-}
-```
-
-Lock file permissions and restart the daemon:
-
-```bash
-chmod 600 ~/.hq2/config.json
-hq2 restart
-```
-
-**Option B — Environment variable (for foreground/shell-started daemons or service environment files):**
+Add `TYPESAFE_API_KEY` (or `JEV_API_KEY`) to `~/.zshrc` or `~/.bashrc`:
 
 ```bash
 export TYPESAFE_API_KEY="your-key-here"   # or JEV_API_KEY
-hq2 daemon                                # or configure in your launchd/systemd service env file
 ```
+
+Reload your shell, then restart `hq2d` or open `hq2`:
+
+```bash
+hq2 restart
+hq2
+```
+
+**How key handoff works (zero disk writes):**
+
+- `hq2` never stores your API key on disk — not in `config.json`, not in `state.json`, not in launchd/systemd service files, not in snapshots, not in analytics, and not in logs.
+- Running `hq2 restart`, opening the `hq2` TUI, or running a shell-started `hq2` command hands only the allow-listed `TYPESAFE_API_KEY` / `JEV_API_KEY` value to `hq2d` **in memory** over the local user-only Unix socket.
+- If `hq2d` already has `TYPESAFE_API_KEY` or `JEV_API_KEY` in its own process environment (for example when started directly via `hq2 daemon`), that environment variable always wins.
+- **After a reboot (managed installs):** macOS LaunchAgent / Linux systemd starts `hq2d` before your shell runs, so mention hints stay off until a shell-started `hq2` command or the `hq2` TUI connects from a shell that exports the key.
 
 ### 2. Verify key detection and enable in Settings
 
 Open **Settings (`S`) → Appearance**:
 
-- Check the **Mention hints** row: it confirms when a key is detected (`TYPESAFE_API_KEY / JEV_API_KEY detected` / `TYPESAFE/JEV API key detected`) or displays `needs a Jev API key` if `hq2d` does not see a key.
+- Check the **Mention hints** row: it confirms when a key is detected (`TYPESAFE_API_KEY / JEV_API_KEY detected` / `TYPESAFE/JEV API key detected`) or displays `needs a Jev API key` if `hq2d` has not received a key yet.
 - Toggle **Mention hints** to `on`.
 - Pick **Mention scope**: `all & peers` (default) or `@all only`.
 
@@ -78,5 +65,5 @@ Open **Settings (`S`) → Appearance**:
 
 ## Turning It Off
 
-- Open **Settings (`S`) → Appearance** and toggle **Mention hints** to `off`, or set `"mentionSuggestions": { "enabled": false }` in `~/.hq2/config.json`.
-- To disable all Jev features completely, unset `TYPESAFE_API_KEY` and `JEV_API_KEY` (and remove `jev.apiKey` from `~/.hq2/config.json`), then run `hq2 restart`.
+- Open **Settings (`S`) → Appearance** and toggle **Mention hints** to `off` (or set `"mentionSuggestions": { "enabled": false }` in `~/.hq2/config.json`).
+- To remove the key from `hq2d` completely, unset `TYPESAFE_API_KEY` and `JEV_API_KEY` in your shell (and remove them from `~/.zshrc` / `~/.bashrc`), then run `hq2 restart`.

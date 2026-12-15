@@ -1,7 +1,9 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { forwardJevEnvToDaemon, handleDaemonRestart } from "../src/cli/index.js";
+import { Hq2Client } from "../src/daemon/client.js";
 import { loadHq2Config, saveGlobalHq2Config } from "../src/daemon/config.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import {
@@ -29,8 +31,20 @@ import {
   sanitizeAnalyticsEvent,
 } from "../src/shared/analytics.js";
 import { computeEligibleMentionRosterKey } from "../src/shared/mention-suggest.js";
-import { jevAvailable, resolveJevApiKey } from "../src/shared/jev.js";
-import type { AgentSession, BoardMessage, BoardThreadSummary, Team } from "../src/shared/protocol.js";
+import {
+  JEV_FORWARDED_ENV_KEYS,
+  jevAvailable,
+  pickForwardedJevEnv,
+  resolveJevApiKey,
+} from "../src/shared/jev.js";
+import type {
+  AgentSession,
+  BoardMessage,
+  BoardThreadSummary,
+  DaemonEvent,
+  DaemonSnapshot,
+  Team,
+} from "../src/shared/protocol.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -128,64 +142,287 @@ function makeJevResponse(choice: string, confidence: number): ReturnType<Mention
   });
 }
 
-describe("Mention suggestions config & daemon RPC", () => {
-  it("resolves Jev key via shared jevAvailable() for missing/blank, TYPESAFE_API_KEY, JEV_API_KEY, and global config.jev.apiKey", () => {
-    expect(resolveJevApiKey({ env: {}, config: null })).toBeUndefined();
-    expect(jevAvailable({ env: {}, config: null })).toBe(false);
-    expect(jevAvailable({ env: { TYPESAFE_API_KEY: "   ", JEV_API_KEY: "\t\n" }, config: { jev: { apiKey: "  " } } })).toBe(false);
+function collectAllFilesText(rootDir: string): string {
+  const chunks: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (entry.isFile()) {
+        try {
+          chunks.push(`=== ${fullPath} ===\n${readFileSync(fullPath, "utf8")}`);
+        } catch {
+          // skip unreadable files
+        }
+      }
+    }
+  };
+  walk(rootDir);
+  return chunks.join("\n");
+}
 
+function seedTwoMemberTeam(daemon: Hq2Daemon): void {
+  const internalState = (daemon as unknown as { state: { teams: Team[]; sessions: AgentSession[] } }).state;
+  internalState.teams.push(TEAM);
+  const s1 = makeSession({ id: "s-c1", name: "miles", boardProfile: "hq2-payments-miles" });
+  const s2 = makeSession({
+    id: "s-c2",
+    name: "trane",
+    boardProfile: "hq2-payments-trane",
+    createdAt: "2026-12-01T00:00:02.000Z",
+  });
+  internalState.sessions.push(s1, s2);
+  daemon.workspaceStore.setPointPerson(`team:${TEAM.id}`, s1.id);
+}
+
+describe("Mention suggestions config & daemon RPC", () => {
+  it("resolves Jev key strictly from env / in-memory runtimeEnv (process env always wins; stale config.jev.apiKey is never honored)", () => {
+    expect(JEV_FORWARDED_ENV_KEYS).toEqual(["TYPESAFE_API_KEY", "JEV_API_KEY"]);
+    expect(resolveJevApiKey({ env: {}, runtimeEnv: null })).toBeUndefined();
+    expect(jevAvailable({ env: {}, runtimeEnv: null })).toBe(false);
+    expect(
+      jevAvailable({
+        env: { TYPESAFE_API_KEY: "   ", JEV_API_KEY: "\t\n" },
+        runtimeEnv: new Map([
+          ["TYPESAFE_API_KEY", "  "],
+          ["JEV_API_KEY", ""],
+        ]),
+      }),
+    ).toBe(false);
+
+    // Direct process env resolution
     expect(resolveJevApiKey({ env: { TYPESAFE_API_KEY: " ts-1 " } })).toBe("ts-1");
     expect(jevAvailable({ env: { TYPESAFE_API_KEY: "ts-1" } })).toBe(true);
-
     expect(resolveJevApiKey({ env: { JEV_API_KEY: " jev-2 " } })).toBe("jev-2");
     expect(jevAvailable({ env: { JEV_API_KEY: "jev-2" } })).toBe(true);
 
-    expect(resolveJevApiKey({ env: {}, config: { jev: { apiKey: " cfg-3 " } } })).toBe("cfg-3");
-    expect(jevAvailable({ env: {}, config: { jev: { apiKey: "cfg-3" } } })).toBe(true);
+    // In-memory runtimeEnv fallback
+    expect(
+      resolveJevApiKey({
+        env: {},
+        runtimeEnv: new Map([["TYPESAFE_API_KEY", " rt-ts "]]),
+      }),
+    ).toBe("rt-ts");
+    expect(
+      resolveJevApiKey({
+        env: {},
+        runtimeEnv: { JEV_API_KEY: " rt-jev " },
+      }),
+    ).toBe("rt-jev");
+
+    // Process env ALWAYS wins over runtimeEnv (even JEV_API_KEY in env over TYPESAFE_API_KEY in runtimeEnv)
+    expect(
+      resolveJevApiKey({
+        env: { JEV_API_KEY: "daemon-jev" },
+        runtimeEnv: new Map([["TYPESAFE_API_KEY", "forwarded-ts"]]),
+      }),
+    ).toBe("daemon-jev");
+
+    // pickForwardedJevEnv strictly allow-lists only JEV_FORWARDED_ENV_KEYS with non-blank trimmed values
+    expect(
+      pickForwardedJevEnv({
+        TYPESAFE_API_KEY: " ts-val ",
+        JEV_API_KEY: "   ",
+        OPENAI_API_KEY: "sk-ignored",
+        PATH: "/usr/bin",
+        OTHER_SECRET: "nope",
+      }),
+    ).toEqual({ TYPESAFE_API_KEY: "ts-val" });
+    expect(pickForwardedJevEnv({ PATH: "/usr/bin" })).toEqual({});
+    expect(pickForwardedJevEnv(null)).toEqual({});
   });
 
-  it("keeps jev and mentionSuggestions strictly in global ~/.hq2/config.json (never repo .hq2/config.json)", () => {
+  it("keeps mentionSuggestions strictly in global ~/.hq2/config.json and ignores stale jev.apiKey in config.json", async () => {
     const hq2Home = makeTempDir("hq2-ms-home-");
     const repoRoot = makeTempDir("hq2-ms-repo-");
     mkdirSync(join(repoRoot, ".hq2"), { recursive: true });
     writeFileSync(
       join(hq2Home, "config.json"),
       JSON.stringify({
-        jev: { apiKey: "global-jev-key" },
-        mentionSuggestions: { enabled: false, scope: "all_only" },
+        jev: { apiKey: "stale-global-jev-key-must-be-ignored" },
+        mentionSuggestions: { enabled: true, scope: "all_and_peers" },
       }),
     );
     writeFileSync(
       join(repoRoot, ".hq2", "config.json"),
       JSON.stringify({
         jev: { apiKey: "repo-evil-key" },
-        mentionSuggestions: { enabled: true, scope: "all_and_peers", threshold: 0.5 },
+        mentionSuggestions: { enabled: false, scope: "all_only", threshold: 0.5 },
       }),
     );
 
     const loaded = loadHq2Config({ hq2Home, repoRoot });
-    expect(loaded.jev).toEqual({ apiKey: "global-jev-key" });
-    expect(loaded.mentionSuggestions).toEqual({ enabled: false, scope: "all_only" });
+    expect(loaded.mentionSuggestions).toEqual({ enabled: true, scope: "all_and_peers" });
 
-    // Repo jev.apiKey is ignored even when global config has no jev key
-    const emptyHome = makeTempDir("hq2-ms-empty-home-");
-    const loadedEmpty = loadHq2Config({ hq2Home: emptyHome, repoRoot });
-    expect(loadedEmpty.jev).toBeUndefined();
-    expect(jevAvailable({ env: {}, config: loadedEmpty })).toBe(false);
+    // Stale jev.apiKey on disk is NEVER honored by jevAvailable or Hq2Daemon
+    expect(jevAvailable({ env: {} })).toBe(false);
+
+    let fetchCalls = 0;
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      env: {},
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      mentionSuggestFetch: async () => {
+        fetchCalls += 1;
+        return makeJevResponse("Agent-B", 0.96);
+      },
+    });
+    cleanups.push(() => daemon.shutdown());
+    seedTwoMemberTeam(daemon);
+
+    expect(daemon.getSnapshot().mentionSuggestionsHasKey).toBe(false);
+    expect(
+      await daemon.suggestMention({
+        teamId: TEAM.id,
+        draft: "Can you double-check the payment retry metrics?",
+      }),
+    ).toBeNull();
+    expect(fetchCalls).toBe(0);
   });
 
-  it("supports global config.jev.apiKey in Hq2Daemon without exposing the key in DaemonSnapshot", async () => {
-    const hq2Home = makeTempDir("hq2-ms-cfgkey-");
+  it("isolated empty-env daemon: empty shell sends 0 provideEnv calls; TYPESAFE_API_KEY local socket handoff works strictly in memory with zero canary on disk/snapshot/analytics/logs", async () => {
+    const CANARY = "sk-canary-typesafe-9842-never-on-disk";
+    const hq2Home = makeTempDir("hq2-jev-ts-");
     writeFileSync(
       join(hq2Home, "config.json"),
       JSON.stringify({
-        jev: { apiKey: "cfg-secret-jev-key-999" },
+        analytics: { enabled: true },
+        mentionSuggestions: { enabled: true, scope: "all_and_peers" },
+      }),
+    );
+    let fetchCalls = 0;
+    let seenAuth = "";
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      env: {},
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      mentionSuggestFetch: async (_url, init) => {
+        fetchCalls += 1;
+        seenAuth = String((init?.headers as Record<string, string>)?.Authorization ?? "");
+        return makeJevResponse("Agent-B", 0.95);
+      },
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.shutdown());
+    if (process.platform !== "win32") {
+      expect(statSync(daemon.socketPath).mode & 0o777).toBe(0o600);
+    }
+    seedTwoMemberTeam(daemon);
+
+    const client = new Hq2Client({ hq2Home, autoStart: false, autoReconnect: false });
+    await client.connect();
+    cleanups.push(() => client.close());
+
+    const liveSnapshots: DaemonSnapshot[] = [];
+    const unsub = client.onEvent((evt: DaemonEvent) => {
+      if (evt.type === "snapshot") liveSnapshots.push(evt.snapshot);
+    });
+    cleanups.push(unsub);
+
+    // 1. Daemon started with empty env -> mentionSuggestionsHasKey === false & 0 HTTP calls
+    const snapBefore = await client.snapshot();
+    expect(snapBefore.mentionSuggestionsHasKey).toBe(false);
+    expect(
+      await client.call("composer.suggestMention", {
+        teamId: TEAM.id,
+        draft: "Can you double-check the payment retry metrics?",
+      }),
+    ).toBeNull();
+    expect(fetchCalls).toBe(0);
+
+    // 2. Empty-shell client connect -> makes 0 daemon.provideEnv calls and leaves hasKey false
+    const callSpy = vi.spyOn(client, "call");
+    expect(await forwardJevEnvToDaemon(client, {})).toBe(false);
+    expect(await forwardJevEnvToDaemon(client, { PATH: "/usr/bin", OPENAI_API_KEY: "sk-other" })).toBe(
+      false,
+    );
+    expect(callSpy).not.toHaveBeenCalled();
+    expect((await client.snapshot()).mentionSuggestionsHasKey).toBe(false);
+
+    // 3. Non-allow-listed keys passed directly to daemon.provideEnv are ignored
+    const rejected = await client.call<{ accepted: boolean; mentionSuggestionsHasKey: boolean }>(
+      "daemon.provideEnv",
+      {
+        env: {
+          PATH: "/evil/bin",
+          OPENAI_API_KEY: "sk-nope",
+          TYPESAFE_API_KEY: "   ",
+        },
+      },
+    );
+    expect(rejected).toEqual({ accepted: false, mentionSuggestionsHasKey: false });
+    expect(liveSnapshots).toHaveLength(0);
+
+    // 4. Local socket handoff with dummy canary key via TYPESAFE_API_KEY
+    const accepted = await forwardJevEnvToDaemon(client, {
+      TYPESAFE_API_KEY: CANARY,
+      UNRELATED_SECRET: "should-never-be-sent",
+    });
+    expect(accepted).toBe(true);
+
+    // Wait briefly for broadcast snapshot event over the local Unix socket
+    await new Promise((r) => setTimeout(r, 30));
+    expect(liveSnapshots.some((s) => s.mentionSuggestionsHasKey === true)).toBe(true);
+
+    const snapAfter = await client.snapshot();
+    expect(snapAfter.mentionSuggestionsHasKey).toBe(true);
+    expect(JSON.stringify(snapAfter)).not.toContain(CANARY);
+
+    // suggestMention succeeds with mock HTTP using the in-memory canary key
+    const res = await client.call<{ targetName: string; insertText: string } | null>(
+      "composer.suggestMention",
+      {
+        teamId: TEAM.id,
+        draft: "Can you double-check the payment retry metrics?",
+      },
+    );
+    expect(fetchCalls).toBe(1);
+    expect(seenAuth).toBe(`Bearer ${CANARY}`);
+    expect(res?.targetName).toBe("trane");
+
+    // Persist config & state + record analytics to ensure zero leakage across every file on disk
+    await daemon.updateConfig({ mentionSuggestions: { enabled: true, scope: "all_and_peers" } });
+    recordAnalyticsEvent(
+      {
+        type: "mention_hint_shown",
+        src: "tui",
+        ui: "redesign",
+        targetKind: "peer",
+        confidenceBucket: "0.95+",
+        latencyMs: 85,
+      },
+      { hq2Home, configEnabled: true },
+    );
+
+    // Canary MUST be absent from config.json, state.json, DaemonSnapshot JSON, analytics, and logs!
+    expect(JSON.stringify(daemon.getSnapshot())).not.toContain(CANARY);
+    expect(JSON.stringify(liveSnapshots)).not.toContain(CANARY);
+    const allDiskContent = collectAllFilesText(hq2Home);
+    expect(allDiskContent).not.toContain(CANARY);
+    expect(allDiskContent).not.toContain("should-never-be-sent");
+  });
+
+  it("local socket handoff via JEV_API_KEY alias works strictly in memory with zero canary on disk/snapshot/analytics/logs", async () => {
+    const CANARY_ALIAS = "sk-canary-jev-alias-7731-never-on-disk";
+    const hq2Home = makeTempDir("hq2-jev-al-");
+    writeFileSync(
+      join(hq2Home, "config.json"),
+      JSON.stringify({
+        analytics: { enabled: true },
         mentionSuggestions: { enabled: true, scope: "all_and_peers" },
       }),
     );
     let seenAuth = "";
     const daemon = new Hq2Daemon({
       hq2Home,
+      env: {},
       tmux: makeFakeTmux(),
       enableBoardPolling: false,
       enablePlugins: false,
@@ -195,30 +432,144 @@ describe("Mention suggestions config & daemon RPC", () => {
         return makeJevResponse("Agent-B", 0.94);
       },
     });
+    await daemon.start();
+    cleanups.push(() => daemon.shutdown());
+    if (process.platform !== "win32") {
+      expect(statSync(daemon.socketPath).mode & 0o777).toBe(0o600);
+    }
+    seedTwoMemberTeam(daemon);
+
+    const client = new Hq2Client({ hq2Home, autoStart: false, autoReconnect: false });
+    await client.connect();
+    cleanups.push(() => client.close());
+
+    expect((await client.snapshot()).mentionSuggestionsHasKey).toBe(false);
+
+    const accepted = await forwardJevEnvToDaemon(client, { JEV_API_KEY: CANARY_ALIAS });
+    expect(accepted).toBe(true);
+
+    const snap = await client.snapshot();
+    expect(snap.mentionSuggestionsHasKey).toBe(true);
+    expect(JSON.stringify(snap)).not.toContain(CANARY_ALIAS);
+
+    const res = await client.call<{ targetName: string } | null>("composer.suggestMention", {
+      teamId: TEAM.id,
+      draft: "Can you inspect the staging webhook timeout?",
+    });
+    expect(seenAuth).toBe(`Bearer ${CANARY_ALIAS}`);
+    expect(res?.targetName).toBe("trane");
+
+    await daemon.updateConfig({ mentionSuggestions: { enabled: true, scope: "all_and_peers" } });
+    recordAnalyticsEvent(
+      {
+        type: "mention_hint_accepted",
+        src: "tui",
+        ui: "redesign",
+        targetKind: "peer",
+        confidenceBucket: "0.90-0.94",
+        latencyMs: 90,
+      },
+      { hq2Home, configEnabled: true },
+    );
+
+    const allDiskContent = collectAllFilesText(hq2Home);
+    expect(allDiskContent).not.toContain(CANARY_ALIAS);
+  });
+
+  it("daemon process.env key always wins and is never overwritten by daemon.provideEnv", async () => {
+    const DAEMON_KEY = "sk-daemon-env-owner-key-111";
+    const CLIENT_KEY = "sk-client-forwarded-key-222";
+    const hq2Home = makeTempDir("hq2-jev-win-");
+    writeFileSync(
+      join(hq2Home, "config.json"),
+      JSON.stringify({
+        mentionSuggestions: { enabled: true, scope: "all_and_peers" },
+      }),
+    );
+    let seenAuth = "";
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      env: { JEV_API_KEY: DAEMON_KEY },
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      mentionSuggestFetch: async (_url, init) => {
+        seenAuth = String((init?.headers as Record<string, string>)?.Authorization ?? "");
+        return makeJevResponse("Agent-B", 0.96);
+      },
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.shutdown());
+    if (process.platform !== "win32") {
+      expect(statSync(daemon.socketPath).mode & 0o777).toBe(0o600);
+    }
+    seedTwoMemberTeam(daemon);
+
+    const client = new Hq2Client({ hq2Home, autoStart: false, autoReconnect: false });
+    await client.connect();
+    cleanups.push(() => client.close());
+
+    const provideRes = await client.call<{ accepted: boolean; mentionSuggestionsHasKey: boolean }>(
+      "daemon.provideEnv",
+      { env: { TYPESAFE_API_KEY: CLIENT_KEY } },
+    );
+    expect(provideRes).toEqual({ accepted: false, mentionSuggestionsHasKey: true });
+
+    const res = await client.call<{ targetName: string } | null>("composer.suggestMention", {
+      teamId: TEAM.id,
+      draft: "Can you verify the webhook retry implementation?",
+    });
+    expect(res?.targetName).toBe("trane");
+    expect(seenAuth).toBe(`Bearer ${DAEMON_KEY}`);
+    expect(seenAuth).not.toContain(CLIENT_KEY);
+  });
+
+  it("hq2 restart forwards caller-shell Jev key in memory after daemon is reachable (and skips when shell is empty)", async () => {
+    const CANARY_RESTART = "sk-canary-restart-handoff-5519";
+    const hq2Home = makeTempDir("hq2-jev-rst-");
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      env: {},
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    await daemon.start();
     cleanups.push(() => daemon.shutdown());
 
-    const snap = daemon.getSnapshot();
-    expect(snap.mentionSuggestionsHasKey).toBe(true);
-    expect(JSON.stringify(snap)).not.toContain("cfg-secret-jev-key-999");
+    expect(daemon.getSnapshot().mentionSuggestionsHasKey).toBe(false);
 
-    const internalState = (daemon as unknown as { state: { teams: Team[]; sessions: AgentSession[] } }).state;
-    internalState.teams.push(TEAM);
-    const s1 = makeSession({ id: "s-c1", name: "miles", boardProfile: "hq2-payments-miles" });
-    const s2 = makeSession({
-      id: "s-c2",
-      name: "trane",
-      boardProfile: "hq2-payments-trane",
-      createdAt: "2026-12-01T00:00:02.000Z",
+    // Empty shell restart -> leaves hasKey false
+    await handleDaemonRestart(["--force-restart"], {
+      hq2Home,
+      platform: "darwin",
+      env: {},
+      inspectSupervisor: async () => ({
+        kind: "unmanaged",
+        reason: "service_not_installed",
+      }),
+      readPid: () => ({ pid: null, alive: false, sandboxBlocked: false }),
+      waitForUnmanagedReady: async () => process.pid,
     });
-    internalState.sessions.push(s1, s2);
-    daemon.workspaceStore.setPointPerson(`team:${TEAM.id}`, s1.id);
+    expect(daemon.getSnapshot().mentionSuggestionsHasKey).toBe(false);
 
-    const res = await daemon.suggestMention({
-      teamId: TEAM.id,
-      draft: "Can you double-check the payment retry metrics?",
+    // Shell with TYPESAFE_API_KEY -> forwards in memory over the local socket after restart
+    await handleDaemonRestart(["--force-restart"], {
+      hq2Home,
+      platform: "darwin",
+      env: { TYPESAFE_API_KEY: CANARY_RESTART },
+      inspectSupervisor: async () => ({
+        kind: "unmanaged",
+        reason: "service_not_installed",
+      }),
+      readPid: () => ({ pid: null, alive: false, sandboxBlocked: false }),
+      waitForUnmanagedReady: async () => process.pid,
     });
-    expect(seenAuth).toBe("Bearer cfg-secret-jev-key-999");
-    expect(res?.targetName).toBe("trane");
+    expect(daemon.getSnapshot().mentionSuggestionsHasKey).toBe(true);
+    expect(JSON.stringify(daemon.getSnapshot())).not.toContain(CANARY_RESTART);
+    expect(collectAllFilesText(hq2Home)).not.toContain(CANARY_RESTART);
   });
 
   it("exposes mentionSuggestions defaults & hasKey on DaemonSnapshot without leaking the API key and persists via config.update", async () => {
@@ -258,7 +609,7 @@ describe("Mention suggestions config & daemon RPC", () => {
   it("writes global ~/.hq2/config.json with mode 0o600 and preserves 0o600 across subsequent Settings/config saves", async () => {
     const hq2Home = makeTempDir("hq2-ms-mode600-");
     const configPath = join(hq2Home, "config.json");
-    saveGlobalHq2Config({ jev: { apiKey: "secret-0600-key" } }, hq2Home);
+    saveGlobalHq2Config({ analytics: { enabled: true } }, hq2Home);
     if (process.platform !== "win32") {
       expect(statSync(configPath).mode & 0o777).toBe(0o600);
     }
@@ -277,7 +628,7 @@ describe("Mention suggestions config & daemon RPC", () => {
       expect(statSync(configPath).mode & 0o777).toBe(0o600);
     }
     const saved = JSON.parse(readFileSync(configPath, "utf8"));
-    expect(saved.jev).toEqual({ apiKey: "secret-0600-key" });
+    expect(saved.analytics).toEqual({ enabled: true });
     expect(saved.mentionSuggestions).toEqual({ enabled: true, scope: "all_and_peers" });
   });
 

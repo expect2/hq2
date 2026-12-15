@@ -70,6 +70,11 @@ export interface Hq2ClientOptions {
   reconnectIntervalMs?: number;
   /** Optional supervisor inspection/nudge/spawn overrides (primarily for testing and platform injection). */
   supervisor?: DaemonSupervisorHooks;
+  /** Optional best-effort hook invoked right after each successful socket handshake (before reconnect snapshot refresh). */
+  onConnected?: (
+    peer: { call<T = unknown>(method: string, params?: unknown, timeoutMs?: number): Promise<T> },
+    meta: { isReconnect: boolean },
+  ) => Promise<void> | void;
 }
 
 export interface DaemonEndpoint {
@@ -554,6 +559,7 @@ export class Hq2Client {
   private readonly autoReconnect: boolean;
   private readonly reconnectIntervalMs: number;
   private readonly supervisorHooks?: DaemonSupervisorHooks;
+  private readonly onConnected?: Hq2ClientOptions["onConnected"];
   private readonly eventListeners = new Set<(event: DaemonEvent) => void>();
   private closedByUser = false;
   private hasConnectedOnce = false;
@@ -571,6 +577,7 @@ export class Hq2Client {
     this.autoReconnect = options?.autoReconnect ?? true;
     this.reconnectIntervalMs = Math.max(25, options?.reconnectIntervalMs ?? 200);
     this.supervisorHooks = options?.supervisor;
+    this.onConnected = options?.onConnected;
   }
 
   get handshake(): Hq2HandshakePayload | null {
@@ -887,6 +894,14 @@ export class Hq2Client {
             this.scheduleReconnect();
           }
         });
+
+        if (this.onConnected) {
+          try {
+            await this.onConnected(peer, { isReconnect: wasReconnect });
+          } catch {
+            // Best-effort hook must never break a healthy daemon connection
+          }
+        }
 
         if (wasReconnect && this.eventListeners.size > 0) {
           void this.emitFreshSnapshot(peer);
