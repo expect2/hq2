@@ -1,8 +1,8 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { loadHq2Config } from "../src/daemon/config.js";
+import { loadHq2Config, saveGlobalHq2Config } from "../src/daemon/config.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import {
   assertCleanForJev,
@@ -253,6 +253,32 @@ describe("Mention suggestions config & daemon RPC", () => {
       scope: "all_only",
       threshold: 0.94,
     });
+  });
+
+  it("writes global ~/.hq2/config.json with mode 0o600 and preserves 0o600 across subsequent Settings/config saves", async () => {
+    const hq2Home = makeTempDir("hq2-ms-mode600-");
+    const configPath = join(hq2Home, "config.json");
+    saveGlobalHq2Config({ jev: { apiKey: "secret-0600-key" } }, hq2Home);
+    if (process.platform !== "win32") {
+      expect(statSync(configPath).mode & 0o777).toBe(0o600);
+    }
+
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    cleanups.push(() => daemon.shutdown());
+
+    await daemon.updateConfig({ mentionSuggestions: { enabled: true, scope: "all_and_peers" } });
+    if (process.platform !== "win32") {
+      expect(statSync(configPath).mode & 0o777).toBe(0o600);
+    }
+    const saved = JSON.parse(readFileSync(configPath, "utf8"));
+    expect(saved.jev).toEqual({ apiKey: "secret-0600-key" });
+    expect(saved.mentionSuggestions).toEqual({ enabled: true, scope: "all_and_peers" });
   });
 
   it("handles composer.suggestMention end-to-end on Hq2Daemon and excludes open decision threads", async () => {

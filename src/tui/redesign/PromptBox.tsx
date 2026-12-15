@@ -303,18 +303,7 @@ export const PromptBox = memo(function PromptBox({
   const innerW = Math.max(20, width - 4);
   const editorWidth = Math.max(12, width - 5);
   const clampedMaxLines = Math.max(3, Math.min(8, maxLines));
-  // The longest label that fits the box in full; a cut label could say something untrue.
   const labelRoom = innerW - 2;
-  const labelText =
-    innerW < 62
-      ? audience.compactLabel
-      : displayWidth(audience.label) <= labelRoom
-        ? audience.label
-        : audience.mediumLabel && displayWidth(audience.mediumLabel) <= labelRoom
-          ? audience.mediumLabel
-          : displayWidth(audience.compactLabel) <= labelRoom
-            ? audience.compactLabel
-            : audience.label;
   const labelColor =
     audience.tone === "warn"
       ? T.warn
@@ -377,6 +366,18 @@ export const PromptBox = memo(function PromptBox({
       : overflowBadge
         ? overflowBadgeWidth + 3
         : 0;
+  // Pick the longest audience label that fits the remaining left-side room in full (no mid-word clipping).
+  const effectiveLabelRoom = Math.max(16, labelRoom - rightReserve);
+  const labelText =
+    innerW < 62
+      ? audience.compactLabel
+      : displayWidth(audience.label) <= effectiveLabelRoom
+        ? audience.label
+        : audience.mediumLabel && displayWidth(audience.mediumLabel) <= effectiveLabelRoom
+          ? audience.mediumLabel
+          : displayWidth(audience.compactLabel) <= effectiveLabelRoom
+            ? audience.compactLabel
+            : audience.label;
 
   return (
     <box flexDirection="column" flexShrink={0} width={width} backgroundColor={T.paper}>

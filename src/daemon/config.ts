@@ -88,7 +88,7 @@ export function loadHq2Config(options?: { hq2Home?: string; repoRoot?: string })
 
 export function saveGlobalHq2Config(config: Hq2Config, hq2Home?: string): void {
   const paths = getHq2Paths(hq2Home);
-  writeJsonAtomic(paths.configPath, config);
+  writeJsonAtomic(paths.configPath, config, { mode: 0o600 });
 }
 
 function mergeBoardConfig(a?: BoardConfig, b?: BoardConfig): BoardConfig | undefined {

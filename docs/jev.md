@@ -21,14 +21,11 @@ This feature is strictly **opt-in** and gated behind a shared key check (`jevAva
 
 ### 1. Provide a Jev API key
 
-Set `TYPESAFE_API_KEY` (or `JEV_API_KEY`) in the environment where `hq2d` runs:
+> **Important for managed installs (macOS LaunchAgent / Linux systemd):** Exporting an environment variable in your shell and running `hq2 restart` does **not** pass that variable into a launchd- or systemd-managed `hq2d` service.
 
-```bash
-export TYPESAFE_API_KEY="your-key-here"
-hq2 restart
-```
+**Option A — Global `~/.hq2/config.json` (recommended for managed installs):**
 
-Alternatively, store the key in global `~/.hq2/config.json` (never in a repository's `.hq2/config.json`; `hq2` ignores repo-level `jev` and `mentionSuggestions` settings and never exposes keys in snapshots or logs):
+Add `jev.apiKey` to your global `~/.hq2/config.json` (never a repository's `.hq2/config.json`; `hq2` ignores repo-level `jev` and `mentionSuggestions` settings, preserves `0600` permissions on every save, and never exposes keys in snapshots or logs):
 
 ```json
 {
@@ -43,12 +40,27 @@ Alternatively, store the key in global `~/.hq2/config.json` (never in a reposito
 }
 ```
 
-### 2. Enable in Settings
+Lock file permissions and restart the daemon:
 
-Open **Settings** (`S`) → **Appearance**:
+```bash
+chmod 600 ~/.hq2/config.json
+hq2 restart
+```
 
-- **Mention hints:** Toggle `on` (shows `needs a Jev API key` if no key is configured).
-- **Mention scope:** Choose `all & peers` (default) or `@all only`.
+**Option B — Environment variable (for foreground/shell-started daemons or service environment files):**
+
+```bash
+export TYPESAFE_API_KEY="your-key-here"   # or JEV_API_KEY
+hq2 daemon                                # or configure in your launchd/systemd service env file
+```
+
+### 2. Verify key detection and enable in Settings
+
+Open **Settings (`S`) → Appearance**:
+
+- Check the **Mention hints** row: it confirms when a key is detected (`TYPESAFE_API_KEY / JEV_API_KEY detected` / `TYPESAFE/JEV API key detected`) or displays `needs a Jev API key` if `hq2d` does not see a key.
+- Toggle **Mention hints** to `on`.
+- Pick **Mention scope**: `all & peers` (default) or `@all only`.
 
 ---
 
