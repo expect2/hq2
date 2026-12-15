@@ -39,6 +39,7 @@ export type MentionFetchLike = (
 }>;
 
 export interface AliasedSeat {
+  seat: string;
   alias: string;
   session: AgentSession;
   isDefaultLead: boolean;
@@ -237,11 +238,15 @@ export function buildAliasedRoster(
     })
     .slice(0, 26);
 
-  return eligible.map((session, idx) => ({
-    alias: `Agent-${String.fromCharCode(65 + idx)}`,
-    session,
-    isDefaultLead: Boolean(pointPersonId && session.id === pointPersonId),
-  }));
+  return eligible.map((session, idx) => {
+    const seat = String.fromCharCode(65 + idx);
+    return {
+      seat,
+      alias: `Agent-${seat}`,
+      session,
+      isDefaultLead: Boolean(pointPersonId && session.id === pointPersonId),
+    };
+  });
 }
 
 /**
@@ -505,7 +510,7 @@ export function assertCleanForJev(
 
 function resolveAliasedAuthor(msg: BoardMessage, ctx: RedactionContext): string {
   const by = msg.by;
-  if (!by) return "Human";
+  if (!by || by.external) return "Operator";
   const candidates = [by.profile, by.name, by.handle, by.id]
     .map((v) => v?.trim().replace(/^@?(?:hq2\/)?/i, "").toLowerCase())
     .filter((v): v is string => Boolean(v));
@@ -521,26 +526,49 @@ function resolveAliasedAuthor(msg: BoardMessage, ctx: RedactionContext): string 
       }
     }
   }
-  if (by.profile && by.profile.trim().length > 0 && !by.external) {
+  const rawProfile = by.profile?.trim().replace(/^@?(?:hq2\/)?/i, "").toLowerCase();
+  if (rawProfile === "hq2" || rawProfile === "system") {
+    return "System";
+  }
+  if (by.profile && by.profile.trim().length > 0) {
     const redacted = redactTextForJev(by.profile, ctx).trim();
     return redacted || "Peer";
   }
-  return "Human";
+  return "Operator";
 }
 
+export interface HybridHistoryWindowResult {
+  messageKind: "new_thread_opening_post" | "in_thread_followup";
+  threadRoot: string;
+  historyTurns: string[];
+  totalChars: number;
+}
+
+export const NEW_THREAD_ROOT_PLACEHOLDER =
+  "(new thread root — this message is the opening post)";
+export const NEW_THREAD_HISTORY_PLACEHOLDER = "(none — this is a brand-new thread)";
+
 /**
- * Builds the Hybrid History Window strictly before `nowMs`:
+ * Builds the structured Hybrid History Window strictly before `nowMs`:
  * - Root up to 1,200 chars
  * - Last 12 prior turns in full (compact fenced code >260 chars to [code] & tables to [table], cap 2,200 chars each)
  * - Up to 120 older turns smart-trimmed (<=340 chars each)
+ * - Turns formatted as `[Agent-B, 4m ago] ...` / `[Operator, 2m ago] ...` / `[System, 1m ago] ...`
  * - Total history budget: 42,000 chars.
  */
 export function buildHybridHistoryWindow(
   messages: readonly BoardMessage[],
   ctx: RedactionContext,
   nowMs = Date.now(),
-): string {
-  if (!messages || messages.length === 0) return "";
+): HybridHistoryWindowResult {
+  if (!messages || messages.length === 0) {
+    return {
+      messageKind: "new_thread_opening_post",
+      threadRoot: NEW_THREAD_ROOT_PLACEHOLDER,
+      historyTurns: [],
+      totalChars: 0,
+    };
+  }
 
   // Strictly before now
   const eligible = messages
@@ -554,103 +582,82 @@ export function buildHybridHistoryWindow(
     })
     .map((entry) => entry.msg);
 
-  if (eligible.length === 0) return "";
+  if (eligible.length === 0) {
+    return {
+      messageKind: "new_thread_opening_post",
+      threadRoot: NEW_THREAD_ROOT_PLACEHOLDER,
+      historyTurns: [],
+      totalChars: 0,
+    };
+  }
 
   const root = eligible[0]!;
-  const rootAuthor = resolveAliasedAuthor(root, ctx);
-  const rootBody = truncateText(
+  const threadRoot = truncateText(
     compactMarkdownForHistory(redactTextForJev(root.text, ctx)),
     HYBRID_ROOT_MAX_CHARS,
   );
-  const rootBlock = `[ROOT] ${rootAuthor}: ${rootBody}`;
 
-  const priorTurns = eligible.slice(1);
-  if (priorTurns.length === 0) {
-    return truncateText(rootBlock, HYBRID_TOTAL_HISTORY_BUDGET);
-  }
+  // Build newest backward so recent 12 turns get full text first, then up to 120 older turns fit remaining budget
+  const selectedRev: string[] = [];
+  let usedChars = threadRoot.length;
 
-  const splitIdx = Math.max(0, priorTurns.length - HYBRID_RECENT_FULL_TURNS);
-  const recentRaw = priorTurns.slice(splitIdx);
-  const olderRaw = priorTurns.slice(0, splitIdx).slice(-HYBRID_OLDER_MAX_TURNS);
-
-  const recentBlocks = recentRaw.map((m, i) => {
-    const author = resolveAliasedAuthor(m, ctx);
+  const recentStart = Math.max(0, eligible.length - HYBRID_RECENT_FULL_TURNS);
+  for (let k = eligible.length - 1; k >= recentStart; k -= 1) {
+    const m = eligible[k]!;
+    const speaker = resolveAliasedAuthor(m, ctx);
+    const ts = Date.parse(m.createdAt);
+    const ageMin = Number.isFinite(ts) ? Math.max(0, Math.round((nowMs - ts) / 60_000)) : 0;
     const body = truncateText(
       compactMarkdownForHistory(redactTextForJev(m.text, ctx)),
       HYBRID_FULL_TURN_MAX_CHARS,
     );
-    const turnNum = splitIdx + i + 1;
-    return `[T${turnNum}] ${author}: ${body}`;
-  });
-
-  const olderBlocks = olderRaw.map((m, i) => {
-    const author = resolveAliasedAuthor(m, ctx);
-    const body = smartTrimOlderTurn(redactTextForJev(m.text, ctx), HYBRID_OLDER_TURN_MAX_CHARS);
-    const turnNum = Math.max(0, splitIdx - olderRaw.length) + i + 1;
-    return `[T${turnNum}] ${author}: ${body}`;
-  });
-
-  // Fit within 42,000-char total budget: prioritize root + last 12 full turns, then most-recent older turns
-  const recentSection = recentBlocks.join("\n");
-  const baseLength = rootBlock.length + (recentSection ? 1 + recentSection.length : 0);
-
-  if (baseLength >= HYBRID_TOTAL_HISTORY_BUDGET) {
-    const combined = recentSection ? `${rootBlock}\n${recentSection}` : rootBlock;
-    return truncateText(combined, HYBRID_TOTAL_HISTORY_BUDGET);
-  }
-
-  let remaining = HYBRID_TOTAL_HISTORY_BUDGET - baseLength;
-  const keptOlderReversed: string[] = [];
-  for (let i = olderBlocks.length - 1; i >= 0; i -= 1) {
-    const block = olderBlocks[i]!;
-    const cost = block.length + 1; // leading "\n"
-    if (cost <= remaining) {
-      keptOlderReversed.push(block);
-      remaining -= cost;
-    } else {
+    const turn = `[${speaker}, ${ageMin}m ago] ${body}`;
+    if (usedChars + turn.length > HYBRID_TOTAL_HISTORY_BUDGET) {
+      const remaining = HYBRID_TOTAL_HISTORY_BUDGET - usedChars;
+      if (remaining > 32) {
+        selectedRev.push(truncateText(turn, remaining));
+        usedChars += Math.min(turn.length, remaining);
+      }
       break;
     }
+    selectedRev.push(turn);
+    usedChars += turn.length;
   }
-  keptOlderReversed.reverse();
 
-  const sections: string[] = [rootBlock];
-  if (keptOlderReversed.length > 0) {
-    sections.push(keptOlderReversed.join("\n"));
+  const olderFloor = Math.max(0, recentStart - HYBRID_OLDER_MAX_TURNS);
+  for (let k = recentStart - 1; k >= olderFloor; k -= 1) {
+    const m = eligible[k]!;
+    const speaker = resolveAliasedAuthor(m, ctx);
+    const ts = Date.parse(m.createdAt);
+    const ageMin = Number.isFinite(ts) ? Math.max(0, Math.round((nowMs - ts) / 60_000)) : 0;
+    const body = smartTrimOlderTurn(redactTextForJev(m.text, ctx), HYBRID_OLDER_TURN_MAX_CHARS);
+    const turn = `[${speaker}, ${ageMin}m ago] ${body}`;
+    if (usedChars + turn.length > HYBRID_TOTAL_HISTORY_BUDGET) {
+      break;
+    }
+    selectedRev.push(turn);
+    usedChars += turn.length;
   }
-  if (recentSection) {
-    sections.push(recentSection);
-  }
-  return sections.join("\n");
+
+  return {
+    messageKind: "in_thread_followup",
+    threadRoot,
+    historyTurns: selectedRev.reverse(),
+    totalChars: usedChars,
+  };
 }
 
-function summarizeStatusForJev(status: AgentSession["status"]): string {
-  switch (status) {
-    case "working":
-      return "working";
-    case "waiting_for_input":
-      return "waiting_for_input";
-    case "quota_limited":
-      return "quota_limited";
-    case "completed":
-      return "idle";
-    default:
-      return "inactive";
-  }
-}
-
-function buildTeammateRosterSummary(
+function buildTeammateContext(
   seats: readonly AliasedSeat[],
   ctx: RedactionContext,
   teamHelpers: readonly AgentSession[],
   recentThreads: readonly BoardThreadSummary[],
-): { rosterBlock: string; criteria: Record<string, string> } {
-  const lines: string[] = [];
+): { activeTeammates: Record<string, string>; criteria: Record<string, string> } {
+  const activeTeammates: Record<string, string> = {};
   const criteria: Record<string, string> = {};
 
   for (const seat of seats) {
     const s = seat.session;
-    const status = summarizeStatusForJev(s.status);
-    const role = s.role ? truncateText(redactTextForJev(s.role, ctx), 80) : "";
 
     // Active/recent helpers owned by this teammate
     const ownedHelpers = teamHelpers
@@ -690,32 +697,27 @@ function buildTeammateRosterSummary(
       .slice(0, 4)
       .map((th) => truncateText(redactTextForJev(th.title || th.preview || "thread", ctx), 70));
 
-    const parts: string[] = [
-      seat.isDefaultLead ? `${seat.alias} (default lead)` : seat.alias,
-      `status: ${status}`,
-    ];
-    if (role) parts.push(`role: ${role}`);
-    if (ownedHelpers.length > 0) parts.push(`helpers: ${ownedHelpers.join("; ")}`);
-    if (drivenThreads.length > 0) parts.push(`recent threads: ${drivenThreads.join("; ")}`);
+    const summaryParts: string[] = [];
+    if (seat.isDefaultLead) {
+      summaryParts.push("Team consolidator / default point person");
+    }
+    if (ownedHelpers.length > 0) {
+      summaryParts.push(`Active/recent helpers: ${ownedHelpers.join("; ")}`);
+    }
+    if (drivenThreads.length > 0) {
+      summaryParts.push(`Recent threads driven: ${drivenThreads.join(" | ")}`);
+    }
+    const seatSummary = summaryParts.length > 0 ? summaryParts.join(". ") : "Active peer teammate.";
 
-    lines.push(`- ${parts.join(" | ")}`);
-
-    const critParts: string[] = [
-      seat.isDefaultLead
-        ? "Default point person (receives unmentioned messages automatically)"
-        : "Active teammate",
-      `status ${status}`,
-    ];
-    if (role) critParts.push(`role ${role}`);
-    if (ownedHelpers.length > 0) critParts.push(`helpers: ${ownedHelpers.join(", ")}`);
-    if (drivenThreads.length > 0) critParts.push(`recent threads: ${drivenThreads.join(", ")}`);
-    criteria[seat.alias] = critParts.join("; ");
+    activeTeammates[seat.alias] = seatSummary;
+    criteria[seat.seat] =
+      `Address Agent-${seat.seat} directly because incoming_operator_message follows up on, approves, questions, or assigns work matching Agent-${seat.seat}'s own recent turn, proposal, artifact, helper, or active thread ownership. ${seatSummary}`;
   }
 
   criteria.ALL =
-    "All active seats should weigh in or act together (group-wide question, group decision, status check, or multi-seat broadcast)";
+    "Address ALL teammates together because incoming_operator_message invites the entire team to brainstorm, critique, weigh in, reach consensus, or act on a broad team-wide prompt rather than one specific teammate's work.";
 
-  return { rosterBlock: lines.join("\n"), criteria };
+  return { activeTeammates, criteria };
 }
 
 function resolvePeerInsertText(
@@ -737,16 +739,39 @@ function resolvePeerInsertText(
   return `@${member.name} `;
 }
 
-function parseJevChoiceResponse(payload: unknown): { choice: string; confidence: number } | null {
+export function parseJevChoiceResponse(
+  payload: unknown,
+): { choice: string; confidence: number } | null {
   if (!payload || typeof payload !== "object") return null;
   const obj = payload as Record<string, unknown>;
   const answers = (obj.answers ?? obj.results) as Record<string, unknown> | undefined;
   if (!answers || typeof answers !== "object") return null;
 
-  const entry = (answers.recipient ?? Object.values(answers)[0]) as
+  const entry = (answers.target ?? answers.recipient ?? Object.values(answers)[0]) as
     | Record<string, unknown>
     | undefined;
   if (!entry || typeof entry !== "object") return null;
+
+  // Prefer calibrated softmax probabilities (Hybrid M1 scores on max(probabilities))
+  if (
+    entry.probabilities &&
+    typeof entry.probabilities === "object" &&
+    !Array.isArray(entry.probabilities)
+  ) {
+    let topKey = "";
+    let topProb = -Infinity;
+    for (const [rawKey, rawVal] of Object.entries(entry.probabilities as Record<string, unknown>)) {
+      const key = rawKey.trim();
+      if (!key) continue;
+      if (typeof rawVal === "number" && Number.isFinite(rawVal) && rawVal > topProb) {
+        topKey = key;
+        topProb = rawVal;
+      }
+    }
+    if (topKey && Number.isFinite(topProb)) {
+      return { choice: topKey, confidence: topProb };
+    }
+  }
 
   const choice =
     typeof entry.choice === "string"
@@ -756,17 +781,10 @@ function parseJevChoiceResponse(payload: unknown): { choice: string; confidence:
         : "";
   if (!choice) return null;
 
-  const probs =
-    entry.probabilities && typeof entry.probabilities === "object"
-      ? (entry.probabilities as Record<string, unknown>)
-      : undefined;
-
-  let confidence = NaN;
-  if (typeof entry.confidence === "number" && Number.isFinite(entry.confidence)) {
-    confidence = entry.confidence;
-  } else if (probs && typeof probs[choice] === "number" && Number.isFinite(probs[choice])) {
-    confidence = probs[choice] as number;
-  }
+  const confidence =
+    typeof entry.confidence === "number" && Number.isFinite(entry.confidence)
+      ? entry.confidence
+      : NaN;
 
   if (!Number.isFinite(confidence)) return null;
   return { choice, confidence };
@@ -824,40 +842,33 @@ export async function suggestMentionWithJev(
     });
 
     const nowMs = input.nowMs ?? Date.now();
-    const historyWindow = buildHybridHistoryWindow(input.threadMessages ?? [], redactionCtx, nowMs);
-    const { rosterBlock, criteria } = buildTeammateRosterSummary(
+    const history = buildHybridHistoryWindow(input.threadMessages ?? [], redactionCtx, nowMs);
+    const { activeTeammates, criteria } = buildTeammateContext(
       activeSeats,
       redactionCtx,
       input.teamHelpers ?? [],
       input.recentThreads ?? [],
     );
 
-    const defaultSeat = activeSeats.find((s) => s.isDefaultLead);
     const redactedDraft = redactTextForJev(input.draft.trim(), redactionCtx);
 
-    const stateSections: string[] = [
-      "ROSTER (active seats):",
-      rosterBlock,
-    ];
-    if (historyWindow) {
-      stateSections.push("", "THREAD HISTORY (strictly before now):", historyWindow);
-    }
-    stateSections.push(
-      "",
-      defaultSeat
-        ? `HUMAN UNSENT DRAFT (no @mention yet; routes to ${defaultSeat.alias} by default):`
-        : "HUMAN UNSENT DRAFT (no @mention yet):",
-      redactedDraft,
-    );
+    const state = {
+      message_kind: history.messageKind,
+      thread_root: history.threadRoot,
+      thread_history_before_message:
+        history.historyTurns.length > 0 ? history.historyTurns : [NEW_THREAD_HISTORY_PLACEHOLDER],
+      incoming_operator_message: redactedDraft,
+      active_teammates: activeTeammates,
+    };
 
     const requestBody = {
       model: JEV_MODEL,
-      state: stateSections.join("\n"),
+      state,
       questions: {
-        recipient: {
+        target: {
           type: "choice",
           instructions:
-            "Which active seat should handle the human's unsent draft message, or should it go to ALL active seats? Choose a specific seat if the draft clearly addresses that seat's area, helper, or active thread; choose ALL if every active seat should respond or act together; choose the default lead seat if no explicit mention override is needed.",
+            "Predict who the operator intends to address in incoming_operator_message (explicit @mentions have been stripped). Pick a single teammate (A/B/C/...) if the message targets one teammate's recent turn, plan, helper, artifact, or domain ownership, OR pick ALL if the message asks the whole team to weigh in, debate, converge, or act together.",
           criteria,
         },
       },
@@ -904,7 +915,8 @@ export async function suggestMentionWithJev(
     const { choice, confidence } = parsed;
     if (confidence < threshold) return null;
 
-    if (scope === "all_only" && choice !== "ALL") return null;
+    const normalizedChoice = choice.trim().toUpperCase();
+    if (scope === "all_only" && normalizedChoice !== "ALL") return null;
 
     // Re-verify live active roster after network round-trip
     const liveTeamMembers = input.getLiveTeamMembers ? input.getLiveTeamMembers() : input.teamMembers;
@@ -917,7 +929,7 @@ export async function suggestMentionWithJev(
     const liveRosterKey = computeEligibleMentionRosterKey(liveTeamMembers, livePointPersonId);
     const latencyMs = Math.max(0, Math.round(Date.now() - startedAt));
 
-    if (choice === "ALL") {
+    if (normalizedChoice === "ALL") {
       return {
         kind: "all",
         targetName: "all",
@@ -929,7 +941,11 @@ export async function suggestMentionWithJev(
       };
     }
 
-    const matchedSeat = activeSeats.find((s) => s.alias === choice);
+    const matchedSeat = activeSeats.find(
+      (s) =>
+        s.seat.toUpperCase() === normalizedChoice ||
+        s.alias.toUpperCase() === normalizedChoice,
+    );
     if (!matchedSeat) return null;
 
     // Suppress if predicted seat is already the default lead (either before or live)

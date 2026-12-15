@@ -303,6 +303,9 @@ export class BoardRouter {
   private readonly threadListCacheMs: number;
   private readonly threadListCache = new Map<string, { at: number; result: BoardThreadSummary[] }>();
   private readonly threadListInFlight = new Map<string, Promise<BoardThreadSummary[]>>();
+  private readonly suggestListRefreshInFlight = new Set<string>();
+  private readonly threadFetchedAt = new Map<string, number>();
+  private readonly threadRefreshInFlight = new Map<string, Promise<BoardThread | null>>();
   private readonly chatterByChannel = new Map<string, ChatterBucket>();
   private readonly threadParticipants = new Map<string, Set<string>>();
   private readonly threadRootMeta = new Map<
@@ -351,6 +354,9 @@ export class BoardRouter {
       this.seenMessageIds.clear();
       this.threadParticipants.clear();
       this.threadListCache.clear();
+      this.suggestListRefreshInFlight.clear();
+      this.threadFetchedAt.clear();
+      this.threadRefreshInFlight.clear();
       this.directHttp.clearCaches();
       this.resolvedBoardUrl = boardConfig?.url;
       this.resolvingBoardUrlPromise = null;
@@ -473,6 +479,135 @@ export class BoardRouter {
 
   getCachedMessage(id: string): BoardMessage | undefined {
     return this.cachedMessages.find((m) => m.id === id);
+  }
+
+  private markThreadFetched(...threadIds: Array<string | undefined>): void {
+    const now = Date.now();
+    for (const id of threadIds) {
+      const clean = id?.trim();
+      if (clean) this.threadFetchedAt.set(clean, now);
+    }
+  }
+
+  private buildCachedThread(threadId: string, tail?: number): BoardThread | null {
+    const requested = this.cachedMessages.find((m) => m.id === threadId);
+    if (!requested) return null;
+    const canonicalRootId =
+      requested.threadId?.trim() || requested.parentId?.trim() || undefined;
+    const root =
+      (canonicalRootId && canonicalRootId !== threadId
+        ? this.cachedMessages.find((m) => m.id === canonicalRootId)
+        : undefined) ?? requested;
+    const allReplies = this.cachedMessages
+      .filter((m) => m.id !== root.id && (m.threadId === root.id || m.parentId === root.id))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return {
+      ...sliceBoardThreadReplies(root, allReplies, { tail }),
+      authoritative: false,
+    };
+  }
+
+  private triggerBackgroundThreadRefresh(
+    threadId: string,
+    tail = 140,
+  ): Promise<BoardThread | null> {
+    const existing = this.threadRefreshInFlight.get(threadId);
+    if (existing) return existing;
+    const req = this.readThread(threadId, { tail })
+      .catch(() => null)
+      .finally(() => {
+        if (this.threadRefreshInFlight.get(threadId) === req) {
+          this.threadRefreshInFlight.delete(threadId);
+        }
+      });
+    this.threadRefreshInFlight.set(threadId, req);
+    void req;
+    return req;
+  }
+
+  getInFlightThreadRefresh(threadId: string): Promise<BoardThread | null> | undefined {
+    const tid = threadId.trim();
+    return tid ? this.threadRefreshInFlight.get(tid) : undefined;
+  }
+
+  /**
+   * Non-blocking cache-first thread lookup for mention suggestions (0 ms hot path).
+   * Returns root + sorted replies sliced to `tail` from `cachedMessages` immediately,
+   * and kicks off a deduplicated background `readThread()` if never fetched or stale.
+   */
+  getCachedThreadForSuggest(
+    threadId: string,
+    options?: { tail?: number; staleMs?: number },
+  ): BoardThread | null {
+    const tid = threadId.trim();
+    if (!tid) return null;
+    const tail = options?.tail ?? 140;
+    const staleMs = options?.staleMs ?? 20_000;
+
+    const cached = this.buildCachedThread(tid, tail);
+    const lastFetchedAt =
+      this.threadFetchedAt.get(cached?.root.id ?? tid) ?? this.threadFetchedAt.get(tid) ?? 0;
+    const isStale = lastFetchedAt === 0 || Date.now() - lastFetchedAt > staleMs;
+    if (isStale) {
+      this.triggerBackgroundThreadRefresh(tid, tail);
+    }
+
+    return cached;
+  }
+
+  /**
+   * Non-blocking cache-first thread list lookup for mention suggestions (0 ms hot path).
+   * Returns immediately from `threadListCache` (even if slightly expired) or synthesized
+   * from `cachedMessages`, kicking off a deduplicated background `listThreads()` if stale.
+   */
+  getCachedThreadsForSuggest(
+    channel?: string,
+    options?: { limit?: number; staleMs?: number },
+  ): BoardThreadSummary[] {
+    const normChannel = channel ? normalizeChannel(channel) : "";
+    const limit = options?.limit ?? 25;
+    const staleMs = options?.staleMs ?? 30_000;
+    const exactKey = `${normChannel}|${limit}`;
+    const now = Date.now();
+
+    let bestEntry = this.threadListCache.get(exactKey);
+    if (!bestEntry) {
+      const prefix = `${normChannel}|`;
+      for (const [k, entry] of this.threadListCache.entries()) {
+        if (!k.startsWith(prefix)) continue;
+        if (!bestEntry || entry.at > bestEntry.at) {
+          bestEntry = entry;
+        }
+      }
+    }
+
+    const isStale = !bestEntry || now - bestEntry.at > staleMs;
+    if (
+      isStale &&
+      !this.threadListInFlight.has(exactKey) &&
+      !this.suggestListRefreshInFlight.has(exactKey)
+    ) {
+      const needsFresh = Boolean(bestEntry && now - bestEntry.at < this.threadListCacheMs);
+      this.suggestListRefreshInFlight.add(exactKey);
+      void this.listThreads({
+        channel: normChannel || undefined,
+        limit,
+        ...(needsFresh ? { fresh: true } : {}),
+      })
+        .catch(() => {})
+        .finally(() => {
+          this.suggestListRefreshInFlight.delete(exactKey);
+        });
+    }
+
+    if (bestEntry) {
+      return bestEntry.result.slice(0, limit);
+    }
+
+    const filtered = normChannel
+      ? this.cachedMessages.filter((m) => normalizeChannel(m.channel) === normChannel)
+      : this.cachedMessages;
+    return buildThreadSummaries(filtered).slice(0, limit);
   }
 
   async checkWhoami(): Promise<{ ok: boolean; raw?: string; error?: string }> {
@@ -881,6 +1016,7 @@ export class BoardRouter {
         });
         if (direct) {
           this.mergeCachedMessages([direct.root, ...direct.replies]);
+          this.markThreadFetched(direct.root.id, threadId);
           return direct;
         }
       } catch {
@@ -915,6 +1051,7 @@ export class BoardRouter {
           const allReplies = messages
             .filter((m) => m.id !== root.id)
             .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+          this.markThreadFetched(root.id, threadId);
           return {
             ...sliceBoardThreadReplies(root, allReplies, options),
             authoritative: true,
@@ -975,6 +1112,7 @@ export class BoardRouter {
         if (direct) {
           this.seenMessageIds.add(direct.id);
           this.mergeCachedMessages([direct]);
+          this.markThreadFetched(direct.id);
           return direct;
         }
       } catch (err) {
@@ -1046,6 +1184,7 @@ export class BoardRouter {
     if (msg) {
       this.seenMessageIds.add(msg.id);
       this.mergeCachedMessages([msg]);
+      this.markThreadFetched(msg.id);
     }
     return msg;
   }
@@ -1097,6 +1236,7 @@ export class BoardRouter {
         if (direct) {
           this.seenMessageIds.add(direct.id);
           this.mergeCachedMessages([direct]);
+          this.markThreadFetched(threadId, direct.threadId);
           return direct;
         }
       } catch (err) {
@@ -1148,6 +1288,7 @@ export class BoardRouter {
             if (existing) {
               this.seenMessageIds.add(existing.id);
               this.mergeCachedMessages([existing]);
+              this.markThreadFetched(threadId, existing.threadId);
               return existing;
             }
           }
@@ -1228,6 +1369,7 @@ export class BoardRouter {
     if (msg) {
       this.seenMessageIds.add(msg.id);
       this.mergeCachedMessages([msg]);
+      this.markThreadFetched(threadId, msg.threadId);
     }
     return msg;
   }

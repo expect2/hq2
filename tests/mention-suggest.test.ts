@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { forwardJevEnvToDaemon, handleDaemonRestart } from "../src/cli/index.js";
 import { Hq2Client } from "../src/daemon/client.js";
+import { BoardRouter } from "../src/daemon/board-router.js";
 import { loadHq2Config, saveGlobalHq2Config } from "../src/daemon/config.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import { NdjsonRpcPeer } from "../src/shared/rpc-stdio.js";
@@ -30,6 +31,9 @@ import {
   HYBRID_ROOT_MAX_CHARS,
   HYBRID_TOTAL_HISTORY_BUDGET,
   JEV_MODEL,
+  NEW_THREAD_HISTORY_PLACEHOLDER,
+  NEW_THREAD_ROOT_PLACEHOLDER,
+  parseJevChoiceResponse,
   redactTextForJev,
   smartTrimOlderTurn,
   suggestMentionWithJev,
@@ -1092,6 +1096,195 @@ describe("Mention suggestions config & daemon RPC", () => {
     expect(decResult).toBeNull();
     expect(fetchCalls).toBe(1);
   });
+
+  it("uses cachedMessages + threadListCache on Board threads to return in <150ms despite a 2s-delayed BoardRouter fetch while triggering deduplicated background refresh", async () => {
+    const hq2Home = makeTempDir("hq2-ms-latency-");
+    process.env.TYPESAFE_API_KEY = "sk-daemon-latency-test-key";
+
+    const pendingReleases: Array<() => void> = [];
+    const cliCalls: string[][] = [];
+    const slowRunner = vi.fn(async (_cmd: string, args: string[]) => {
+      cliCalls.push([...args]);
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 2_000);
+        timer.unref?.();
+        pendingReleases.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      return { stdout: JSON.stringify({ messages: [] }), stderr: "" };
+    });
+    cleanups.push(() => {
+      for (const release of pendingReleases.splice(0)) release();
+    });
+
+    const boardRouter = new BoardRouter({
+      boardConfig: { scope: "acme", name: "main" },
+      runner: slowRunner,
+      useDirectHttp: false,
+    });
+
+    const nowMs = Date.now();
+    const rootCreatedAt = new Date(nowMs - 4 * 60_000).toISOString();
+    const replyCreatedAt = new Date(nowMs - 2 * 60_000).toISOString();
+    const cachedMsgs: BoardMessage[] = [
+      {
+        id: "th-cached-1",
+        channel: TEAM.boardChannel,
+        text: "Investigating payment webhook retry backoff spikes in checkout.",
+        createdAt: rootCreatedAt,
+        by: { profile: "hq2-payments-trane", name: "trane" },
+      },
+      {
+        id: "th-cached-1_1",
+        channel: TEAM.boardChannel,
+        threadId: "th-cached-1",
+        parentId: "th-cached-1",
+        text: "I reproduced the 502 retry storm and have a patch ready.",
+        createdAt: replyCreatedAt,
+        by: { profile: "hq2-payments-trane", name: "trane" },
+      },
+      {
+        id: "th-cached-dec",
+        channel: TEAM.boardChannel,
+        text: "Approve production deploy?",
+        createdAt: rootCreatedAt,
+        labels: { request: "decision" },
+        by: { profile: "hq2-payments-trane", name: "trane" },
+      },
+    ];
+
+    // Seed BoardRouter's in-memory caches (simulating prior pollOnce + expired threadListCache >30s old)
+    const internalRouter = boardRouter as unknown as {
+      mergeCachedMessages(msgs: BoardMessage[]): void;
+      threadListCache: Map<string, { at: number; result: BoardThreadSummary[] }>;
+    };
+    internalRouter.mergeCachedMessages(cachedMsgs);
+    internalRouter.threadListCache.set(`${TEAM.boardChannel}|25`, {
+      at: nowMs - 45_000, // stale (> 30s) so background refresh triggers, but still served immediately!
+      result: [
+        {
+          id: "th-cached-1",
+          channel: TEAM.boardChannel,
+          title: "Payment webhook retry backoff spikes",
+          preview: "I reproduced the 502 retry storm and have a patch ready.",
+          authorLabel: "@hq2-payments-trane",
+          authorBy: { profile: "hq2-payments-trane", name: "trane" },
+          isHuman: false,
+          labels: {},
+          replyCount: 1,
+          createdAt: rootCreatedAt,
+          updatedAt: replyCreatedAt,
+        },
+      ],
+    });
+
+    writeFileSync(
+      join(hq2Home, "config.json"),
+      JSON.stringify({
+        board: { scope: "acme", name: "main" },
+        mentionSuggestions: { enabled: true, scope: "all_and_peers", threshold: 0.9 },
+      }),
+    );
+
+    const seenRequestBodies: Array<Record<string, unknown>> = [];
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(),
+      boardRouter,
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      mentionSuggestFetch: async (_url, init) => {
+        seenRequestBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            model: JEV_MODEL,
+            answers: {
+              target: {
+                type: "choice",
+                choice: "B",
+                confidence: 0.76,
+                probabilities: { B: 0.95, A: 0.03, ALL: 0.02 },
+              },
+            },
+          }),
+        });
+      },
+    });
+    cleanups.push(() => daemon.shutdown());
+    seedTwoMemberTeam(daemon);
+
+    const t0 = performance.now();
+    const res = await daemon.suggestMention({
+      teamId: TEAM.id,
+      threadId: "th-cached-1",
+      draft: "Can you open the PR for that retry storm patch now?",
+    });
+    const elapsedMs = performance.now() - t0;
+
+    expect(elapsedMs).toBeLessThan(150);
+    expect(res).toEqual(
+      expect.objectContaining({
+        kind: "peer",
+        targetName: "trane",
+        insertText: "@trane ",
+        confidence: 0.95,
+      }),
+    );
+
+    // Verify cached history + recent thread summary were actually passed to Jev
+    const sentState = seenRequestBodies[0]?.state as Record<string, unknown>;
+    expect(sentState.message_kind).toBe("in_thread_followup");
+    expect(String(sentState.thread_root)).toContain("webhook retry backoff");
+    expect(JSON.stringify(sentState.thread_history_before_message)).toContain("502 retry storm");
+    expect(
+      String((sentState.active_teammates as Record<string, string>)["Agent-B"]),
+    ).toContain("Payment webhook retry backoff spikes");
+
+    // Verify background refreshes were triggered for both readThread and listThreads
+    const threadReadCallsBefore = cliCalls.filter(
+      (args) => args[0] === "board" && args[1] === "read" && args[2] === "th-cached-1",
+    ).length;
+    const listCallsBefore = cliCalls.filter(
+      (args) => args[0] === "board" && args[1] === "read" && args[2] === TEAM.boardChannel,
+    ).length;
+    expect(threadReadCallsBefore).toBe(1);
+    expect(listCallsBefore).toBe(1);
+
+    // Second immediate call must also be <150ms and deduplicate in-flight background refreshes
+    const t1 = performance.now();
+    const res2 = await daemon.suggestMention({
+      teamId: TEAM.id,
+      threadId: "th-cached-1",
+      draft: "Can you open the PR for that retry storm patch right away?",
+    });
+    expect(performance.now() - t1).toBeLessThan(150);
+    expect(res2?.targetName).toBe("trane");
+    expect(
+      cliCalls.filter(
+        (args) => args[0] === "board" && args[1] === "read" && args[2] === "th-cached-1",
+      ).length,
+    ).toBe(1);
+    expect(
+      cliCalls.filter(
+        (args) => args[0] === "board" && args[1] === "read" && args[2] === TEAM.boardChannel,
+      ).length,
+    ).toBe(1);
+
+    // Cached open decision thread is still suppressed in <150ms without waiting on CLI
+    const t2 = performance.now();
+    const decRes = await daemon.suggestMention({
+      teamId: TEAM.id,
+      threadId: "th-cached-dec",
+      draft: "Yes please go ahead and deploy to production now",
+    });
+    expect(performance.now() - t2).toBeLessThan(150);
+    expect(decRes).toBeNull();
+  });
 });
 
 describe("Hybrid History Window & Smart Trimming", () => {
@@ -1128,7 +1321,7 @@ describe("Hybrid History Window & Smart Trimming", () => {
     expect(trimmed).toContain("Final status line");
   });
 
-  it("enforces root <=1200, last 12 full <=2200, up to 120 older smart-trimmed, strictly before now, and 42,000 total budget", () => {
+  it("enforces root <=1200, last 12 full <=2200, up to 120 older smart-trimmed, strictly before now, formatted speaker+age turns, and 42,000 total budget", () => {
     const lead = makeSession({ id: "s1", name: "miles" });
     const peer = makeSession({ id: "s2", name: "trane", boardProfile: "hq2-payments-trane" });
     const seats = buildAliasedRoster([lead, peer], lead.id);
@@ -1140,7 +1333,7 @@ describe("Hybrid History Window & Smart Trimming", () => {
     });
 
     const baseMs = Date.parse("2026-12-10T12:00:00.000Z");
-    const nowMs = baseMs + 200 * 1000;
+    const nowMs = baseMs + 200 * 60_000;
     const messages: BoardMessage[] = [
       {
         id: "m0",
@@ -1151,8 +1344,14 @@ describe("Hybrid History Window & Smart Trimming", () => {
       },
     ];
 
-    // Add 150 older/recent turns strictly before now
+    // Add 150 older/recent turns strictly before now (including human + system + agent speakers)
     for (let i = 1; i <= 150; i += 1) {
+      const by =
+        i === 149
+          ? { profile: "hq2" }
+          : i === 150
+            ? { name: "alice" }
+            : { profile: i % 2 === 0 ? "hq2-payments-trane" : "hq2-payments-miles" };
       messages.push({
         id: `m${i}`,
         channel: TEAM.boardChannel,
@@ -1161,8 +1360,8 @@ describe("Hybrid History Window & Smart Trimming", () => {
           i <= 138
             ? `OLD_TURN_${i} head\n${"x".repeat(400)}\nQuestion for @hq2/hq2-payments-trane review?\nTAIL_${i}`
             : `RECENT_TURN_${i} ${"B".repeat(2500)}`,
-        createdAt: new Date(baseMs + i * 1000).toISOString(),
-        by: { profile: i % 2 === 0 ? "hq2-payments-trane" : "hq2-payments-miles" },
+        createdAt: new Date(baseMs + i * 60_000).toISOString(),
+        by,
       });
     }
     // Add a message at/after nowMs — must be strictly excluded
@@ -1176,25 +1375,34 @@ describe("Hybrid History Window & Smart Trimming", () => {
     });
 
     const history = buildHybridHistoryWindow(messages, ctx, nowMs);
-    expect(history.length).toBeLessThanOrEqual(HYBRID_TOTAL_HISTORY_BUDGET);
-    expect(history).not.toContain("FUTURE_MESSAGE_SHOULD_NOT_APPEAR");
+    expect(history.messageKind).toBe("in_thread_followup");
+    expect(history.totalChars).toBeLessThanOrEqual(HYBRID_TOTAL_HISTORY_BUDGET);
+    expect(history.threadRoot.length).toBeLessThanOrEqual(HYBRID_ROOT_MAX_CHARS);
+    expect(history.threadRoot).toContain("ROOT_MARKER");
+    const joined = [history.threadRoot, ...history.historyTurns].join("\n");
+    expect(joined).not.toContain("FUTURE_MESSAGE_SHOULD_NOT_APPEAR");
 
-    const lines = history.split("\n");
-    const rootLine = lines.find((l) => l.startsWith("[ROOT] "))!;
-    expect(rootLine).toBeDefined();
-    expect(rootLine.length).toBeLessThanOrEqual(HYBRID_ROOT_MAX_CHARS + 32);
-
-    // Last 12 turns (139..150) present in full (capped at 2200)
+    // Last 12 turns (139..150) present in full (capped at 2200) with [Speaker, Xm ago] prefix
     for (let i = 139; i <= 150; i += 1) {
-      const turnLine = lines.find((l) => l.startsWith(`[T${i}] `))!;
-      expect(turnLine).toBeDefined();
-      expect(turnLine.length).toBeLessThanOrEqual(HYBRID_FULL_TURN_MAX_CHARS + 32);
+      const turn = history.historyTurns.find((t) => t.includes(`RECENT_TURN_${i} `));
+      expect(turn).toBeDefined();
+      expect(turn!.length).toBeLessThanOrEqual(HYBRID_FULL_TURN_MAX_CHARS + 32);
     }
-    // Older turns capped at <=120 (turns 1..18 should be dropped since 138 - 120 = 18)
-    expect(history).not.toContain("[T1] ");
-    expect(history).not.toContain("[T18] ");
+    expect(history.historyTurns.some((t) => /^\[Agent-B, \d+m ago\] /.test(t))).toBe(true);
+    expect(history.historyTurns.some((t) => /^\[System, 51m ago\] RECENT_TURN_149 /.test(t))).toBe(true);
+    expect(history.historyTurns.some((t) => /^\[Operator, 50m ago\] RECENT_TURN_150 /.test(t))).toBe(true);
+
+    // Older turns capped at <=120 (turns 1..18 dropped since 151 - 12 = 139, 139 - 120 = 19)
+    expect(joined).not.toContain("OLD_TURN_1 ");
+    expect(joined).not.toContain("OLD_TURN_18 ");
     // Smart-trimmed older turns retain aliased @Agent-B routing lines
-    expect(history).toContain("@Agent-B");
+    expect(joined).toContain("@Agent-B");
+
+    // Empty thread -> new_thread_opening_post placeholder
+    const empty = buildHybridHistoryWindow([], ctx, nowMs);
+    expect(empty.messageKind).toBe("new_thread_opening_post");
+    expect(empty.threadRoot).toBe(NEW_THREAD_ROOT_PLACEHOLDER);
+    expect(empty.historyTurns).toEqual([]);
   });
 });
 
@@ -1389,6 +1597,44 @@ describe("suggestMentionWithJev Engine Filtering & Resilience", () => {
     expect(seenBody).not.toContain("miles");
     expect(seenBody).not.toContain("payments-core");
 
+    // Verify exact tested Hybrid M1 structured JSON payload & zero lead-bias phrases
+    const parsedReq = JSON.parse(seenBody) as {
+      model: string;
+      state: Record<string, unknown>;
+      questions: {
+        target: {
+          type: string;
+          instructions: string;
+          criteria: Record<string, string>;
+        };
+      };
+    };
+    expect(parsedReq.model).toBe(JEV_MODEL);
+    expect(parsedReq.state).toEqual({
+      message_kind: "new_thread_opening_post",
+      thread_root: NEW_THREAD_ROOT_PLACEHOLDER,
+      thread_history_before_message: [NEW_THREAD_HISTORY_PLACEHOLDER],
+      incoming_operator_message: "Can you check why the webhook retry backoff is still hitting 502s?",
+      active_teammates: {
+        "Agent-A": "Team consolidator / default point person",
+        "Agent-B":
+          "Active/recent helpers: Fix Stripe webhook retries (running). Recent threads driven: Stripe webhook retry regression",
+      },
+    });
+    expect(parsedReq.questions.target.type).toBe("choice");
+    expect(parsedReq.questions.target.instructions).toBe(
+      "Predict who the operator intends to address in incoming_operator_message (explicit @mentions have been stripped). Pick a single teammate (A/B/C/...) if the message targets one teammate's recent turn, plan, helper, artifact, or domain ownership, OR pick ALL if the message asks the whole team to weigh in, debate, converge, or act together.",
+    );
+    expect(Object.keys(parsedReq.questions.target.criteria)).toEqual(["A", "B", "ALL"]);
+    expect(parsedReq.questions.target.criteria.A).toContain("Address Agent-A directly");
+    expect(parsedReq.questions.target.criteria.B).toContain("Address Agent-B directly");
+    expect(parsedReq.questions.target.criteria.ALL).toContain("Address ALL teammates together");
+
+    // Zero lead-bias phrasing anywhere in serialized payload
+    expect(seenBody).not.toMatch(/routes to .* by default/i);
+    expect(seenBody).not.toContain("choose the default lead seat");
+    expect(seenBody).not.toContain("receives unmentioned messages automatically");
+
     expect(res).toEqual(
       expect.objectContaining({
         kind: "peer",
@@ -1398,6 +1644,149 @@ describe("suggestMentionWithJev Engine Filtering & Resilience", () => {
         eligibleRosterKey: computeEligibleMentionRosterKey([lead, peer], lead.id),
       }),
     );
+  });
+
+  it("parseJevChoiceResponse prefers max(probabilities) over lower entry.confidence and falls back only when probabilities is absent", async () => {
+    // 1. Direct unit check: probabilities[top] wins over lower entry.confidence
+    expect(
+      parseJevChoiceResponse({
+        model: JEV_MODEL,
+        answers: {
+          target: {
+            type: "choice",
+            choice: "ALL",
+            confidence: 0.78,
+            probabilities: { ALL: 0.92, A: 0.08 },
+          },
+        },
+      }),
+    ).toEqual({ choice: "ALL", confidence: 0.92 });
+
+    // Even if entry.choice disagrees or is missing, max(probabilities) wins
+    expect(
+      parseJevChoiceResponse({
+        model: JEV_MODEL,
+        answers: {
+          target: {
+            type: "choice",
+            choice: "A",
+            confidence: 0.61,
+            probabilities: { A: 0.06, B: 0.94 },
+          },
+        },
+      }),
+    ).toEqual({ choice: "B", confidence: 0.94 });
+
+    // Fallback to (entry.choice, entry.confidence) ONLY when probabilities is absent
+    expect(
+      parseJevChoiceResponse({
+        model: JEV_MODEL,
+        answers: {
+          target: {
+            type: "choice",
+            choice: "B",
+            confidence: 0.93,
+          },
+        },
+      }),
+    ).toEqual({ choice: "B", confidence: 0.93 });
+
+    // 2. End-to-end with suggestMentionWithJev: confidence 0.78 (< 0.90) but probabilities.ALL = 0.92 (>= 0.90)
+    const resAll = await suggestMentionWithJev({
+      config: { enabled: true, threshold: 0.9, scope: "all_and_peers" },
+      env: { TYPESAFE_API_KEY: "ts-key" },
+      team: TEAM,
+      allTeams: [TEAM],
+      allSessions: [lead, peer],
+      teamMembers: [lead, peer],
+      pointPersonId: lead.id,
+      draft: "Everyone weigh in on the release checklist before we ship.",
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          model: JEV_MODEL,
+          answers: {
+            target: {
+              type: "choice",
+              choice: "ALL",
+              confidence: 0.78,
+              probabilities: { ALL: 0.92, A: 0.08 },
+            },
+          },
+        }),
+      }),
+    });
+    expect(resAll).toEqual(
+      expect.objectContaining({
+        kind: "all",
+        targetName: "all",
+        insertText: "@all ",
+        confidence: 0.92,
+      }),
+    );
+
+    // 3. Single-letter "B" maps to trane, and single-letter "A" (default lead) is suppressed
+    const resB = await suggestMentionWithJev({
+      config: { enabled: true, threshold: 0.9, scope: "all_and_peers" },
+      env: { TYPESAFE_API_KEY: "ts-key" },
+      team: TEAM,
+      allTeams: [TEAM],
+      allSessions: [lead, peer],
+      teamMembers: [lead, peer],
+      pointPersonId: lead.id,
+      draft: "Can you check the webhook retry backoff implementation?",
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          model: JEV_MODEL,
+          answers: {
+            target: {
+              type: "choice",
+              choice: "B",
+              confidence: 0.72,
+              probabilities: { B: 0.95, A: 0.05 },
+            },
+          },
+        }),
+      }),
+    });
+    expect(resB).toEqual(
+      expect.objectContaining({
+        kind: "peer",
+        targetName: "trane",
+        insertText: "@trane ",
+        confidence: 0.95,
+      }),
+    );
+
+    const resLead = await suggestMentionWithJev({
+      config: { enabled: true, threshold: 0.9, scope: "all_and_peers" },
+      env: { TYPESAFE_API_KEY: "ts-key" },
+      team: TEAM,
+      allTeams: [TEAM],
+      allSessions: [lead, peer],
+      teamMembers: [lead, peer],
+      pointPersonId: lead.id,
+      draft: "Can you summarize the overall release status?",
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          model: JEV_MODEL,
+          answers: {
+            target: {
+              type: "choice",
+              choice: "A",
+              confidence: 0.81,
+              probabilities: { A: 0.97, B: 0.03 },
+            },
+          },
+        }),
+      }),
+    });
+    expect(resLead).toBeNull();
   });
 
   it("returns @all result with memberCount and allows ALL in all_only scope while suppressing peers", async () => {

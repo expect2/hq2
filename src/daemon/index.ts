@@ -18285,7 +18285,40 @@ export class Hq2Daemon {
           return null;
         }
         try {
-          const thread = await this.readBoardThread(tid, { tail: 140 });
+          let thread: BoardThread | null = null;
+          if (tid.startsWith("local_")) {
+            const found = this.workspaceStore.findLocalThread(tid);
+            if (found) {
+              const replies =
+                found.thread.replies.length > 140
+                  ? found.thread.replies.slice(-140)
+                  : found.thread.replies;
+              thread = {
+                root: found.thread.root,
+                replies,
+                authoritative: true,
+              };
+            }
+          } else {
+            thread = this.boardRouter.getCachedThreadForSuggest(tid, { tail: 140 });
+            if (!thread) {
+              const inflight = this.boardRouter.getInFlightThreadRefresh(tid);
+              if (inflight) {
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                try {
+                  thread = await Promise.race([
+                    inflight,
+                    new Promise<null>((resolve) => {
+                      timer = setTimeout(() => resolve(null), 350);
+                      timer.unref?.();
+                    }),
+                  ]);
+                } finally {
+                  if (timer !== undefined) clearTimeout(timer);
+                }
+              }
+            }
+          }
           if (thread) {
             const rootReq = thread.root.labels?.request ?? thread.root.labels?.kind;
             if (
@@ -18305,7 +18338,12 @@ export class Hq2Daemon {
 
       let recentThreads: BoardThreadSummary[] = [];
       try {
-        recentThreads = await this.listBoardThreads(team.boardChannel || convId, { limit: 25 });
+        const channelArg = team.boardChannel || convId;
+        if (!this.boardRouter.getResolvedTarget().configured) {
+          recentThreads = await this.listBoardThreads(channelArg, { limit: 25 });
+        } else {
+          recentThreads = this.boardRouter.getCachedThreadsForSuggest(channelArg, { limit: 25 });
+        }
       } catch {
         // Best-effort channel thread summaries
       }
