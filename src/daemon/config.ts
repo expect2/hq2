@@ -85,24 +85,40 @@ export function loadHq2Config(options?: { hq2Home?: string; repoRoot?: string })
   };
 }
 
-function stripLegacyJevApiKey(config: Hq2Config): Hq2Config {
+let warnedLegacyJevApiKeyStripped = false;
+
+function stripLegacyJevApiKey(config: Hq2Config): {
+  config: Hq2Config;
+  strippedLegacyJevApiKey: boolean;
+} {
   const next: Record<string, unknown> = { ...(config as Record<string, unknown>) };
+  let strippedLegacyJevApiKey = false;
   const rawJev = next.jev;
   if (rawJev && typeof rawJev === "object" && !Array.isArray(rawJev)) {
     const nextJev: Record<string, unknown> = { ...(rawJev as Record<string, unknown>) };
-    delete nextJev.apiKey;
+    if (Object.prototype.hasOwnProperty.call(nextJev, "apiKey")) {
+      delete nextJev.apiKey;
+      strippedLegacyJevApiKey = true;
+    }
     if (Object.keys(nextJev).length === 0) {
       delete next.jev;
     } else {
       next.jev = nextJev;
     }
   }
-  return next as Hq2Config;
+  return { config: next as Hq2Config, strippedLegacyJevApiKey };
 }
 
 export function saveGlobalHq2Config(config: Hq2Config, hq2Home?: string): void {
   const paths = getHq2Paths(hq2Home);
-  writeJsonAtomic(paths.configPath, stripLegacyJevApiKey(config), { mode: 0o600 });
+  const { config: sanitized, strippedLegacyJevApiKey } = stripLegacyJevApiKey(config);
+  writeJsonAtomic(paths.configPath, sanitized, { mode: 0o600 });
+  if (strippedLegacyJevApiKey && !warnedLegacyJevApiKeyStripped) {
+    warnedLegacyJevApiKeyStripped = true;
+    console.warn(
+      "[hq2] Removed legacy jev.apiKey from global config.json; set TYPESAFE_API_KEY or JEV_API_KEY in your shell environment instead.",
+    );
+  }
 }
 
 function mergeBoardConfig(a?: BoardConfig, b?: BoardConfig): BoardConfig | undefined {

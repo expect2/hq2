@@ -606,7 +606,10 @@ describe("Mention suggestions config & daemon RPC", () => {
     expect(loaded.analytics).toEqual({ enabled: true });
     expect(readFileSync(configPath, "utf8")).toContain("legacy-canary");
 
-    // Normal daemon.updateConfig (Settings save) strips legacy jev.apiKey & empty jev, preserves others, tightens to 0600
+    // Normal daemon.updateConfig (Settings save) strips legacy jev.apiKey & empty jev, preserves others, tightens to 0600, and warns once
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    cleanups.push(() => warnSpy.mockRestore());
+
     const daemon = new Hq2Daemon({
       hq2Home,
       env: {},
@@ -630,7 +633,7 @@ describe("Mention suggestions config & daemon RPC", () => {
       expect(statSync(configPath).mode & 0o777).toBe(0o600);
     }
 
-    // Direct saveGlobalHq2Config() also strips legacy jev.apiKey without mutating caller input
+    // Direct saveGlobalHq2Config() also strips legacy jev.apiKey without mutating caller input (and does NOT warn a second time)
     const callerObj = {
       jev: { apiKey: "legacy-canary-direct" },
       mentionSuggestions: { enabled: true },
@@ -648,6 +651,15 @@ describe("Mention suggestions config & daemon RPC", () => {
     if (process.platform !== "win32") {
       expect(statSync(configPath).mode & 0o777).toBe(0o600);
     }
+
+    const legacyStripWarnings = warnSpy.mock.calls
+      .map((args) => args.map(String).join(" "))
+      .filter((msg) => msg.includes("jev.apiKey"));
+    expect(legacyStripWarnings).toHaveLength(1);
+    expect(legacyStripWarnings[0]).toContain("TYPESAFE_API_KEY");
+    expect(legacyStripWarnings[0]).toContain("JEV_API_KEY");
+    expect(legacyStripWarnings[0]).not.toContain("legacy-canary");
+    expect(legacyStripWarnings[0]).not.toContain("legacy-canary-direct");
   });
 
   it("refuses daemon.provideEnv on custom HQ2_SOCKET with 0755 permissions or symlink socket while snapshot still succeeds", async () => {
@@ -781,7 +793,71 @@ describe("Mention suggestions config & daemon RPC", () => {
     const legacySnap = await legacyClient.snapshot();
     expect(legacySnap.mentionSuggestionsHasKey).toBeUndefined();
 
-    // 2. Daemon already reporting mentionSuggestionsHasKey: true -> 0 daemon.provideEnv calls
+    // 2. 852f839-shaped mock daemon returning mentionSuggestionsHasKey: false WITHOUT supportsProvideEnv -> 0 daemon.provideEnv calls
+    const prevBuildDir = makeTempDir("hq2-jev-852-");
+    const prevBuildSock = join(prevBuildDir, "hq2d.sock");
+    const prevBuildMethods: string[] = [];
+    const prevBuildServer = createServer((sock) => {
+      const peer = new NdjsonRpcPeer(sock, sock, {
+        role: "server",
+        onRequest: (method) => {
+          prevBuildMethods.push(method);
+          if (method === "snapshot") {
+            return {
+              daemonPid: process.pid,
+              hostAlias: "local",
+              sessions: [],
+              teams: [],
+              hosts: [],
+              harnesses: [],
+              boardConfigured: false,
+              pluginViews: [],
+              plugins: [],
+              mentionSuggestionsHasKey: false,
+              // Note: supportsProvideEnv intentionally omitted (852f839-shaped daemon)
+            };
+          }
+          throw new Error(`Unknown RPC method: ${method}`);
+        },
+      });
+      peer.sendHandshake({
+        version: "0.1.0-852f839",
+        protocolVersion: 1,
+        pid: process.pid,
+        platform: process.platform,
+        hostAlias: "local",
+      });
+    });
+    await new Promise<void>((resolveListen, rejectListen) => {
+      prevBuildServer.once("error", rejectListen);
+      prevBuildServer.listen(prevBuildSock, () => {
+        chmodSync(prevBuildSock, 0o600);
+        resolveListen();
+      });
+    });
+    cleanups.push(
+      () =>
+        new Promise<void>((resolveClose) => {
+          prevBuildServer.close(() => resolveClose());
+        }),
+    );
+
+    const prevBuildClient = new Hq2Client({
+      hq2Home: prevBuildDir,
+      autoStart: false,
+      autoReconnect: false,
+    });
+    await prevBuildClient.connect();
+    cleanups.push(() => prevBuildClient.close());
+
+    expect(await forwardJevEnvToDaemon(prevBuildClient, { TYPESAFE_API_KEY: CANARY })).toBe(false);
+    expect(prevBuildMethods).toEqual(["snapshot"]);
+    expect(prevBuildMethods).not.toContain("daemon.provideEnv");
+    const prevBuildSnap = await prevBuildClient.snapshot();
+    expect(prevBuildSnap.mentionSuggestionsHasKey).toBe(false);
+    expect(prevBuildSnap.supportsProvideEnv).toBeUndefined();
+
+    // 3. Daemon already reporting supportsProvideEnv: true and mentionSuggestionsHasKey: true -> 0 daemon.provideEnv calls
     const keyedHome = makeTempDir("hq2-jev-has-");
     const keyedDaemon = new Hq2Daemon({
       hq2Home: keyedHome,

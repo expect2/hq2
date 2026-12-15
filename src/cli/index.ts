@@ -1146,8 +1146,8 @@ export interface ProvideEnvClientLike {
 export interface ForwardJevEnvOptions {
   /** Explicit Unix socket path to verify (defaults to `client.getSocketPath?.() ?? client.socketPath`). */
   socketPath?: string;
-  /** Optional already-fetched daemon snapshot to check `mentionSuggestionsHasKey` without an extra RPC. */
-  snapshot?: Pick<DaemonSnapshot, "mentionSuggestionsHasKey"> | null;
+  /** Optional already-fetched daemon snapshot to check `supportsProvideEnv` / `mentionSuggestionsHasKey` without an extra RPC. */
+  snapshot?: Pick<DaemonSnapshot, "mentionSuggestionsHasKey" | "supportsProvideEnv"> | null;
   /** Injectable `lstatSync` for unit testing socket ownership/mode guards. */
   lstat?: typeof lstatSync;
   /** Injectable `getuid` for unit testing socket UID ownership guards. */
@@ -1204,8 +1204,8 @@ export async function forwardJevEnvToDaemon(
       opts?.snapshot !== undefined
         ? opts.snapshot
         : await client.call<Partial<DaemonSnapshot>>("snapshot", undefined, 2_000);
-    // Only send when the peer explicitly advertises key support AND lacks a key.
-    if (snap?.mentionSuggestionsHasKey !== false) {
+    // Only send when the peer explicitly advertises `daemon.provideEnv` support AND lacks a key.
+    if (snap?.supportsProvideEnv !== true || snap?.mentionSuggestionsHasKey !== false) {
       return false;
     }
     const res = await client.call<{ accepted?: boolean }>(

@@ -3425,6 +3425,7 @@ export class Hq2Daemon {
           mentionSuggestionsThreshold: threshold,
           mentionSuggestionsScope: scope,
           mentionSuggestionsHasKey: hasKey,
+          supportsProvideEnv: true,
         };
       })(),
       ...(this.config.pairedHumanActorIds?.length

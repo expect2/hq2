@@ -1387,6 +1387,8 @@ export interface DaemonSnapshot {
   mentionSuggestionsScope?: MentionSuggestionsScope;
   /** True when TYPESAFE_API_KEY or JEV_API_KEY is detected in the daemon environment (never exposes the key). */
   mentionSuggestionsHasKey?: boolean;
+  /** True when this daemon supports the in-memory `daemon.provideEnv` local socket handoff RPC. */
+  supportsProvideEnv?: boolean;
   /** Global setting: auto-approve built-in hq2 coordination MCP tools for Antigravity (`agy`) sessions (default: true). */
   agyAutoApproveHq2Tools?: boolean;
   /** Paired external human actor IDs (e.g. `slack:user:U01234567`). */
