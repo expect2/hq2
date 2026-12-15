@@ -29,6 +29,7 @@ import {
   sanitizeAnalyticsEvent,
 } from "../src/shared/analytics.js";
 import { computeEligibleMentionRosterKey } from "../src/shared/mention-suggest.js";
+import { jevAvailable, resolveJevApiKey } from "../src/shared/jev.js";
 import type { AgentSession, BoardMessage, BoardThreadSummary, Team } from "../src/shared/protocol.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -128,21 +129,96 @@ function makeJevResponse(choice: string, confidence: number): ReturnType<Mention
 }
 
 describe("Mention suggestions config & daemon RPC", () => {
-  it("keeps mentionSuggestions strictly in global ~/.hq2/config.json (never repo .hq2/config.json)", () => {
+  it("resolves Jev key via shared jevAvailable() for missing/blank, TYPESAFE_API_KEY, JEV_API_KEY, and global config.jev.apiKey", () => {
+    expect(resolveJevApiKey({ env: {}, config: null })).toBeUndefined();
+    expect(jevAvailable({ env: {}, config: null })).toBe(false);
+    expect(jevAvailable({ env: { TYPESAFE_API_KEY: "   ", JEV_API_KEY: "\t\n" }, config: { jev: { apiKey: "  " } } })).toBe(false);
+
+    expect(resolveJevApiKey({ env: { TYPESAFE_API_KEY: " ts-1 " } })).toBe("ts-1");
+    expect(jevAvailable({ env: { TYPESAFE_API_KEY: "ts-1" } })).toBe(true);
+
+    expect(resolveJevApiKey({ env: { JEV_API_KEY: " jev-2 " } })).toBe("jev-2");
+    expect(jevAvailable({ env: { JEV_API_KEY: "jev-2" } })).toBe(true);
+
+    expect(resolveJevApiKey({ env: {}, config: { jev: { apiKey: " cfg-3 " } } })).toBe("cfg-3");
+    expect(jevAvailable({ env: {}, config: { jev: { apiKey: "cfg-3" } } })).toBe(true);
+  });
+
+  it("keeps jev and mentionSuggestions strictly in global ~/.hq2/config.json (never repo .hq2/config.json)", () => {
     const hq2Home = makeTempDir("hq2-ms-home-");
     const repoRoot = makeTempDir("hq2-ms-repo-");
     mkdirSync(join(repoRoot, ".hq2"), { recursive: true });
     writeFileSync(
       join(hq2Home, "config.json"),
-      JSON.stringify({ mentionSuggestions: { enabled: false, scope: "all_only" } }),
+      JSON.stringify({
+        jev: { apiKey: "global-jev-key" },
+        mentionSuggestions: { enabled: false, scope: "all_only" },
+      }),
     );
     writeFileSync(
       join(repoRoot, ".hq2", "config.json"),
-      JSON.stringify({ mentionSuggestions: { enabled: true, scope: "all_and_peers", threshold: 0.5 } }),
+      JSON.stringify({
+        jev: { apiKey: "repo-evil-key" },
+        mentionSuggestions: { enabled: true, scope: "all_and_peers", threshold: 0.5 },
+      }),
     );
 
     const loaded = loadHq2Config({ hq2Home, repoRoot });
+    expect(loaded.jev).toEqual({ apiKey: "global-jev-key" });
     expect(loaded.mentionSuggestions).toEqual({ enabled: false, scope: "all_only" });
+
+    // Repo jev.apiKey is ignored even when global config has no jev key
+    const emptyHome = makeTempDir("hq2-ms-empty-home-");
+    const loadedEmpty = loadHq2Config({ hq2Home: emptyHome, repoRoot });
+    expect(loadedEmpty.jev).toBeUndefined();
+    expect(jevAvailable({ env: {}, config: loadedEmpty })).toBe(false);
+  });
+
+  it("supports global config.jev.apiKey in Hq2Daemon without exposing the key in DaemonSnapshot", async () => {
+    const hq2Home = makeTempDir("hq2-ms-cfgkey-");
+    writeFileSync(
+      join(hq2Home, "config.json"),
+      JSON.stringify({
+        jev: { apiKey: "cfg-secret-jev-key-999" },
+        mentionSuggestions: { enabled: true, scope: "all_and_peers" },
+      }),
+    );
+    let seenAuth = "";
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      tmux: makeFakeTmux(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+      mentionSuggestFetch: async (_url, init) => {
+        seenAuth = String((init?.headers as Record<string, string>)?.Authorization ?? "");
+        return makeJevResponse("Agent-B", 0.94);
+      },
+    });
+    cleanups.push(() => daemon.shutdown());
+
+    const snap = daemon.getSnapshot();
+    expect(snap.mentionSuggestionsHasKey).toBe(true);
+    expect(JSON.stringify(snap)).not.toContain("cfg-secret-jev-key-999");
+
+    const internalState = (daemon as unknown as { state: { teams: Team[]; sessions: AgentSession[] } }).state;
+    internalState.teams.push(TEAM);
+    const s1 = makeSession({ id: "s-c1", name: "miles", boardProfile: "hq2-payments-miles" });
+    const s2 = makeSession({
+      id: "s-c2",
+      name: "trane",
+      boardProfile: "hq2-payments-trane",
+      createdAt: "2026-12-01T00:00:02.000Z",
+    });
+    internalState.sessions.push(s1, s2);
+    daemon.workspaceStore.setPointPerson(`team:${TEAM.id}`, s1.id);
+
+    const res = await daemon.suggestMention({
+      teamId: TEAM.id,
+      draft: "Can you double-check the payment retry metrics?",
+    });
+    expect(seenAuth).toBe("Bearer cfg-secret-jev-key-999");
+    expect(res?.targetName).toBe("trane");
   });
 
   it("exposes mentionSuggestions defaults & hasKey on DaemonSnapshot without leaking the API key and persists via config.update", async () => {

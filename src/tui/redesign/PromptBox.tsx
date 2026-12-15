@@ -30,6 +30,8 @@ export interface PromptBoxHandle {
   /** Reads the live native editor text directly (never stale React state). */
   getText: () => string;
   hasCompletions: () => boolean;
+  /** Returns true iff the mention hint is currently painted on screen (respecting width, resize, sending, completions, and overflow). */
+  hasVisibleMentionHint: () => boolean;
   moveCompletion: (delta: number) => void;
   /** Inserts the highlighted suggestion (what Tab does). Returns false when there is none. */
   acceptCompletion: () => boolean;
@@ -52,6 +54,8 @@ export interface PromptBoxProps {
   onUserDraftEdit?: (draftKey: string, nextText: string) => void;
   /** Optional keyboard-only Jev mention hint rendered on the right of the header row (zero extra vertical rows). */
   mentionHint?: MentionSuggestionResult | null;
+  /** Fired when the rendered visibility of `mentionHint` changes (e.g. painted vs hidden by width/resize/completions/overflow). */
+  onMentionHintVisibilityChange?: (visible: boolean, hint: MentionSuggestionResult | null) => void;
   extraTopBar?: { label: string; actionLabel?: string; onAction?: () => void } | null;
   sending?: boolean;
   /** Maximum visible wrapped lines before internal scrolling kicks in (default 6; 4 on 24-row terminals, 8 on tall terminals). */
@@ -102,6 +106,7 @@ export const PromptBox = memo(function PromptBox({
   onSubmit,
   onUserDraftEdit,
   mentionHint,
+  onMentionHintVisibilityChange,
   extraTopBar,
   sending,
   maxLines = 6,
@@ -159,6 +164,9 @@ export const PromptBox = memo(function PromptBox({
   onSubmitRef.current = onSubmit;
   const onUserDraftEditRef = useRef(onUserDraftEdit);
   onUserDraftEditRef.current = onUserDraftEdit;
+  const onMentionHintVisibilityChangeRef = useRef(onMentionHintVisibilityChange);
+  onMentionHintVisibilityChangeRef.current = onMentionHintVisibilityChange;
+  const showMentionHintRef = useRef(false);
   const programmaticSyncRef = useRef(false);
   const lastProgrammaticTextRef = useRef<string | null>(null);
 
@@ -237,6 +245,7 @@ export const PromptBox = memo(function PromptBox({
         return draftsRef.current[draftKeyRef.current] ?? "";
       },
       hasCompletions: () => completionsRef.current.length > 0,
+      hasVisibleMentionHint: () => showMentionHintRef.current,
       moveCompletion: (delta: number) => {
         const len = completionsRef.current.length;
         if (len === 0) return;
@@ -353,7 +362,14 @@ export const PromptBox = memo(function PromptBox({
         ? mentionHintWidth
         : overflowBadgeWidth;
   // Require enough room for the left '→ who' audience label so neither side collides or wraps.
-  const showMentionHint = Boolean(mentionHintLabel && labelRoom - combinedRightWidth - 2 >= 16);
+  const minLeftAudienceWidth = Math.min(28, Math.max(16, Math.floor(labelRoom * 0.35)));
+  const showMentionHint = Boolean(
+    mentionHintLabel && labelRoom - combinedRightWidth - 2 >= minLeftAudienceWidth,
+  );
+  showMentionHintRef.current = showMentionHint;
+  useEffect(() => {
+    onMentionHintVisibilityChangeRef.current?.(showMentionHint, mentionHint ?? null);
+  }, [showMentionHint, mentionHint]);
   const rightReserve = sending
     ? 12
     : showMentionHint

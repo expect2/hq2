@@ -141,6 +141,7 @@ export interface ConversationPaneProps {
   promptControlRef?: MutableRefObject<PromptBoxHandle | null>;
   onUserDraftEdit?: (draftKey: string, nextText: string) => void;
   mentionHint?: MentionSuggestionResult | null;
+  onMentionHintVisibilityChange?: (visible: boolean, hint: MentionSuggestionResult | null) => void;
   onJumpBottom?: () => void;
   onFocusComposer: () => void;
   onOpenMenu?: () => void;
@@ -1151,6 +1152,7 @@ export const ConversationPane = memo(function ConversationPane(props: Conversati
         onSubmit={props.onSubmitDraft}
         onUserDraftEdit={props.onUserDraftEdit}
         mentionHint={props.mentionHint}
+        onMentionHintVisibilityChange={props.onMentionHintVisibilityChange}
         sending={sending}
         maxLines={height >= 36 ? 8 : height >= 28 ? 6 : 4}
         extraTopBar={

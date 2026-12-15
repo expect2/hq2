@@ -302,6 +302,7 @@ import {
   DEFAULT_MENTION_SUGGESTIONS_SCOPE,
   DEFAULT_MENTION_SUGGESTIONS_THRESHOLD,
 } from "../shared/mention-suggest.js";
+import { jevAvailable } from "../shared/jev.js";
 import { suggestMentionWithJev, type MentionFetchLike } from "./mention-suggest.js";
 import { PluginHost } from "./plugins/plugin-host.js";
 import {
@@ -3411,7 +3412,7 @@ export class Hq2Daemon {
             : DEFAULT_MENTION_SUGGESTIONS_THRESHOLD;
         const scope: MentionSuggestionsScope =
           ms?.scope === "all_only" ? "all_only" : DEFAULT_MENTION_SUGGESTIONS_SCOPE;
-        const hasKey = Boolean((process.env.TYPESAFE_API_KEY || process.env.JEV_API_KEY || "").trim());
+        const hasKey = jevAvailable({ config: this.config });
         return {
           mentionSuggestionsEnabled: Boolean(ms?.enabled),
           mentionSuggestionsThreshold: threshold,
@@ -18207,6 +18208,7 @@ export class Hq2Daemon {
   async suggestMention(params: SuggestMentionParams): Promise<MentionSuggestionResult | null> {
     try {
       if (!this.config.mentionSuggestions?.enabled) return null;
+      if (!jevAvailable({ config: this.config })) return null;
       const teamId = params.teamId?.trim();
       if (!teamId) return null;
 
@@ -18265,6 +18267,7 @@ export class Hq2Daemon {
 
       return await suggestMentionWithJev({
         config: this.config.mentionSuggestions,
+        jevConfig: this.config.jev,
         team,
         allTeams,
         allSessions,

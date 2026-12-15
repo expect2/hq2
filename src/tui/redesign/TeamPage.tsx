@@ -56,6 +56,7 @@ export interface TeamPageProps {
   onSubmitDraft: (plainText: string) => void;
   onUserDraftEdit?: (draftKey: string, nextText: string) => void;
   mentionHint?: MentionSuggestionResult | null;
+  onMentionHintVisibilityChange?: (visible: boolean, hint: MentionSuggestionResult | null) => void;
   sending?: boolean;
   textareaRef?: MutableRefObject<TextareaRenderable | null>;
   promptControlRef?: MutableRefObject<PromptBoxHandle | null>;
@@ -662,6 +663,7 @@ export const TeamPage = memo(function TeamPage(props: TeamPageProps) {
         onSubmit={props.onSubmitDraft}
         onUserDraftEdit={props.onUserDraftEdit}
         mentionHint={props.mentionHint}
+        onMentionHintVisibilityChange={props.onMentionHintVisibilityChange}
         sending={props.sending}
         textareaRef={props.textareaRef}
         controlRef={props.promptControlRef}

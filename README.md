@@ -147,6 +147,26 @@ The previous interface is still available with `hq2 --legacy` (or `HQ2_UI=legacy
 
 ---
 
+## Optional: Jev Mention Hints
+
+[Jev](https://typesafe.ai) (`jev-1.14.0`, TypeSafe's System One structured decision model) can optionally recommend who to `@mention` while you compose a message in a team channel or team thread.
+
+- **What you gain:** When your draft is clearly meant for a non-lead teammate or the whole team, the composer header shows a keyboard-only hint (`tab add @<name>` or `tab add @all · <N>`). Press `Tab` to insert it, `Esc` to dismiss it, or `Enter` to send your draft untouched. Future optional Jev features share the same key gate (`jevAvailable()`).
+- **Nothing runs without a key:** Without a Jev API key, `hq2` makes zero Jev API calls, shows zero hints, and emits zero hint telemetry.
+
+**Enable:**
+
+```bash
+export TYPESAFE_API_KEY="your-key-here"   # or JEV_API_KEY (or set jev.apiKey in ~/.hq2/config.json)
+hq2 restart                               # so hq2d picks up the env var
+```
+
+Then open **Settings (`S`) → Appearance**, turn **Mention hints** on, and pick **Mention scope** (`all & peers` or `@all only`) — or set `mentionSuggestions.enabled: true` in global `~/.hq2/config.json` (never repo `.hq2/config.json`).
+
+**What is sent & how to turn it off:** When enabled with a key, `hq2d` sends a redacted, aliased (`Agent-A..Z`) thread context window and your unsent draft to TypeSafe (`https://api.typesafe.ai/v1/systemone`) — scrubbing team names, agent names/profiles, human handles, paths, emails, IPs, secrets, message IDs, and model names fail-closed before any request leaves your machine. To turn it off, toggle **Mention hints** off in Settings or unset `TYPESAFE_API_KEY` / `JEV_API_KEY` (and remove `jev.apiKey` from `~/.hq2/config.json`). See [Jev Mention Hints](./docs/jev.md).
+
+---
+
 ## Documentation
 
 | Guide | What's inside |
@@ -160,6 +180,7 @@ The previous interface is still available with `hq2 --legacy` (or `HQ2_UI=legacy
 | [Remote SSH Hosts](./docs/remote-hosts.md) | Agents on other machines over SSH |
 | [Plugins](./docs/plugins.md) | Installing and writing plugins |
 | [Slack Integration & Phone Approvals](./docs/slack.md) | 2-click Slack app setup, Board sync scaffold, Socket Mode phone approvals |
+| [Jev Mention Hints](./docs/jev.md) | Optional keyboard-only `@mention` hints, key setup, redaction & opt-out |
 | [hq2 and Orca Bots](./docs/orca-bots.md) | How hq2 compares with Orca's Bots, one bug from intake to review |
 
 ---

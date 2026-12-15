@@ -322,6 +322,26 @@ describe("SettingsModal Mention Hints controls", () => {
     expect(onUpdateConfig).toHaveBeenCalledWith({ mentionSuggestions: { scope: "all_only" } });
     expect(tui.lastFrame()).toContain("@all only");
     await tui.unmount();
+
+    // Without a Jev API key: shows 'needs a Jev API key' instead of a dead toggle switch
+    const onUpdateNoKey = vi.fn(async () => {});
+    const tuiNoKey = await renderTui(
+      <SettingsModal
+        {...props}
+        mentionSuggestionsHasKey={false}
+        mentionSuggestionsEnabled={false}
+        onUpdateConfig={onUpdateNoKey}
+      />,
+      { columns: 110, rows: 30 },
+    );
+    await tuiNoKey.settle();
+    expect(tuiNoKey.lastFrame()).toContain("needs a Jev API key");
+    tuiNoKey.stdin.write("\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B");
+    await tuiNoKey.settle();
+    tuiNoKey.stdin.write(" ");
+    await tuiNoKey.settle();
+    expect(onUpdateNoKey).not.toHaveBeenCalled();
+    await tuiNoKey.unmount();
   });
 });
 
@@ -848,5 +868,172 @@ describe("WorkspaceApp Mention Suggestions E2E (Keyboard-Only)", () => {
     await tuiSolo.settle();
     expect(dmSuggest).not.toHaveBeenCalled();
     await tuiSolo.unmount();
+  });
+
+  it("resize regression (140 cols -> 80x24): hides long-name hint on resize, Tab leaves draft unchanged, Esc exits normally, and never-painted hints emit 0 telemetry", async () => {
+    const hq2Home = makeTempHome("hq2-ms-resize-");
+    process.env.HQ2_HOME = hq2Home;
+    const longPeer = makeAgent("s-long", "very-long-architecture-review-specialist-agent-callsign", {
+      teamId: TEAM.id,
+      boardProfile: "hq2-core-very-long-architecture-review-specialist",
+      createdAt: "2026-12-06T10:00:02Z",
+    });
+    const rosterKey = computeEligibleMentionRosterKey([LEAD, longPeer], LEAD.id);
+    const suggestMention = vi.fn(async () => ({
+      kind: "peer" as const,
+      targetName: longPeer.name,
+      insertText: `@${longPeer.name} `,
+      confidence: 0.95,
+      latencyMs: 115,
+      eligibleRosterKey: rosterKey,
+    }));
+
+    // 1. Start at 140x30 where the long peer hint fits and is painted on screen
+    const snapshot = makeSnapshot({ sessions: [LEAD, longPeer] });
+    const backend = makeBackend(snapshot, { suggestMention });
+    const tui = await renderTui(
+      <WorkspaceApp initialSnapshot={snapshot} backend={backend} />,
+      { columns: 140, rows: 30 },
+    );
+    await tui.settle();
+
+    await typeText(tui, "Please review the distributed lock design today");
+    await waitMs(460);
+    await tui.settle();
+    expect(tui.lastFrame()).toContain(`tab add @${longPeer.name}`);
+
+    // Resize to 80x24 -> hint no longer fits and disappears from the painted header
+    await tui.resize(80, 24);
+    expect(tui.lastFrame()).not.toContain(`tab add @${longPeer.name}`);
+    expect(tui.lastFrame()).not.toContain(`tab @${longPeer.name}`);
+
+    // Press Tab -> MUST leave draft completely unchanged (no phantom @mention inserted!)
+    tui.stdin.write(TAB);
+    await tui.settle();
+    expect(tui.lastFrame()).not.toContain(`@${longPeer.name}`);
+
+    // Press Esc -> MUST exit composer normally (not consumed by hidden hint!)
+    tui.stdin.write(ESC);
+    await tui.settle();
+    // Re-enter composer ('i') and press Enter -> original draft sends untouched!
+    tui.stdin.write("i");
+    await tui.settle();
+    tui.stdin.write(ENTER);
+    await tui.settle();
+    expect(backend.postBoardMessage).toHaveBeenCalledTimes(1);
+    expect(backend.postBoardMessage).toHaveBeenLastCalledWith(
+      TEAM.boardChannel,
+      "Please review the distributed lock design today",
+    );
+
+    const eventsAfterResize = readAnalyticsEvents(hq2Home);
+    expect(eventsAfterResize.filter((e) => e.type === "mention_hint_shown")).toHaveLength(1);
+    expect(eventsAfterResize.filter((e) => e.type === "mention_hint_accepted")).toHaveLength(0);
+    expect(eventsAfterResize.filter((e) => e.type === "mention_hint_dismissed")).toHaveLength(0);
+    await tui.unmount();
+
+    // 2. Start directly at 80x24 with long peer name: hint is NEVER painted -> 0 shown/ignored/overridden telemetry!
+    const hq2HomeNever = makeTempHome("hq2-ms-never-painted-");
+    process.env.HQ2_HOME = hq2HomeNever;
+    const backendNever = makeBackend(snapshot, { suggestMention });
+    const tuiNever = await renderTui(
+      <WorkspaceApp initialSnapshot={snapshot} backend={backendNever} />,
+      { columns: 80, rows: 24 },
+    );
+    await tuiNever.settle();
+    await typeText(tuiNever, "Please review the distributed lock design today");
+    await waitMs(460);
+    await tuiNever.settle();
+    expect(tuiNever.lastFrame()).not.toContain(`tab add @${longPeer.name}`);
+    tuiNever.stdin.write(TAB);
+    await tuiNever.settle();
+    tuiNever.stdin.write(ENTER);
+    await tuiNever.settle();
+    expect(backendNever.postBoardMessage).toHaveBeenLastCalledWith(
+      TEAM.boardChannel,
+      "Please review the distributed lock design today",
+    );
+    expect(
+      readAnalyticsEvents(hq2HomeNever).filter((e) => e.type.startsWith("mention_hint_")),
+    ).toHaveLength(0);
+    await tuiNever.unmount();
+  });
+
+  it("requires explicit mentionSuggestionsHasKey === true (0 calls when undefined) and clears hint + emits 0 send telemetry when key is removed", async () => {
+    // 1. Older snapshot with mentionSuggestionsHasKey undefined -> 0 RPC calls!
+    const hq2HomeUndef = makeTempHome("hq2-ms-undef-key-");
+    process.env.HQ2_HOME = hq2HomeUndef;
+    const suggestUndef = vi.fn(async () => ({
+      kind: "peer" as const,
+      targetName: "trane",
+      insertText: "@trane ",
+      confidence: 0.96,
+      latencyMs: 90,
+      eligibleRosterKey: computeEligibleMentionRosterKey([LEAD, PEER], LEAD.id),
+    }));
+    const snapUndef = makeSnapshot({ mentionSuggestionsHasKey: undefined });
+    const backendUndef = makeBackend(snapUndef, { suggestMention: suggestUndef });
+    const tuiUndef = await renderTui(
+      <WorkspaceApp initialSnapshot={snapUndef} backend={backendUndef} />,
+      { columns: 100, rows: 30 },
+    );
+    await tuiUndef.settle();
+    await typeText(tuiUndef, "Can you inspect the deployment checklist today?");
+    await waitMs(460);
+    await tuiUndef.settle();
+    expect(suggestUndef).not.toHaveBeenCalled();
+    expect(tuiUndef.lastFrame()).not.toContain("tab add @trane");
+    await tuiUndef.unmount();
+
+    // 2. Key removed after a visible hint -> clears hint immediately & Enter emits 0 additional telemetry events!
+    const hq2HomeRemoved = makeTempHome("hq2-ms-key-removed-");
+    process.env.HQ2_HOME = hq2HomeRemoved;
+    const rosterKey = computeEligibleMentionRosterKey([LEAD, PEER], LEAD.id);
+    const suggestLive = vi.fn(async () => ({
+      kind: "peer" as const,
+      targetName: "trane",
+      insertText: "@trane ",
+      confidence: 0.95,
+      latencyMs: 100,
+      eligibleRosterKey: rosterKey,
+    }));
+    const snapLive = makeSnapshot({ mentionSuggestionsHasKey: true, mentionSuggestionsEnabled: true });
+    const backendLive = makeBackend(snapLive, { suggestMention: suggestLive });
+    const tuiLive = await renderTui(
+      <WorkspaceApp initialSnapshot={snapLive} backend={backendLive} />,
+      { columns: 100, rows: 30 },
+    );
+    await tuiLive.settle();
+
+    await typeText(tuiLive, "Can you inspect the deployment checklist today?");
+    await waitMs(460);
+    await tuiLive.settle();
+    expect(tuiLive.lastFrame()).toContain("tab add @trane");
+    const countBeforeRemoval = readAnalyticsEvents(hq2HomeRemoved).filter((e) =>
+      e.type.startsWith("mention_hint_"),
+    ).length;
+    expect(countBeforeRemoval).toBe(1); // mention_hint_shown
+
+    // Daemon snapshot flips mentionSuggestionsHasKey -> false
+    backendLive.emit({
+      type: "snapshot",
+      snapshot: { ...snapLive, mentionSuggestionsHasKey: false },
+    });
+    await tuiLive.settle();
+    expect(tuiLive.lastFrame()).not.toContain("tab add @trane");
+
+    // Pressing Enter sends original draft and emits 0 additional mention_hint_* events (no ignored/overridden!)
+    tuiLive.stdin.write(ENTER);
+    await tuiLive.settle();
+    expect(backendLive.postBoardMessage).toHaveBeenLastCalledWith(
+      TEAM.boardChannel,
+      "Can you inspect the deployment checklist today?",
+    );
+    const eventsAfterSend = readAnalyticsEvents(hq2HomeRemoved).filter((e) =>
+      e.type.startsWith("mention_hint_"),
+    );
+    expect(eventsAfterSend).toHaveLength(1);
+    expect(eventsAfterSend[0]?.type).toBe("mention_hint_shown");
+    await tuiLive.unmount();
   });
 });

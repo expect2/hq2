@@ -28,6 +28,7 @@ import {
   type UpdateHq2ConfigParams,
 } from "../../shared/protocol.js";
 import { getAnalyticsStatus, parseAnalyticsEnvOverride } from "../../shared/analytics.js";
+import { jevAvailable } from "../../shared/jev.js";
 import { isPreviewHq2Home } from "../../shared/paths.js";
 import type { AllTemplatesResult } from "../../shared/templates.js";
 import {
@@ -604,7 +605,7 @@ export function SettingsModal(props: SettingsModalProps) {
   const mentionSuggestionsHasKey =
     props.mentionSuggestionsHasKey !== undefined
       ? props.mentionSuggestionsHasKey
-      : Boolean((process.env.TYPESAFE_API_KEY || process.env.JEV_API_KEY || "").trim());
+      : jevAvailable();
   const initialAgyAutoApprove = props.agyAutoApproveHq2Tools !== false;
   const [agyAutoApproveOn, setAgyAutoApproveOn] = useState(initialAgyAutoApprove);
   const agyAutoApproveOnRef = useRef(initialAgyAutoApprove);
@@ -1371,6 +1372,11 @@ export function SettingsModal(props: SettingsModalProps) {
       }
     } else if (field === 6) {
       const prev = mentionSuggestionsOnRef.current;
+      if (!mentionSuggestionsHasKey && !prev) {
+        setStatusMsg(null);
+        setError("Mention hints needs a Jev API key — set TYPESAFE_API_KEY or JEV_API_KEY.");
+        return;
+      }
       const next = !prev;
       mentionSuggestionsOnRef.current = next;
       setMentionSuggestionsOn(next);
@@ -2828,19 +2834,26 @@ export function SettingsModal(props: SettingsModalProps) {
                 inputRef={ide2BinInputRef}
               />
               <FieldRow focused={contentFocused && appearanceField === 6} label="Mention hints" labelWidth={labelW}>
-                <ToggleValue
-                  on={mentionSuggestionsOn}
-                  note={
-                    mentionSuggestionsHasKey
-                      ? valueW >= 48
+                {mentionSuggestionsHasKey ? (
+                  <ToggleValue
+                    on={mentionSuggestionsOn}
+                    note={
+                      valueW >= 48
                         ? "TYPESAFE_API_KEY / JEV_API_KEY detected"
                         : "TYPESAFE/JEV API key detected"
-                      : valueW >= 48
-                        ? "no TYPESAFE_API_KEY / JEV_API_KEY detected"
-                        : "no TYPESAFE/JEV API key detected"
-                  }
-                  width={valueW}
-                />
+                    }
+                    width={valueW}
+                  />
+                ) : (
+                  <text fg={T.muted} wrapMode="none" height={1}>
+                    {truncateToWidth(
+                      valueW >= 48
+                        ? "needs a Jev API key (set TYPESAFE_API_KEY)"
+                        : "needs a Jev API key",
+                      valueW,
+                    )}
+                  </text>
+                )}
               </FieldRow>
               <FieldRow focused={contentFocused && appearanceField === 7} label="Mention scope" labelWidth={labelW}>
                 <CycleValue
