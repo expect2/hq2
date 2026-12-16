@@ -114,6 +114,17 @@ describe("hq2 update", () => {
     expect(git(install, "rev-parse", "HEAD")).toBe(local);
   });
 
+  it("refuses a broken tracking configuration even when origin is available", () => {
+    const { git, commit, install, upstream, initial, invoke } = fixture();
+    git(install, "remote", "rename", "publishing", "origin");
+    git(install, "config", "branch.operator.remote", "missing-fork");
+    commit(upstream, "wrong update source");
+    const result = invoke();
+    expect(result.status).not.toBe(0);
+    expect(result.output).toContain("invalid upstream");
+    expect(git(install, "rev-parse", "HEAD")).toBe(initial);
+  });
+
   it("can retry a failed build after HEAD has already fast-forwarded", () => {
     const { git, commit, install, upstream, invoke } = fixture();
     const next = commit(upstream, "build retry");

@@ -48,6 +48,9 @@ export function runUpdate(args: string[]): void {
   const fallback = !upstreamRemote || !upstreamRef;
   const remote = fallback ? "origin" : upstreamRemote;
   const remoteRef = fallback ? "HEAD" : upstreamRef;
+  if (fallback && git("config", "--default", "", "--get", `branch.${branch}.merge`)) {
+    throw new Error(`Branch ${branch} has an invalid upstream. Repair its Git tracking configuration in ${root} before updating.`);
+  }
   if (fallback && !git("remote").split("\n").includes("origin")) {
     throw new Error(`Branch ${branch} in ${root} has no upstream or origin remote. Configure a tracking branch to enable updates.`);
   }
