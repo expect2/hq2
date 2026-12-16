@@ -16,8 +16,11 @@ import {
   type WakeupEvent,
 } from "../shared/protocol.js";
 
+import { isPageAgentComment, pageCommentMentionTargets, pageCommentWakeAudience } from "./board-page-comment.js";
 import {
   BoardHttpConflictError,
+  BoardProfileDeniedError,
+  isBoardProfileDenial,
   DirectBoardHttpClient,
   readVercelCliToken,
   type FetchLike,
@@ -997,7 +1000,7 @@ export class BoardRouter {
 
   async readThread(
     threadId: string,
-    options?: { tail?: number; after?: string; authoritative?: boolean; fresh?: boolean },
+    options?: { tail?: number; after?: string; authoritative?: boolean; fresh?: boolean; verifyChannel?: boolean },
   ): Promise<BoardThread | null> {
     const cachedRoot = this.cachedMessages.find((m) => m.id === threadId);
     const cachedChannel =
@@ -1011,8 +1014,9 @@ export class BoardRouter {
         const direct = await this.directHttp.readThread(http.boardUrl, http.token, threadId, {
           tail: options?.tail,
           after: options?.after,
-          cachedRoot,
-          cachedChannel,
+          cachedRoot: options?.verifyChannel ? undefined : cachedRoot,
+          cachedChannel: options?.verifyChannel ? undefined : cachedChannel,
+          verifyChannel: options?.verifyChannel,
         });
         if (direct) {
           this.mergeCachedMessages([direct.root, ...direct.replies]);
@@ -1032,9 +1036,8 @@ export class BoardRouter {
         { cwd: this.cwd, env: target.env },
       );
       if (!extractJsonErrorStatus(stdout)) {
-        const messages = parseBoardMessagesJson(stdout);
+        const messages = parseBoardMessagesJson(stdout, { preserveMissingChannel: options?.verifyChannel });
         if (messages.length > 0) {
-          this.mergeCachedMessages(messages);
           const requested = messages.find((m) => m.id === threadId);
           const canonicalRootId =
             requested?.threadId?.trim() || requested?.parentId?.trim() || undefined;
@@ -1048,6 +1051,11 @@ export class BoardRouter {
             messages.find((m) => !m.parentId && (!m.threadId || m.threadId === m.id)) ??
             requested ??
             messages[0]!;
+          if (options?.verifyChannel) {
+            if (!root.channel) return null;
+            for (const message of messages) message.channel ||= root.channel;
+          }
+          this.mergeCachedMessages(messages);
           const allReplies = messages
             .filter((m) => m.id !== root.id)
             .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -1234,13 +1242,16 @@ export class BoardRouter {
           labels: params.labels,
         });
         if (direct) {
+          if (params.labels?.hq2_page_notice === "comment") {
+            direct.labels = { ...params.labels, ...direct.labels };
+          }
           this.seenMessageIds.add(direct.id);
           this.mergeCachedMessages([direct]);
           this.markThreadFetched(threadId, direct.threadId);
           return direct;
         }
       } catch (err) {
-        if (err instanceof BoardHttpConflictError) {
+        if (err instanceof BoardHttpConflictError || err instanceof BoardProfileDeniedError) {
           throw err;
         }
         directHttpError = extractCliError(err) || (err instanceof Error ? err.message.trim() : "");
@@ -1268,6 +1279,10 @@ export class BoardRouter {
               if (slackSource) {
                 // Match strictly by slack_source so two intentional Slack messages with identical text stay distinct.
                 return r.labels?.slack_source === slackSource;
+              }
+              if (params.labels?.hq2_page_notice === "comment") {
+                return Boolean(params.labels.hq2_page_delivery) &&
+                  r.labels?.hq2_page_delivery === params.labels.hq2_page_delivery && r.text.trim() === text;
               }
               if (deliveryLabel) {
                 // Match strictly by work_delivery AND exact text so neither a different pass
@@ -1340,10 +1355,16 @@ export class BoardRouter {
         extractCliError(err) ||
         directHttpError ||
         "vercel board reply failed with no output (check Vercel authentication with `vercel login` or verify BOARD_URL)";
+      if (params.asProfile && params.labels?.hq2_page_author_kind === "agent" && isBoardProfileDenial(reason)) {
+        throw new BoardProfileDeniedError("Board denied the Page author's profile.");
+      }
       throw new Error(`Board is configured (${targetDesc}) but the reply failed: ${reason}`);
     }
     const cliErr = extractJsonErrorStatus(stdout);
     if (cliErr) {
+      if (params.asProfile && params.labels?.hq2_page_author_kind === "agent" && isBoardProfileDenial(cliErr)) {
+        throw new BoardProfileDeniedError("Board denied the Page author's profile.");
+      }
       throw new Error(`Board is configured (${targetDesc}) but the reply failed: ${cliErr}`);
     }
     const parsed = parseBoardMessagesJson(stdout);
@@ -1351,6 +1372,9 @@ export class BoardRouter {
     const msg: BoardMessage | null = raw
       ? {
           ...raw,
+          ...(params.labels?.hq2_page_notice === "comment" || params.noSync
+            ? { labels: { ...effectiveLabels, ...raw.labels, ...(params.noSync ? { hq2_no_sync: "true" } : {}) } }
+            : {}),
           channel: normalizeChannel(
             raw.channel && raw.channel !== "general"
               ? raw.channel
@@ -1358,12 +1382,7 @@ export class BoardRouter {
           ),
           threadId: raw.threadId ?? threadId,
           parentId: raw.parentId ?? threadId,
-          ...(params.noSync
-            ? {
-                noSync: true,
-                labels: { ...(raw.labels ?? {}), hq2_no_sync: "true" },
-              }
-            : {}),
+          ...(params.noSync ? { noSync: true } : {}),
         }
       : null;
     if (msg) {
@@ -1686,8 +1705,12 @@ export class BoardRouter {
 
       const threadId = msg.threadId ?? msg.parentId ?? msg.id;
       const isExternalPerson = isExternalSyncedHumanMessage(msg);
-      const authorProfile = isExternalPerson ? undefined : msg.by?.profile?.trim().toLowerCase();
-      const isHuman = !authorProfile;
+      const pagePeer = isPageAgentComment(msg);
+      const publisherProfile = isExternalPerson ? undefined : msg.by?.profile?.trim().toLowerCase();
+      const authorProfile = pagePeer ? msg.labels?.hq2_page_author_id?.trim().toLowerCase() : publisherProfile;
+      const isHuman = !pagePeer && !authorProfile;
+      if (pagePeer && (!authorProfile || !msg.labels?.hq2_page_author_session_id || !msg.threadId ||
+          isExternalPerson || (publisherProfile && authorProfile !== publisherProfile))) continue;
 
       // Update thread participation map
       let participants = this.threadParticipants.get(threadId);
@@ -1695,15 +1718,11 @@ export class BoardRouter {
         participants = new Set<string>();
         this.threadParticipants.set(threadId, participants);
       }
-      if (authorProfile) {
-        participants.add(authorProfile);
-      }
-
       // Authorization gate for human / external synced messages:
       // unauthorized external messages remain visible in thread (board.activity),
       // but NEVER wake or steer persistent agents (and NEVER reset channel chatter).
       if (
-        isHuman &&
+        !publisherProfile &&
         !isAuthorizedHumanMessage(msg, workspace?.authorizedHumanIds, {
           requirePairedMatch: workspace?.requireAuthorizedHuman,
           trustedSyncPrincipals: workspace?.trustedSyncPrincipals,
@@ -1712,6 +1731,7 @@ export class BoardRouter {
         continue;
       }
 
+      if (authorProfile) participants.add(authorProfile);
       // Authorized human activity in a channel resets its anti-loop chatter counter.
       if (isHuman) {
         this.resetChannelChatter(channel);
@@ -1721,8 +1741,10 @@ export class BoardRouter {
         (workspace?.removedThreadGuests[threadId] ?? []).map((p) => p.toLowerCase()),
       );
 
+      const pageComment = msg.labels?.hq2_page_notice === "comment";
       const makeEvent = (reason: WakeupEvent["reason"]): WakeupEvent => {
-        const author = msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "human";
+        const author = (pageComment ? msg.labels?.hq2_page_author_handle : undefined)
+          ?? msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "human";
         const trimmedText = msg.text.trim();
         const inlineText =
           trimmedText.length > MAX_INLINE_WAKEUP_MESSAGE_CHARS
@@ -1748,6 +1770,19 @@ export class BoardRouter {
           receivedAt: new Date(nowMs).toISOString(),
         };
       };
+
+      if (pageComment && !pagePeer) {
+        // Re-evaluate normal Board mentions, bounded by the Page authority's allowed targets.
+        // A relay label can narrow a human reply but cannot give agent posts human privileges.
+        if (!isHuman || !msg.threadId || msg.threadId === msg.id) continue;
+        const allowed = pageCommentWakeAudience(msg);
+        for (const session of pageCommentMentionTargets(msg.text, channel, sessions, teams, workspace)) {
+          if (allowed.has(session.boardProfile || session.id)) {
+            decisions.push({ sessionId: session.id, event: makeEvent("mention") });
+          }
+        }
+        continue;
+      }
 
       // Record root metadata so unmentioned human replies to open agent decisions wake the asking agent!
       const isRootMsg = msg.threadId === undefined && msg.parentId === undefined;
@@ -1904,10 +1939,14 @@ export class BoardRouter {
       }
       // Collect all matching recipients for this message first, then enforce the anti-loop
       // chatter circuit breaker ONCE per triggering non-human message (not per recipient fanout!).
+      const pageAudience = pagePeer ? pageCommentWakeAudience(msg) : undefined;
       const matchedRecipients: Array<{ session: AgentSession; reason: WakeupEvent["reason"] }> = [];
       for (const session of boardEligibleSessions) {
         if (session.desiredState !== "running") continue;
         if (!session.boardProfile) continue;
+        if (pageAudience && (!pageAudience.has(session.boardProfile) ||
+            session.id === msg.labels?.hq2_page_author_session_id ||
+            (channelGroup && !channelMembers.some((s) => s.id === session.id)))) continue;
 
         const profileLower = session.boardProfile.toLowerCase();
         // Rule: Never wake an agent for its own post!
@@ -1950,7 +1989,8 @@ export class BoardRouter {
       // Anti-loop chatter circuit breaker (checked & recorded once per message; human replies always bypass!)
       if (!isHuman) {
         if (this.isChannelChatterTripped(channel, nowMs)) {
-          const author = msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "agent";
+          const author = (pagePeer ? msg.labels?.hq2_page_author_handle : undefined)
+            ?? msg.by?.profile ?? msg.by?.handle ?? msg.by?.name ?? "agent";
           const heldWakeups: WakeupDecision[] = matchedRecipients.map(({ session, reason }) => ({
             sessionId: session.id,
             event: makeEvent(reason),
@@ -2257,6 +2297,23 @@ export function isAuthorizedHumanMessage(
   options?: { requirePairedMatch?: boolean; trustedSyncPrincipals?: ReadonlySet<string> },
 ): boolean {
   const isExternal = isExternalSyncedHumanMessage(msg);
+  if (msg.labels?.hq2_page_notice === "comment") {
+    const pageActor = normalizeHumanIdentity(msg.labels.hq2_page_author_id);
+    if (!pageActor || isExternal || msg.by?.profile?.trim()) return false;
+    if (isPageAgentComment(msg) && !msg.by?.id?.trim() && !msg.by?.handle?.trim()) return false;
+    // A Page invite is a grant to comment on that Page. In a paired workspace it cannot
+    // borrow the relay's native Board identity to steer agents. The reserved operator
+    // principal originates in the daemon's own human session; its Board receipt is still checked below.
+    if (options?.requirePairedMatch) {
+      const isOperator = pageActor === "human:operator";
+      if (!isPageAgentComment(msg) && !isOperator && !authorizedHumanIds?.has(pageActor)) return false;
+      // Only the local workspace store sets localOnly. A hosted reply must pass
+      // the publisher identity check even when it carries the operator Page label.
+      if ((isOperator || isPageAgentComment(msg)) && "localOnly" in msg && msg.localOnly === true &&
+          normalizeHumanIdentity(msg.by?.id) === pageActor) return true;
+      if (!msg.by?.id && !msg.by?.handle) return false;
+    }
+  }
   if (!isExternal && msg.by?.profile?.trim()) return true;
 
   if (isExternal) {
@@ -2492,13 +2549,17 @@ function normalizeRawMessage(
   };
 }
 
-export function parseBoardMessagesJson(rawStdout: string): BoardMessage[] {
+export function parseBoardMessagesJson(rawStdout: string, options?: { preserveMissingChannel?: boolean }): BoardMessage[] {
   const parsed = parseJsonFromCli(rawStdout);
   if (!parsed) return [];
 
   const out: BoardMessage[] = [];
   const pushMsg = (raw: unknown, opts?: { fallbackThreadId?: string; replyCountOverride?: number }) => {
     const normalized = normalizeRawMessage(raw, opts);
+    if (normalized && options?.preserveMissingChannel && raw && typeof raw === "object" &&
+        (!("channel" in raw) || typeof raw.channel !== "string" || !raw.channel.trim())) {
+      normalized.channel = "";
+    }
     if (normalized) out.push(normalized);
     return normalized;
   };

@@ -630,6 +630,7 @@ export class PageAuthorityServer {
   private unsubRevoked: (() => void) | null = null;
   private unsubEvents: (() => void) | null = null;
   private unsubDispatchIntents: (() => void) | null = null;
+  private unsubCommentDeliveries: (() => void) | null = null;
 
   constructor(options: PageAuthorityServerOptions) {
     this.store = options.store;
@@ -843,6 +844,18 @@ export class PageAuthorityServer {
     return constantTimeEquals(token, this.serviceToken);
   }
 
+  private broadcastServiceEvent(event: string, data: unknown): void {
+    if (!this.serviceEventClients.size) return;
+    const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const client of this.serviceEventClients) {
+      try {
+        client.write(frame);
+      } catch {
+        this.serviceEventClients.delete(client);
+      }
+    }
+  }
+
   async start(): Promise<{ port: number; url: string; wsUrl: string }> {
     if (this.server && this.boundPort !== null) {
       return { port: this.boundPort, url: this.getBaseUrl()!, wsUrl: this.getWsBaseUrl()! };
@@ -905,16 +918,11 @@ export class PageAuthorityServer {
       } catch {
         // isolate callback errors
       }
-      if (this.serviceEventClients.size > 0) {
-        const line = `event: dispatch_intents\ndata: ${JSON.stringify({ intents })}\n\n`;
-        for (const clientRes of Array.from(this.serviceEventClients)) {
-          try {
-            clientRes.write(line);
-          } catch {
-            this.serviceEventClients.delete(clientRes);
-          }
-        }
-      }
+      this.broadcastServiceEvent("dispatch_intents", { intents });
+    });
+
+    this.unsubCommentDeliveries = this.store.onCommentDeliveries(() => {
+      this.broadcastServiceEvent("board_comments_pending", {});
     });
 
     try {
@@ -951,6 +959,8 @@ export class PageAuthorityServer {
       this.unsubEvents = null;
       this.unsubDispatchIntents?.();
       this.unsubDispatchIntents = null;
+      this.unsubCommentDeliveries?.();
+      this.unsubCommentDeliveries = null;
       throw err;
     }
 
@@ -964,6 +974,8 @@ export class PageAuthorityServer {
     this.unsubEvents = null;
     this.unsubDispatchIntents?.();
     this.unsubDispatchIntents = null;
+    this.unsubCommentDeliveries?.();
+    this.unsubCommentDeliveries = null;
 
     for (const sseRes of Array.from(this.serviceEventClients)) {
       try {
@@ -1366,6 +1378,16 @@ export class PageAuthorityServer {
         );
       case "page.listPendingFirstDraftNotices":
         return this.store.listPendingFirstDraftNotices();
+      case "page.listPendingCommentDeliveries":
+        return this.store.listPendingCommentDeliveries();
+      case "page.claimCommentDelivery":
+        return this.store.claimCommentDelivery(
+          String(p.pageId ?? ""), String(p.commentId ?? ""), String(p.claimId ?? ""),
+        );
+      case "page.completeCommentDelivery":
+        return this.store.completeCommentDelivery(
+          String(p.pageId ?? ""), String(p.commentId ?? ""), String(p.claimId ?? ""),
+        );
       case "page.markFirstDraftNoticePosted":
         return this.store.markFirstDraftNoticePosted(
           String(p.pageId ?? ""),
@@ -1436,7 +1458,7 @@ export class PageAuthorityServer {
         return;
       }
 
-      // Internal service SSE event stream for external PageAuthorityServer -> Hq2Daemon Ask dispatch
+      // Only the daemon service stream receives Ask intents and comment outbox wakeups.
       if (method === "GET" && path === "/api/service/events") {
         const { token } = extractAuth(req);
         if (!this.isServiceToken(token)) {
@@ -1448,7 +1470,8 @@ export class PageAuthorityServer {
           Connection: "keep-alive",
           "X-Content-Type-Options": "nosniff",
         });
-        res.write(": connected\n\n");
+        // Drain on every subscription, including after a disconnect while commits were being made.
+        res.write("event: board_comments_pending\ndata: {}\n\n");
         this.serviceEventClients.add(res);
         req.on("close", () => {
           this.serviceEventClients.delete(res);
@@ -1775,7 +1798,7 @@ export class PageAuthorityServer {
         }
         const resolved =
           body.materialize === true
-            ? await this.store.materializeThreadPage(actor, binding)
+            ? await this.store.materializeThreadPage(actor, binding, { unverifiedThreadBinding: true })
             : this.store.resolveThreadPage(actor, binding);
         sendJson(res, 200, resolved);
         return;
@@ -1811,7 +1834,7 @@ export class PageAuthorityServer {
           opId: String(body.opId ?? ""),
           ops: Array.isArray(body.ops) ? (body.ops as PageApplyOp[]) : [],
           requesterId: typeof body.requesterId === "string" ? body.requesterId : undefined,
-        });
+        }, { unverifiedThreadBinding: true });
         sendJson(res, 200, receipt);
         return;
       }
@@ -1831,7 +1854,7 @@ export class PageAuthorityServer {
             ...(body.input !== undefined ? { input: body.input } : {}),
             timeoutMs: typeof body.timeoutMs === "number" ? body.timeoutMs : undefined,
           },
-          this.codeModeOptions,
+          { ...this.codeModeOptions, unverifiedThreadBinding: true },
         );
         sendJson(res, 200, result);
         return;

@@ -188,7 +188,7 @@ const Hq2StructuredBlockNode = Node.create({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(StructuredBlockNodeView, {
+    const render = ReactNodeViewRenderer(StructuredBlockNodeView, {
       attrs: ({ node }) => {
         const blockId = String(node.attrs.blockId ?? "");
         const blockType = String(node.attrs.blockType ?? "");
@@ -202,14 +202,24 @@ const Hq2StructuredBlockNode = Node.create({
         };
       },
       stopEvent: ({ event }) => {
+        // Let the browser drag-select text inside the rendered atom. The editor's
+        // mouse handler maps positions here to the atom's boundary.
+        if (event.type === "mousedown") return true;
         const target = event.target as HTMLElement | null;
         return Boolean(
           target &&
             target.closest("input, select, textarea, button, a, .lp-table, .lp-paste-preview, .lp-row-ask-bar"),
         );
       },
-      ignoreMutation: () => true,
     });
+    return (props) => {
+      const view = render(props);
+      const ignoreMutation = view.ignoreMutation?.bind(view);
+      // This atom has no editable contentDOM. Its text range is meaningful to a
+      // reviewer even though it cannot be represented as a ProseMirror cursor.
+      view.ignoreMutation = (mutation) => mutation.type === "selection" || (ignoreMutation?.(mutation) ?? false);
+      return view;
+    };
   },
 });
 
@@ -278,12 +288,28 @@ export interface ProseSelectionQuote {
   quotedText: string;
 }
 
+// A thread has one blockId, so a range spanning blocks belongs to its first block.
+function readSelectionQuote(root: HTMLElement, selection: Selection): ProseSelectionQuote | null {
+  if (selection.isCollapsed || !selection.rangeCount) return null;
+  const range = selection.getRangeAt(0);
+  if (!root.contains(range.commonAncestorContainer)) return null;
+
+  // Selecting a whole block (or Select All) can place the start between elements.
+  let block: globalThis.Node | null =
+    range.startContainer === root ? root.childNodes.item(range.startOffset) : range.startContainer;
+  while (block && block.parentNode !== root) block = block.parentNode;
+  const blockId = block instanceof HTMLElement ? block.dataset.blockId : undefined;
+  const quotedText = selection.toString();
+  return blockId && quotedText ? { blockId, quotedText } : null;
+}
+
 interface ProseEditorProps {
   ydoc: Y.Doc;
   blocks: PageBlock[];
   canEdit: boolean;
   syncReady: boolean;
-  onSelectionQuote?: (quote: ProseSelectionQuote) => void;
+  onSelectionQuote: (quote: ProseSelectionQuote | null) => void;
+  onStartComment: (quote: ProseSelectionQuote) => void;
   onInsertTable: () => void;
   onInsertCallout: () => void;
   onUploadImage: (file: File) => void;
@@ -321,20 +347,20 @@ function blocksToInitialHtml(blocks: PageBlock[]): string {
   return parts.join("") || "<p></p>";
 }
 
-export function ProseEditor({
+export const ProseEditor = React.memo(function ProseEditor({
   ydoc,
   blocks,
   canEdit,
   syncReady,
   onSelectionQuote,
+  onStartComment,
   onInsertTable,
   onInsertCallout,
   onUploadImage,
 }: ProseEditorProps): React.ReactElement {
   const seededRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const onSelectionQuoteRef = useRef(onSelectionQuote);
-  onSelectionQuoteRef.current = onSelectionQuote;
+  const proseRef = useRef<HTMLDivElement>(null);
 
   const editor = useEditor({
     editable: canEdit,
@@ -354,25 +380,46 @@ export function ProseEditor({
       TaskList,
       TaskItem.configure({ nested: true }),
     ],
-    onSelectionUpdate: ({ editor: ed }) => {
-      const { from, to, $from } = ed.state.selection;
-      if (from === to) return;
-      const quotedText = ed.state.doc.textBetween(from, to, "\n").trim();
-      if (!quotedText) return;
-      let blockId: string | null = null;
-      for (let d = $from.depth; d >= 1; d--) {
-        const node = $from.node(d);
-        const candidate = node.attrs?.blockId;
-        if (typeof candidate === "string" && candidate.trim()) {
-          blockId = candidate.trim();
-          break;
-        }
-      }
-      if (blockId) {
-        onSelectionQuoteRef.current?.({ blockId, quotedText });
-      }
-    },
   });
+
+  useEffect(() => {
+    if (!canEdit || !editor) return;
+    const root = proseRef.current?.querySelector<HTMLElement>(".ProseMirror");
+    if (!root) return;
+    const capture = (event: Event) => {
+      const selection = document.getSelection();
+      if (!selection) return;
+      if (!selection.isCollapsed) {
+        onSelectionQuote(readSelectionQuote(root, selection));
+      } else if (
+        event.type !== "selectionchange" ||
+        (root.contains(document.activeElement) &&
+          (!selection.rangeCount || root.contains(selection.anchorNode)))
+      ) {
+        // Moving the caret in the document clears the target. Blurring into a
+        // rail control may also collapse the browser range, but keeps the quote.
+        onSelectionQuote(null);
+      }
+    };
+    const startWithKeyboard = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || !event.altKey || event.code !== "KeyM") return;
+      const selection = document.getSelection();
+      const quote = selection && readSelectionQuote(root, selection);
+      if (!quote) return;
+      event.preventDefault();
+      onStartComment(quote);
+    };
+    document.addEventListener("selectionchange", capture);
+    root.addEventListener("pointerup", capture);
+    root.addEventListener("keyup", capture);
+    root.addEventListener("keydown", startWithKeyboard);
+    return () => {
+      document.removeEventListener("selectionchange", capture);
+      root.removeEventListener("pointerup", capture);
+      root.removeEventListener("keyup", capture);
+      root.removeEventListener("keydown", startWithKeyboard);
+    };
+  }, [canEdit, editor, onSelectionQuote, onStartComment]);
 
   useEffect(() => {
     if (!editor) return;
@@ -381,7 +428,7 @@ export function ProseEditor({
 
   // Seed Tiptap fragment from canonical blocks ONLY when server's `default` XmlFragment is empty
   useEffect(() => {
-    if (!editor || !syncReady || seededRef.current) return;
+    if (!editor || !syncReady || !canEdit || seededRef.current) return;
     const frag = ydoc.getXmlFragment("default");
     if (frag.length === 0 && blocks.length > 0) {
       seededRef.current = true;
@@ -389,7 +436,7 @@ export function ProseEditor({
       return;
     }
     seededRef.current = true;
-  }, [blocks, editor, syncReady, ydoc]);
+  }, [blocks, canEdit, editor, syncReady, ydoc]);
 
   return (
     <div>
@@ -502,9 +549,9 @@ export function ProseEditor({
           />
         </div>
       ) : null}
-      <div className="lp-prose-container">
+      <div ref={proseRef} className="lp-prose-container">
         <EditorContent editor={editor} />
       </div>
     </div>
   );
-}
+});

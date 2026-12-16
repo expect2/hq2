@@ -51,6 +51,8 @@ export interface StandingTeamAdmission {
     handle: string;
     displayName?: string;
     harness: string;
+    /** Native Board profile, or null for a local-only session. Older rosters omit this field. */
+    boardProfile?: string | null;
     /** Whether this harness supports page-scoped isolated sessions for private pages. */
     supportsIsolation?: boolean;
   }>;
@@ -384,6 +386,28 @@ export interface PageComment {
   askId?: string;
 }
 
+/** Service-only references. Historical comments without an outbox entry stay on the Page. */
+export interface PageCommentDeliveryRef {
+  pageId: string;
+  commentId: string;
+}
+
+export interface PageCommentDelivery extends PageCommentDeliveryRef {
+  threadBinding: ThreadBinding;
+  commentThreadId: string;
+  authorId: string;
+  authorHandle: string;
+  authorKind: ActorKind;
+  /** Authenticated session at commit time. Used to verify the agent's live Board identity. */
+  authorSessionId?: string;
+  text: string;
+  quotedText: string;
+  isReply: boolean;
+  createdAt: string;
+  /** Live Page members eligible to receive this content in their ordinary agent session. */
+  agentActorIds: string[];
+}
+
 export interface PageCommentThread {
   commentThreadId: string;
   pageId: string;
@@ -570,6 +594,8 @@ export interface PageDocumentState {
   title: string;
   visibility: "thread" | "private";
   threadBinding?: ThreadBinding;
+  /** Set by the authority when a public Page client supplied the initial binding. */
+  unverifiedThreadBinding?: boolean;
   ownerId: string;
   archived: boolean;
   archivedAt?: string;
@@ -589,6 +615,12 @@ export interface PageDocumentState {
   invites: Record<string, PageInvite>;
   proposals: Record<string, PageProposal>;
   commentThreads: Record<string, PageCommentThread>;
+  /** Only undelivered Board comments, keyed by committed comment ID. */
+  pendingCommentDeliveries?: Record<string, {
+    commentThreadId: string;
+    authorSessionId?: string;
+    claim?: { id: string; expiresAt: number };
+  }>;
   asks: Record<string, PageAsk>;
   tasks: Record<string, PageAskTask>;
   revisions: PageRevision[];
@@ -648,6 +680,8 @@ export interface PageReadResult {
   seq: number;
   docGeneration: number;
   threadBinding?: ThreadBinding;
+  /** Board destination for new ordinary comments, when this Page has a trusted thread binding. */
+  commentBoardChannel?: string;
   blocks: PageBlock[];
   proposals?: PageProposal[];
   commentThreads?: PageCommentThread[];
@@ -660,6 +694,7 @@ export interface PageReadResult {
     kind: ActorKind;
     role: PageRole;
     harness?: string;
+    boardMention?: string;
   }>;
 }
 

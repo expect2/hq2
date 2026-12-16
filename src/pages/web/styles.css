@@ -30,7 +30,8 @@ html, body {
   font-size: 14px;
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
-  overflow-x: hidden;
+  /* Keep the viewport as the scroll container for the sticky header and rail. */
+  overflow-x: clip;
 }
 
 .lp-shell {
@@ -376,6 +377,7 @@ html, body {
 }
 
 /* Structured blocks (tables, callouts, diagrams, images, options) */
+
 .lp-blocks-stack {
   display: flex;
   flex-direction: column;
@@ -630,13 +632,15 @@ select.lp-cell-input {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  max-height: calc(100vh - var(--lp-topbar-h, 49px));
+  align-self: start;
+  height: calc(100dvh - var(--lp-topbar-h, 49px));
   position: sticky;
   top: var(--lp-topbar-h, 49px);
 }
 
 .lp-rail-tabs {
   display: flex;
+  flex-shrink: 0;
   flex-wrap: nowrap;
   align-items: center;
   gap: 2px;
@@ -672,7 +676,9 @@ select.lp-cell-input {
 
 .lp-rail-body {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior-y: contain;
   padding: 12px;
   display: flex;
   flex-direction: column;
@@ -687,6 +693,50 @@ select.lp-cell-input {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.lp-mention-field {
+  width: 100%;
+  min-width: 0;
+}
+
+.lp-mention-field textarea {
+  display: block;
+}
+
+.lp-mention-list {
+  max-height: 10rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin-top: 3px;
+  border: 1px solid var(--lp-border-strong);
+  border-radius: 6px;
+  background: var(--lp-pane);
+}
+
+.lp-mention-list [role="option"] {
+  display: block;
+  width: 100%;
+  padding: 6px 9px;
+  border: 0;
+  background: transparent;
+  color: var(--lp-ink);
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.lp-mention-list [aria-selected="true"],
+.lp-mention-list [role="option"]:hover {
+  background: var(--lp-selection);
+  color: var(--lp-focus);
+}
+
+.lp-comment-quote {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .lp-card-head {
@@ -751,11 +801,10 @@ select.lp-cell-input {
   }
   .lp-rail {
     position: fixed;
-    inset: var(--lp-topbar-h, 49px) 0 0 0;
+    inset-inline: 0;
     z-index: 30;
     border-left: none;
     border-top: 1px solid var(--lp-border);
-    max-height: calc(100vh - var(--lp-topbar-h, 49px));
     display: none;
   }
   .lp-rail.is-drawer-open {

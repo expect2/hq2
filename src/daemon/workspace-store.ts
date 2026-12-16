@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { getHq2Paths } from "../shared/paths.js";
 import type { BoardThread } from "../shared/protocol.js";
+import { pageCommentWakeAudience } from "./board-page-comment.js";
 import {
   createEmptyWorkspaceState,
   DEFAULT_POINT_PERSON_RANKING,
@@ -15,6 +16,9 @@ import {
   type SavedPaneLayout,
   type WorkspaceState,
 } from "../shared/workspace.js";
+
+/** Local delivery bookkeeping, persisted with the reply before the Page service is acknowledged. */
+type StoredLocalMessage = LocalConversationMessage & { pageCommentWakePending?: true };
 
 /**
  * Persists additive redesign workspace state in `<hq2Home>/workspace.json`.
@@ -311,9 +315,10 @@ export class WorkspaceStore {
       id?: string;
       createdAt?: string;
     },
+    options?: { trackPageCommentWake?: boolean },
   ): LocalConversationMessage {
     const now = msg.createdAt ?? new Date().toISOString();
-    const full: LocalConversationMessage = {
+    const full: StoredLocalMessage = {
       id: msg.id ?? `local_${randomUUID().slice(0, 12)}`,
       channel: msg.channel,
       threadId: msg.threadId,
@@ -325,6 +330,7 @@ export class WorkspaceStore {
       sessionId: msg.sessionId,
       ...(msg.idempotencyKey ? { idempotencyKey: msg.idempotencyKey } : {}),
       ...(msg.roleDelivery ? { roleDelivery: msg.roleDelivery } : {}),
+      ...(options?.trackPageCommentWake ? { pageCommentWakePending: true } : {}),
       localOnly: true,
     };
     const store = this.state.localConversations[conversationId] ?? {
@@ -338,11 +344,45 @@ export class WorkspaceStore {
     if (existing) {
       return existing;
     }
+    const oldUpdatedAt = store.updatedAt;
+    const newConversation = !this.state.localConversations[conversationId];
     store.messages.push(full);
     store.updatedAt = now;
     this.state.localConversations[conversationId] = store;
-    this.save();
+    try {
+      this.save();
+    } catch (err) {
+      store.messages.pop();
+      store.updatedAt = oldUpdatedAt;
+      if (newConversation) delete this.state.localConversations[conversationId];
+      throw err;
+    }
     return full;
+  }
+
+  /** Reserve the one local wake attempt before sending input to a harness. */
+  claimLocalPageCommentWake(
+    conversationId: string,
+    messageId: string,
+    currentRecipientIds: readonly string[],
+  ): LocalConversationMessage | null {
+    const store = this.state.localConversations[conversationId];
+    const msg = store?.messages.find((m) => m.id === messageId) as StoredLocalMessage | undefined;
+    if (!msg?.pageCommentWakePending) return null;
+    const original = pageCommentWakeAudience(msg);
+    const recipients = currentRecipientIds.filter((id) => original.has(id));
+    const labels = { ...msg.labels, hq2_page_recipients: JSON.stringify(recipients) };
+    const previousLabels = msg.labels;
+    delete msg.pageCommentWakePending;
+    msg.labels = labels;
+    try {
+      this.save();
+    } catch (err) {
+      msg.pageCommentWakePending = true;
+      msg.labels = previousLabels;
+      throw err;
+    }
+    return msg;
   }
 
   findLocalMessageByIdempotencyKey(

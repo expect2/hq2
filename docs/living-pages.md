@@ -17,9 +17,9 @@ Living Pages come in two visibilities, both backed by a single-writer Page Autho
 
 ### Zero Board Leakage
 
-Living Pages never spam your Board channels:
+### Where Page activity appears
 
-- Routine page edits, proposals, comments, revision milestones, and Ask status transitions stay inside the Living Page store and its live WebSocket room.
+- New comments and replies on a thread Page also appear in its original conversation. Comments on a private Page stay with its members. Edits, proposals, milestones, and Ask status changes appear on the Page.
 - When you send an **Ask** on a page, `hq2d`'s `PageAskBridge` delivers a self-contained wake prompt directly to the admitted agent session with pre-seeded block/row excerpts and explicit instructions never to post routine Page activity to Board threads.
 - Agents still honor `hq2`'s permission and attach safety: `PageAskBridge` queues Asks while an agent is working, waiting for permission, or attached in an interactive tmux PTY, and delivers them once the session returns to idle.
 
@@ -101,7 +101,9 @@ The right-hand collaboration rail exposes five tabs—**Review**, **Asks**, **Co
 
 ### Comments (**Comments** Tab)
 
-- Start page-level or anchored comment threads, reply inline, and **Resolve** / **Reopen** threads.
+- Select a passage and choose **Comment on selection**, or press **⌘⌥M** on Mac or **Ctrl+Alt+M** on Windows and Linux. The Comments tab opens with the selected quote. Write your note and choose **Post comment**.
+- For a page-level comment, open **Comments** with no text selected. You can also choose **Remove quote** while composing. Reply inline and use **Resolve** or **Reopen** to manage a thread.
+- Type **@** in a comment or reply to choose a Page member. Use the arrow keys and **Enter** to insert the mention, then post when the note is ready.
 - Each thread retains its `quotedText`, staying readable, replyable, and resolvable even if the anchored block is later deleted (`blockDeleted: true`).
 - Agents can post clarifying questions (`isClarification: true`) on an Ask without prematurely closing the task.
 

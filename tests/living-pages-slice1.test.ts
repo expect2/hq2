@@ -130,6 +130,35 @@ async function postMcp(url: string, body: unknown, token?: string): Promise<{ st
 }
 
 describe("Living Pages Slice 1 (A57@10)", () => {
+  it("exposes routable comment mentions for current thread members only", async () => {
+    const store = new PageAuthorityStore({ dataDir: makeTempDir("hq2-page-mention-roster-") });
+    setupStandingTeam(store);
+    const admission = store.getStandingTeamAdmission("team-core")!;
+    admission.agents = [
+      { actorId: "profile-one", handle: "profile-one", harness: "codex" },
+      { actorId: "profile-two", handle: "reviewer", boardProfile: "profile-two", harness: "claude" },
+      { actorId: "local-seat", handle: "local-seat", boardProfile: null, harness: "codex" },
+    ];
+    admission.humanMembers.push({ actorId: "vercel:user:1234", handle: "project-reader", role: "editor" });
+    store.setStandingTeamAdmission(admission);
+    const { pageId } = await store.materializeThreadPage(MEIR, {
+      workspaceId: "ws-1", teamId: "team-core", source: "#example", threadId: "msg-mentions",
+    });
+    const mentions = () => store.pageRead(MEIR, { pageId }).members?.flatMap((m) => m.boardMention ?? []).sort();
+    expect(mentions()).toEqual(["@hq2/profile-one", "@hq2/profile-two", "@project-reader"]);
+    admission.agents.shift();
+    store.setStandingTeamAdmission(admission);
+    expect(mentions()).toEqual(["@hq2/profile-two", "@project-reader"]);
+    const groupPage = await store.materializeThreadPage(MEIR, {
+      workspaceId: "ws-1", source: "hq-group/review", threadId: "msg-group",
+    });
+    await store.admitAgent(MEIR, groupPage.pageId, { actorId: "profile-two", handle: "reviewer", harness: "claude" });
+    expect(store.pageRead(MEIR, { pageId: groupPage.pageId }).members?.flatMap((m) => m.boardMention ?? []))
+      .toEqual(["@hq2/profile-two"]);
+    const personal = await store.createPrivatePage(MEIR, { workspaceId: "ws-1", title: "Personal draft" });
+    expect(store.pageRead(MEIR, { pageId: personal.pageId }).members?.every((m) => !m.boardMention)).toBe(true);
+  });
+
   it("Gate 1: lazy 1:1 thread binding creates zero entries on open and converges concurrent edits/proposals onto one page with deterministic single human owner", async () => {
     const dir = makeTempDir("hq2-pages-g1-");
     const store = new PageAuthorityStore({ dataDir: dir });

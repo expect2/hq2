@@ -6,7 +6,7 @@ import {
   type QuarantinedDraftSnapshot,
   type RoomEventMessage,
 } from "./api.js";
-import { ProseEditor, StructuredBlocksContext } from "./ProseEditor.js";
+import { ProseEditor, StructuredBlocksContext, type ProseSelectionQuote } from "./ProseEditor.js";
 import { SideRail, type AskDraftTarget, type RailTab } from "./SideRail.js";
 import { computePageDirtyState, type ConnectionState } from "./table-helpers.js";
 
@@ -83,13 +83,24 @@ export function LivingPageApp({
     syncHeight();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(syncHeight);
-    ro.observe(topbar);
+    ro.observe(topbar, { box: "border-box" });
     return () => ro.disconnect();
   }, []);
 
   const [railTab, setRailTab] = useState<RailTab>("proposals");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [askTarget, setAskTarget] = useState<AskDraftTarget | null>(null);
+  const [selectionQuote, setSelectionQuote] = useState<ProseSelectionQuote | null>(null);
+  const [commentRequest, setCommentRequest] = useState<ProseSelectionQuote | null>(null);
+  const captureSelection = useCallback((quote: ProseSelectionQuote | null) => {
+    setSelectionQuote(quote);
+    if (quote) setAskTarget(quote);
+  }, []);
+  const startComment = useCallback((quote: ProseSelectionQuote) => {
+    setCommentRequest({ ...quote });
+    setRailTab("comments");
+    setDrawerOpen(true);
+  }, []);
   const [arrivalNotice, setArrivalNotice] = useState<{ label: string; tab: RailTab } | null>(null);
 
   const pendingLocalRef = useRef(pendingLocalUpdates);
@@ -219,7 +230,8 @@ export function LivingPageApp({
   const myMember = (page?.members ?? []).find((m) => m.actorId === actorId);
   const canEdit =
     connectionState !== "revoked" &&
-    (myMember ? myMember.role === "owner" || myMember.role === "editor" : true);
+    !page?.archived &&
+    (myMember?.role === "owner" || myMember?.role === "editor");
   const isOwner = Boolean(page && page.ownerId === actorId);
 
   const handleTitleChange = (nextTitle: string) => {
@@ -231,7 +243,7 @@ export function LivingPageApp({
     }, `title:${actorId}`);
   };
 
-  const handleInsertTable = async () => {
+  const handleInsertTable = useCallback(async () => {
     if (!canEdit) return;
     const uniqueSuffix =
       typeof globalThis.crypto?.randomUUID === "function"
@@ -269,9 +281,9 @@ export function LivingPageApp({
       ],
     });
     await refreshPage();
-  };
+  }, [canEdit, pageId, refreshPage]);
 
-  const handleInsertCallout = async () => {
+  const handleInsertCallout = useCallback(async () => {
     if (!canEdit) return;
     await pageApi.mutateBlocks(pageId, {
       addBlocks: [
@@ -286,9 +298,9 @@ export function LivingPageApp({
       ],
     });
     await refreshPage();
-  };
+  }, [canEdit, pageId, refreshPage]);
 
-  const handleUploadImage = async (file: File) => {
+  const handleUploadImage = useCallback(async (file: File) => {
     if (!canEdit) return;
     const buf = await file.arrayBuffer();
     const bytes = new Uint8Array(buf);
@@ -308,7 +320,7 @@ export function LivingPageApp({
       ],
     });
     await refreshPage();
-  };
+  }, [canEdit, pageId, refreshPage]);
 
   const handleCopyRecoveryJson = async () => {
     const dump = JSON.stringify(
@@ -382,6 +394,16 @@ export function LivingPageApp({
           ) : null}
         </div>
         <div className="lp-topbar-right">
+          {canEdit && selectionQuote ? (
+            <button
+              type="button"
+              className="lp-btn"
+              aria-keyshortcuts="Control+Alt+M Meta+Alt+M"
+              onClick={() => startComment(selectionQuote)}
+            >
+              Comment on selection
+            </button>
+          ) : null}
           <span className="lp-muted">
             {actorHandle}
             {page ? ` · seq ${page.seq}` : ""}
@@ -464,12 +486,11 @@ export function LivingPageApp({
               blocks={page?.blocks ?? []}
               canEdit={canEdit}
               syncReady={syncReady}
-              onSelectionQuote={(quote) => {
-                setAskTarget({ blockId: quote.blockId, quotedText: quote.quotedText });
-              }}
-              onInsertTable={() => void handleInsertTable()}
-              onInsertCallout={() => void handleInsertCallout()}
-              onUploadImage={(file) => void handleUploadImage(file)}
+              onSelectionQuote={captureSelection}
+              onStartComment={startComment}
+              onInsertTable={handleInsertTable}
+              onInsertCallout={handleInsertCallout}
+              onUploadImage={handleUploadImage}
             />
           </StructuredBlocksContext.Provider>
         </main>
@@ -483,6 +504,9 @@ export function LivingPageApp({
             activeTab={railTab}
             drawerOpen={drawerOpen}
             askTarget={askTarget}
+            selectionQuote={selectionQuote}
+            commentRequest={commentRequest}
+            onClearSelection={() => setSelectionQuote(null)}
             onSelectTab={setRailTab}
             onCloseDrawer={() => setDrawerOpen(false)}
             onClearAskTarget={() => setAskTarget(null)}

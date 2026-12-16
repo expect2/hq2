@@ -200,6 +200,7 @@ import {
   type WakeupSuppressionReason,
   type WorkspaceRoutingContext,
 } from "./board-router.js";
+import { deliverPageCommentToBoard, isPageAgentComment, PageCommentAuthorUnavailableError } from "./board-page-comment.js";
 import {
   DEFAULT_MAX_HELPERS_PER_AGENT,
   EFFORT_LEVELS,
@@ -232,6 +233,8 @@ import {
   type PageApplyRequest,
   type PageAskTask,
   type PageBackupBundle,
+  type PageCommentDelivery,
+  type PageCommentDeliveryRef,
   type PageReadRequest,
   type PageReadResult,
   type PageRunRequest,
@@ -510,6 +513,9 @@ export class Hq2Daemon {
   private lastPendingUpgradeKey: string | null = null;
   private embeddedPageServer: PageAuthorityServer | null = null;
   private unsubPageDispatchIntents: (() => void) | null = null;
+  private unsubPageCommentDeliveries: (() => void) | null = null;
+  private pageCommentDrain: Promise<void> | null = null;
+  private pageCommentDrainRequested = false;
   private readonly chatterFlushTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly flushingChatterChannels = new Set<string>();
   private externalPageEventsAbort: AbortController | null = null;
@@ -881,6 +887,9 @@ export class Hq2Daemon {
     });
     this.unsubPageDispatchIntents = this.pageStore.onDispatchIntents((intents) => {
       void this.pageAskBridge.handleDispatchIntents(intents).catch(() => {});
+    });
+    this.unsubPageCommentDeliveries = this.pageStore.onCommentDeliveries(() => {
+      void this.deliverPendingPageComments();
     });
     this.mcpServer = new Hq2McpServer({
       getLocalSession: (sessionId) => this.state.sessions.find((s) => s.id === sessionId),
@@ -1843,7 +1852,7 @@ export class Hq2Daemon {
   }
 
   /**
-   * Subscribes to SSE `dispatch_intents` events from an external standalone `PageAuthorityServer`
+   * Subscribes to Ask dispatch and comment outbox events from an external `PageAuthorityServer`
    * if one is running on `this.pageStore.dataDir`. Idempotent for the active lock key, cleans up
    * when the external lock disappears or belongs to our own embedded server, and schedules a
    * bounded reconnect on transient drops.
@@ -1893,6 +1902,10 @@ export class Hq2Daemon {
           while ((idx = buf.indexOf("\n\n")) !== -1) {
             const frame = buf.slice(0, idx);
             buf = buf.slice(idx + 2);
+            if (frame.split("\n").some((line) => line.trim() === "event: board_comments_pending")) {
+              void this.deliverPendingPageComments();
+              continue;
+            }
             const dataLine = frame
               .split("\n")
               .find((l) => l.startsWith("data:"))
@@ -2236,6 +2249,103 @@ export class Hq2Daemon {
     return { threadBinding };
   }
 
+  /** Coalesce overlapping commit and reconnect signals, including ones arriving during a drain. */
+  deliverPendingPageComments(): Promise<void> {
+    if (this.shuttingDown) return Promise.resolve();
+    this.pageCommentDrainRequested = true;
+    if (!this.pageCommentDrain) {
+      this.pageCommentDrain = this.drainPageComments().finally(() => {
+        this.pageCommentDrain = null;
+        if (this.pageCommentDrainRequested && !this.shuttingDown) void this.deliverPendingPageComments();
+      });
+    }
+    return this.pageCommentDrain;
+  }
+
+  private async drainPageComments(): Promise<void> {
+    do {
+      this.pageCommentDrainRequested = false;
+      let pending: PageCommentDeliveryRef[];
+      try {
+        pending = await this.dispatchPageAuthority("page.listPendingCommentDeliveries", null, {}, () =>
+          this.pageStore.listPendingCommentDeliveries(),
+        );
+      } catch {
+        // The authority may be restarting. The watchdog will retry.
+        return;
+      }
+
+      for (const ref of pending) {
+        if (this.shuttingDown) return;
+        const { pageId, commentId } = ref;
+        const claimId = randomUUID();
+        const params = { pageId, commentId, claimId };
+        try {
+          const delivery = await this.dispatchPageAuthority("page.claimCommentDelivery", null, params, () =>
+            this.pageStore.claimCommentDelivery(pageId, commentId, claimId),
+          );
+          if (!delivery || this.shuttingDown) continue;
+          try {
+            await this.postPageComment(delivery);
+          } catch (error) {
+            // A disconnected host may still own the author. Once all rosters are available,
+            // a removed or moved author must not block subsequent replies in this discussion.
+            if (!(error instanceof PageCommentAuthorUnavailableError) ||
+                this.state.hosts.some((host) => this.remoteProxies.get(host.alias)?.state.status !== "connected" ||
+                  !this.remoteSnapshots.has(host.alias))) throw error;
+            this.log("info", `page.comment.author_unavailable page=${pageId} comment=${commentId}`);
+          }
+          await this.dispatchPageAuthority("page.completeCommentDelivery", null, params, () =>
+            this.pageStore.completeCommentDelivery(pageId, commentId, claimId),
+          );
+        } catch {
+          // The lease expires if either Board or the authority fails. A retry reconciles
+          // the same labeled reply in the original thread before attempting another post.
+          this.log("warn", `page.comment.deferred page=${pageId} comment=${commentId}`);
+        }
+      }
+    } while (this.pageCommentDrainRequested && !this.shuttingDown);
+  }
+
+  private async postPageComment(delivery: PageCommentDelivery): Promise<void> {
+    const teams = this.getMergedTeams();
+    const binding = delivery.threadBinding;
+    const team = teams.find((t) => t.id === binding.teamId);
+    const localThread = binding.threadId.startsWith("local_");
+    // Older team Pages may store the generic source "board" instead of the team's channel.
+    // The Board read must still prove that the exact root belongs to that channel.
+    const genericTeamSource = binding.source === "board" || binding.source === `team:${binding.teamId}` ||
+      (localThread && binding.source === "local");
+    if (team && genericTeamSource) {
+      delivery = { ...delivery, threadBinding: { ...binding, source: team.boardChannel } };
+    }
+    await deliverPageCommentToBoard(delivery, {
+      sessions: this.getMergedSessions(),
+      teams,
+      workspace: this.buildWorkspaceRoutingContext(),
+      canReply: (threadId, channel) => {
+        if (this.shuttingDown || this.workspaceStore.isGroupRemoved(channel)) return false;
+        const normalizedChannel = normalizeChannel(channel);
+        const owner = this.getMergedTeams().find((t) => normalizeChannel(t.boardChannel) === normalizedChannel);
+        if (owner?.id !== binding.teamId) return false;
+        const group = this.workspaceStore.getState().groups.find((g) => normalizeChannel(g.boardChannel) === normalizedChannel);
+        if (normalizedChannel.startsWith("hq-group/") && !group) return false;
+        if (!localThread) return this.boardRouter.getResolvedTarget().configured;
+        const local = this.workspaceStore.findLocalThread(threadId);
+        if (!local || this.workspaceStore.isGroupRemoved(local.conversationId)) return false;
+        return !local.conversationId.startsWith("group:") || local.conversationId === `group:${group?.id}`;
+      },
+      readThread: (threadId, opts) => this.readBoardThread(threadId, opts),
+      resumeLocalWake: async (message, recipients) => {
+        const local = this.workspaceStore.findLocalThread(binding.threadId);
+        if (local) await this.dispatchLocalPageCommentWake(local.conversationId, message.id, recipients);
+      },
+      replyToThread: (threadId, text, options) => this.replyBoardThread(threadId, text, {
+        ...options, pageComment: delivery,
+      }),
+    });
+  }
+
   /**
    * Delivers any durable pending first-draft thread notices (credential-free, at-most-once).
    * Safe to call after `page.apply`/`page.run`, on `Hq2Daemon.start()`, and on `watchdogTimer` ticks.
@@ -2371,6 +2481,7 @@ export class Hq2Daemon {
       .map((s) => ({
         actorId: s.boardProfile || s.id,
         handle: s.boardProfile || s.name,
+        boardProfile: s.boardProfile || null,
         displayName: s.title || s.name,
         harness: s.harness,
         supportsIsolation: true,
@@ -3046,6 +3157,7 @@ export class Hq2Daemon {
 
     // Drain any durable pending Living Pages first-draft notices from prior runs
     await this.deliverPendingFirstDraftNotices().catch(() => {});
+    void this.deliverPendingPageComments();
 
     // Start remote SSH host proxies
     for (const host of this.state.hosts) {
@@ -3066,6 +3178,7 @@ export class Hq2Daemon {
     this.watchdogTimer = setInterval(() => {
       void this.reconcileTmuxAndRecover({ isBoot: false });
       void this.deliverPendingFirstDraftNotices().catch(() => {});
+      if (!this.pageCommentDrain) void this.deliverPendingPageComments();
       void this.connectExternalPageEventStream().catch(() => {});
       if (this.hasPendingRoleReconcileWork()) {
         void this.reconcileRoleAssignmentsAndHeldQueue().catch(() => {});
@@ -3240,6 +3353,8 @@ export class Hq2Daemon {
     await runStep("ide2Bridge.shutdown", () => this.ide2Bridge.shutdown());
     await runStep("artifactServer.close", () => this.artifactServer.close());
     await runStep("mcpServer.close", () => this.mcpServer.close());
+    this.unsubPageCommentDeliveries?.();
+    this.unsubPageCommentDeliveries = null;
     this.unsubPageDispatchIntents?.();
     this.unsubPageDispatchIntents = null;
     for (const timer of this.chatterFlushTimers.values()) {
@@ -11565,8 +11680,9 @@ export class Hq2Daemon {
       const ch = normalizeChannel(msg.channel);
       const isExternalPerson = isExternalSyncedHumanMessage(msg);
       const authorProfile = isExternalPerson ? undefined : msg.by?.profile?.trim().toLowerCase();
+      const pagePeer = isPageAgentComment(msg);
       if (
-        !authorProfile &&
+        !pagePeer && !authorProfile &&
         isAuthorizedHumanMessage(msg, pollRoutingCtx.authorizedHumanIds, {
           requirePairedMatch: pollRoutingCtx.requireAuthorizedHuman,
           trustedSyncPrincipals: pollRoutingCtx.trustedSyncPrincipals,
@@ -11600,7 +11716,7 @@ export class Hq2Daemon {
         stageOneSuppressed(sup);
         continue;
       }
-      if (authorProfile && msg.id && wakeMsgIds.has(msg.id)) {
+      if ((pagePeer || authorProfile) && msg.id && wakeMsgIds.has(msg.id)) {
         postHumanPeerChannels.add(ch);
         if (this.recordChannelChatterPass(ch)) {
           stateDirty = true;
@@ -11784,6 +11900,7 @@ export class Hq2Daemon {
   }
 
   private async handleSingleHelperThreadMessage(msg: BoardMessage): Promise<void> {
+    if (msg.labels?.hq2_page_notice === "comment") return;
     const threadId = msg.threadId ?? msg.parentId;
     if (!threadId || threadId === msg.id) return;
     const workSession = this.state.sessions.find(
@@ -18382,7 +18499,7 @@ export class Hq2Daemon {
 
   readBoardThread(
     threadId: string,
-    options?: { tail?: number; after?: string; authoritative?: boolean; fresh?: boolean },
+    options?: { tail?: number; after?: string; authoritative?: boolean; fresh?: boolean; verifyChannel?: boolean },
   ): Promise<BoardThread | null> {
     if (threadId.startsWith("local_")) {
       const found = this.workspaceStore.findLocalThread(threadId);
@@ -18409,6 +18526,25 @@ export class Hq2Daemon {
     return this.boardRouter.readThread(threadId, options);
   }
 
+  private async dispatchLocalPageCommentWake(
+    conversationId: string,
+    messageId: string,
+    recipients: readonly string[],
+  ): Promise<import("../shared/protocol.js").MessageDeliveryStatus | undefined> {
+    const claimed = this.workspaceStore.claimLocalPageCommentWake(conversationId, messageId, recipients);
+    if (claimed) return this.dispatchImmediateBoardWakeupsBounded(claimed);
+  }
+
+  private canResetChatterForPageComment(msg: BoardMessage): boolean {
+    if (msg.labels?.hq2_page_notice !== "comment") return true;
+    if (isPageAgentComment(msg)) return false;
+    const ctx = this.buildWorkspaceRoutingContext();
+    return isAuthorizedHumanMessage(msg, ctx.authorizedHumanIds, {
+      requirePairedMatch: ctx.requireAuthorizedHuman,
+      trustedSyncPrincipals: ctx.trustedSyncPrincipals,
+    });
+  }
+
   async replyBoardThread(
     threadId: string,
     text: string,
@@ -18417,6 +18553,8 @@ export class Hq2Daemon {
       after?: string;
       labels?: Record<string, string>;
       idempotencyKey?: string;
+      /** Only set by the Page authority relay, never taken from Board RPC arguments. */
+      pageComment?: PageCommentDelivery;
     },
   ) {
     // Local threads (`local_...`) stay local forever even if hosted Board is connected later (review 463)!
@@ -18434,6 +18572,7 @@ export class Hq2Daemon {
       );
       if (
         !cleanProfile &&
+        !options?.pageComment &&
         !isLocalHelperThread &&
         (found.conversationId.startsWith("team:") ||
           found.conversationId.startsWith("group:") ||
@@ -18457,27 +18596,42 @@ export class Hq2Daemon {
             (s) => s.boardProfile?.toLowerCase() === cleanProfile.toLowerCase(),
           )
         : undefined;
+      const pageComment = options?.pageComment;
+      if (pageComment && options.idempotencyKey) {
+        const existing = this.workspaceStore.findLocalMessageByIdempotencyKey(
+          found.conversationId, options.idempotencyKey,
+        );
+        if (existing) {
+          if (existing.threadId !== threadId) throw new Error("Page delivery receipt belongs to another thread.");
+          await this.dispatchLocalPageCommentWake(found.conversationId, existing.id, pageComment.agentActorIds);
+          return existing;
+        }
+      }
       const msg = this.workspaceStore.appendLocalMessage(found.conversationId, {
         channel: found.thread.root.channel,
         threadId,
         parentId: threadId,
         text,
         labels: options?.labels,
-        by: cleanProfile
-          ? { profile: cleanProfile, name: authorSession?.name ?? cleanProfile }
-          : { name: "you" },
-        sessionId: authorSession?.id,
-      });
-      if (!cleanProfile) {
+        by: pageComment
+          ? { id: pageComment.authorId, handle: pageComment.authorHandle, name: pageComment.authorHandle,
+              ...(cleanProfile ? { profile: cleanProfile } : {}) }
+          : cleanProfile ? { profile: cleanProfile, name: authorSession?.name ?? cleanProfile } : { name: "you" },
+        ...(pageComment && options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+        sessionId: pageComment?.authorSessionId ?? authorSession?.id,
+      }, { trackPageCommentWake: Boolean(pageComment) });
+      if (!cleanProfile && this.canResetChatterForPageComment(msg)) {
         await this.handleAuthorizedHumanChannelActivity(msg.channel);
       }
-      if (authorSession) {
+      if (authorSession && !options?.pageComment) {
         this.markThreadReplyPosted(threadId, authorSession.id);
       }
-      const hq2Delivery = await this.dispatchImmediateBoardWakeupsBounded(msg);
+      const hq2Delivery = pageComment
+        ? await this.dispatchLocalPageCommentWake(found.conversationId, msg.id, pageComment.agentActorIds)
+        : await this.dispatchImmediateBoardWakeupsBounded(msg);
       await this.handleSingleHelperThreadMessage(msg);
       this.recordThreadDeliveryAnalytics(threadId, hq2Delivery, {
-        isHuman: !cleanProfile,
+        isHuman: !cleanProfile && options?.pageComment?.authorKind !== "agent",
         authorSession,
         createdAt: msg.createdAt,
       });
@@ -18515,7 +18669,7 @@ export class Hq2Daemon {
         .map((r) => [r.id, r.latestSourceMessageId ?? r.sourceMessageId]),
     );
 
-    if (!this.boardRouter.hasThreadParticipants(threadId)) {
+    if (!options?.pageComment && !this.boardRouter.hasThreadParticipants(threadId)) {
       await this.boardRouter.readThread(threadId, { tail: 20 }).catch(() => null);
     }
     const msg = await this.boardRouter.replyToThread({
@@ -18525,9 +18679,15 @@ export class Hq2Daemon {
       after: options?.after,
       labels: options?.labels,
       idempotencyKey: options?.idempotencyKey,
+      ...(options?.pageComment ? { noSync: true } : {}),
     });
     if (msg) {
-      if (!cleanProfile) {
+      const origin = options?.pageComment?.threadBinding;
+      if (origin && ((msg.threadId ?? msg.parentId) !== origin.threadId ||
+          normalizeChannel(msg.channel) !== normalizeChannel(origin.source))) {
+        throw new Error("Board receipt does not match the Page's originating thread.");
+      }
+      if (!cleanProfile && this.canResetChatterForPageComment(msg)) {
         await this.handleAuthorizedHumanChannelActivity(
           msg.channel || this.resolveChannelForThread(threadId),
         );
@@ -18541,7 +18701,7 @@ export class Hq2Daemon {
               (s) => s.boardProfile?.toLowerCase() === cleanProfile.toLowerCase(),
             )
           : undefined);
-      if (authorSession) {
+      if (authorSession && !options?.pageComment) {
         this.markThreadReplyPosted(
           threadId,
           authorSession.id,
@@ -18551,7 +18711,7 @@ export class Hq2Daemon {
         );
       }
       this.recordThreadDeliveryAnalytics(threadId, hq2Delivery, {
-        isHuman: !cleanProfile,
+        isHuman: !cleanProfile && options?.pageComment?.authorKind !== "agent",
         authorSession,
         createdAt: msg.createdAt,
       });
@@ -19464,7 +19624,7 @@ export class Hq2Daemon {
     const suppressedSessionIds = [...new Set(suppressed.flatMap((s) => s.sessionIds))];
     const suppressedReason = suppressed[0]?.reason;
     const isExternalPerson = isExternalSyncedHumanMessage(msg);
-    const isHuman = !(isExternalPerson ? undefined : msg.by?.profile?.trim());
+    const isHuman = !isPageAgentComment(msg) && !(isExternalPerson ? undefined : msg.by?.profile?.trim());
 
     // Stage seenMessageIds + deferredChatterWakeups + chatterConsecutiveTrips in memory FIRST,
     // then commit them together in ONE atomic `saveState()` call (zero `seen=true, held=false` window; A100@1 #1).

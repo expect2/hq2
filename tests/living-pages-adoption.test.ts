@@ -608,7 +608,7 @@ describe("Living Pages Natural Adoption & Zero-Friction Thread Binding", () => {
     const astraGrant = daemon.mcpServer.issueTokenForSession(astra.id);
     const outGrant = daemon.mcpServer.issueTokenForSession(outsider.id);
 
-    // 3a. Quiet operations produce ZERO notices:
+    // 3a. None of these operations produces a first-draft notice.
     // - resolveThread(materialize: false)
     await daemon.handleRpcRequest("page.resolveThread", {
       threadId: "msg_quiet_1",
@@ -624,7 +624,8 @@ describe("Living Pages Natural Adoption & Zero-Friction Thread Binding", () => {
     await callMcpTool<PageReadResult>(neonGrant.url, neonGrant.token, "page_read", {
       threadId: "msg_quiet_1",
     });
-    // - comment-only page_apply
+    expect(postedReplies).toHaveLength(0);
+    // A comment-only page_apply relays the user-visible discussion.
     const commentOnly = await callMcpTool<PageApplyReceipt>(neonGrant.url, neonGrant.token, "page_apply", {
       threadId: "msg_quiet_1",
       opId: "op-comment-only",
@@ -639,7 +640,11 @@ describe("Living Pages Natural Adoption & Zero-Friction Thread Binding", () => {
       ops: [{ key: "b1", op: "propose_block", block: { type: "paragraph", text: "Nope" } }],
     });
     expect(refused.isError).toBe(true);
-    expect(postedReplies).toHaveLength(0);
+    await daemon.deliverPendingPageComments();
+    expect(postedReplies).toMatchObject([{
+      threadId: "msg_quiet_1", labels: { hq2_page_notice: "comment", hq2_page_author_kind: "agent" },
+      text: expect.stringContaining("Just a comment, no draft yet."),
+    }]);
 
     // 3b. Prior blank tab + first accepted propose_block -> EXACTLY 1 credential-free notice!
     const firstDraft = await callMcpTool<PageApplyReceipt>(neonGrant.url, neonGrant.token, "page_apply", {
@@ -655,8 +660,8 @@ describe("Living Pages Natural Adoption & Zero-Friction Thread Binding", () => {
     });
     expect(firstDraft.isError).toBe(false);
     expect(firstDraft.parsed?.firstDraftNoticePending).toBe(true);
-    expect(postedReplies).toHaveLength(1);
-    const notice1 = postedReplies[0]!;
+    expect(postedReplies).toHaveLength(2);
+    const notice1 = postedReplies[1]!;
     expect(notice1.threadId).toBe("msg_quiet_1");
     expect(notice1.text).toContain(blankMat.pageId);
     expect(notice1.text.toLowerCase()).not.toContain("redeem");
@@ -687,7 +692,7 @@ describe("Living Pages Natural Adoption & Zero-Friction Thread Binding", () => {
         },
       ],
     });
-    expect(postedReplies).toHaveLength(1);
+    expect(postedReplies).toHaveLength(2);
 
     // 3c. Two simultaneous first writers (Promise.all) -> EXACTLY 1 notice!
     const [sim1, sim2] = await Promise.all([

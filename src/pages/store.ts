@@ -33,6 +33,8 @@ import {
   type PageChangeEvent,
   type PageChangeKind,
   type PageComment,
+  type PageCommentDelivery,
+  type PageCommentDeliveryRef,
   type PageCommentThread,
   type PageDecisionResult,
   type PageDocumentState,
@@ -94,6 +96,7 @@ const DEFAULT_MAX_ASSET_BYTES = 10 * 1024 * 1024; // 10 MB
 const DEFAULT_INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const MAX_AGENT_TO_AGENT_TURNS = 3;
 const HEARTBEAT_STALE_MS = 30_000;
+const COMMENT_DELIVERY_LEASE_MS = 120_000;
 const INACTIVITY_CHECKPOINT_MS = 5 * 60 * 1000;
 const INTERVAL_CHECKPOINT_MS = 30 * 60 * 1000;
 
@@ -151,6 +154,8 @@ export interface AskDispatchContext {
 }
 
 export interface PageApplyInternalOptions {
+  /** The initial binding came from a public client, outside the daemon's Board resolution. */
+  unverifiedThreadBinding?: boolean;
   /**
    * Optional Code Mode `page_run` receipt metadata persisted atomically in the EXACT SAME
    * disk write as proposals, task records, item outcomes, and opReceipt — strictly BEFORE
@@ -481,6 +486,40 @@ function deepEqual(a: unknown, b: unknown): boolean {
 
 function threadBindingKey(binding: ThreadBinding): string {
   return `${binding.workspaceId}::${binding.source}::${binding.threadId}`;
+}
+
+function commentDestination(page: PageDocumentState): ThreadBinding | undefined {
+  if (page.archived || page.visibility !== "thread" || page.unverifiedThreadBinding) return undefined;
+  return page.threadBinding;
+}
+
+function isBoardCommentAuthor(member: PageMember | undefined): boolean {
+  if (!member) return false;
+  return member.kind === "human"
+    ? member.role === "owner" || member.role === "editor"
+    : member.role === "admitted_agent" && !member.isolatedSessionRequired;
+}
+
+function isAskDiscussion(page: PageDocumentState, thread: PageCommentThread, commentId: string): boolean {
+  if (thread.askId) return true;
+  // Older answerFor-only comments recorded the link on the Ask task, not on the comment.
+  const answers = new Set(Object.values(page.tasks).map((task) => task.answerContributionId));
+  for (const comment of thread.comments) {
+    if (comment.askId || comment.isClarification || answers.has(comment.commentId)) return true;
+    // A later Ask reply cannot change the visibility of an earlier ordinary comment.
+    if (comment.commentId === commentId) return false;
+  }
+  return true;
+}
+
+function canRelayPageComments(page: PageDocumentState, actor: PageActor, writer: PageMember): boolean {
+  const binding = commentDestination(page);
+  if (!binding || !isBoardCommentAuthor(writer)) return false;
+  if (actor.kind === "human") return true;
+  return Boolean(
+    actor.sessionId && binding.teamId && actor.teamId === binding.teamId &&
+    actor.sessionKind !== "assistant" && actor.audienceScope !== "page_isolated" && !actor.isolatedPageId,
+  );
 }
 
 export function deterministicThreadPageId(binding: ThreadBinding): string {
@@ -1566,6 +1605,7 @@ export class PageAuthorityStore {
     ) => void
   >();
   private readonly dispatchIntentListeners = new Set<(intents: PostCommitDispatchIntent[]) => void>();
+  private readonly commentDeliveryListeners = new Set<(refs: PageCommentDeliveryRef[]) => void>();
   private indexDiskSig: string | null = null;
   private readonly pageDiskSigs = new Map<string, string>();
 
@@ -1619,6 +1659,11 @@ export class PageAuthorityStore {
   onDispatchIntents(listener: (intents: PostCommitDispatchIntent[]) => void): () => void {
     this.dispatchIntentListeners.add(listener);
     return () => this.dispatchIntentListeners.delete(listener);
+  }
+
+  onCommentDeliveries(listener: (refs: PageCommentDeliveryRef[]) => void): () => void {
+    this.commentDeliveryListeners.add(listener);
+    return () => this.commentDeliveryListeners.delete(listener);
   }
 
   private emitDispatchIntents(intents: PostCommitDispatchIntent[]): void {
@@ -2366,6 +2411,92 @@ export class PageAuthorityStore {
     return out.sort((a, b) => a.triggeredAt.localeCompare(b.triggeredAt));
   }
 
+  /** Reconnect and watchdog replay use only pending pointers written with the original operation. */
+  listPendingCommentDeliveries(): PageCommentDeliveryRef[] {
+    this.refreshFromDiskIfChanged();
+    const refs: PageCommentDeliveryRef[] = [];
+    const now = this.nowFn();
+    for (const page of this.pages.values()) {
+      if (!commentDestination(page)) continue;
+      for (const [commentId, entry] of Object.entries(page.pendingCommentDeliveries ?? {})) {
+        if (!entry.claim || entry.claim.expiresAt <= now) {
+          refs.push({ pageId: page.pageId, commentId });
+        }
+      }
+    }
+    return refs;
+  }
+
+  async claimCommentDelivery(
+    pageId: string,
+    commentId: string,
+    claimId: string,
+  ): Promise<PageCommentDelivery | null> {
+    return this.withPageLock(pageId, () => {
+      this.refreshFromDiskIfChanged(pageId);
+      const page = this.pages.get(pageId);
+      const entry = page?.pendingCommentDeliveries?.[commentId];
+      if (!claimId || !page || !entry) return null;
+      const binding = commentDestination(page);
+      if (!binding) return null;
+      const now = this.nowFn();
+      if (entry.claim && entry.claim.expiresAt > now && entry.claim.id !== claimId) return null;
+      const thread = page.commentThreads[entry.commentThreadId];
+      // A retried parent or earlier reply must reach Board before a later reply in this discussion.
+      const comment = thread?.comments.find((c) => page.pendingCommentDeliveries![c.commentId]);
+      if (!thread || comment?.commentId !== commentId) return null;
+      const members = this.getEffectiveMembers(page);
+      const author = members.get(comment.authorId);
+      if (
+        author?.kind !== comment.authorKind || !isBoardCommentAuthor(author) || isAskDiscussion(page, thread, commentId) ||
+        (comment.authorKind === "agent" && (!entry.authorSessionId || !binding.teamId))
+      ) {
+        // Revocation or a discussion becoming Ask-scoped also fences pending retries.
+        const draft = deepClone(page);
+        delete draft.pendingCommentDeliveries![commentId];
+        this.commitPageTransaction(draft, this.ensureYDoc(pageId, page));
+        return null;
+      }
+      if (!entry.claim || entry.claim.expiresAt <= now) {
+        const draft = deepClone(page);
+        draft.pendingCommentDeliveries![commentId]!.claim = {
+          id: claimId,
+          expiresAt: now + COMMENT_DELIVERY_LEASE_MS,
+        };
+        this.commitPageTransaction(draft, this.ensureYDoc(pageId, page));
+      }
+      return {
+        pageId,
+        commentId,
+        threadBinding: deepClone(binding),
+        commentThreadId: thread.commentThreadId,
+        authorId: comment.authorId,
+        authorHandle: comment.authorHandle,
+        authorKind: comment.authorKind,
+        ...(comment.authorKind === "agent" ? { authorSessionId: entry.authorSessionId } : {}),
+        text: comment.text,
+        quotedText: typeof thread.quotedText === "string" ? thread.quotedText : "",
+        isReply: thread.comments[0]?.commentId !== commentId,
+        createdAt: comment.createdAt,
+        agentActorIds: Array.from(members.values())
+          .filter((m) => m.kind === "agent" && m.role === "admitted_agent" && !m.isolatedSessionRequired)
+          .map((m) => m.actorId),
+      };
+    });
+  }
+
+  async completeCommentDelivery(pageId: string, commentId: string, claimId: string): Promise<boolean> {
+    return this.withPageLock(pageId, () => {
+      this.refreshFromDiskIfChanged(pageId);
+      const page = this.pages.get(pageId);
+      if (!claimId || page?.pendingCommentDeliveries?.[commentId]?.claim?.id !== claimId) return false;
+      const draft = deepClone(page);
+      delete draft.pendingCommentDeliveries![commentId];
+      this.commitPageTransaction(draft, this.ensureYDoc(pageId, page));
+      return true;
+    });
+  }
+
   /** Marks a page's first-draft thread pointer notice as durably posted (idempotent). */
   async markFirstDraftNoticePosted(
     pageId: string,
@@ -2530,6 +2661,7 @@ export class PageAuthorityStore {
   async materializeThreadPage(
     actor: PageActor,
     binding: ThreadBinding,
+    options?: { unverifiedThreadBinding?: boolean },
   ): Promise<ThreadPageResolution> {
     this.assertNotWorkHelper(actor);
     const foundBefore = this.findExistingThreadPage(binding);
@@ -2543,7 +2675,7 @@ export class PageAuthorityStore {
         this.assertAccess(actor, existing, "read");
         return;
       }
-      const { draft, draftYDoc } = this.buildInitialThreadPageDraft(actor, binding);
+      const { draft, draftYDoc } = this.buildInitialThreadPageDraft(actor, binding, options);
       this.commitPageTransaction(draft, draftYDoc, { newThreadBinding: binding });
       this.opLog("page.materialized", "ok", { pageId: draft.pageId, actorId: actor.actorId });
       this.emitPageEvent(draft.pageId, {
@@ -2564,7 +2696,7 @@ export class PageAuthorityStore {
   private buildInitialThreadPageDraft(
     actor: PageActor,
     binding: ThreadBinding,
-    options?: { requesterId?: string },
+    options?: { requesterId?: string; unverifiedThreadBinding?: boolean },
   ): { draft: PageDocumentState; draftYDoc: Y.Doc } {
     const found = this.findExistingThreadPage(binding);
     const pageId = found?.pageId ?? deterministicThreadPageId(binding);
@@ -2678,6 +2810,7 @@ export class PageAuthorityStore {
       title,
       visibility: "thread",
       threadBinding: deepClone(binding),
+      ...(options?.unverifiedThreadBinding ? { unverifiedThreadBinding: true } : {}),
       ownerId,
       archived: false,
       seq: 1,
@@ -3280,6 +3413,31 @@ export class PageAuthorityStore {
     return this.buildReadResult(page, req);
   }
 
+  private boardMentionsForPage(page: PageDocumentState): Map<string, string> {
+    const mentions = new Map<string, string>();
+    const teamId = page.threadBinding?.teamId;
+    // A group can include individual members from several teams. The read
+    // response projects these addresses onto the Page's effective roster only.
+    for (const roster of this.standingAdmissions.values()) {
+      if (roster.workspaceId !== page.workspaceId || (teamId && teamId !== roster.teamId)) continue;
+      for (const agent of roster.agents) {
+        // Older linked seats used the Board profile as both their ID and handle.
+        const profile = agent.boardProfile === undefined && agent.actorId === agent.handle
+          ? agent.actorId : agent.boardProfile;
+        if (profile && /^[a-z0-9][\w-]*$/i.test(profile)) {
+          mentions.set(agent.actorId, `@hq2/${profile}`);
+        }
+      }
+      for (const human of [roster.designatedHumanOwner, ...roster.humanMembers]) {
+        if (human.actorId.startsWith("vercel:user:") && /^[a-z0-9][\w-]*$/i.test(human.handle)
+            && !/^(all|hq2)$/i.test(human.handle)) {
+          mentions.set(human.actorId, `@${human.handle}`);
+        }
+      }
+    }
+    return mentions;
+  }
+
   private buildReadResult(page: PageDocumentState, req: PageReadRequest): PageReadResult {
     let blocks: PageBlock[] = [];
     if (req.includeBlocks !== false) {
@@ -3310,6 +3468,8 @@ export class PageAuthorityStore {
       }
     }
 
+    const commentBoardChannel = commentDestination(page)?.source;
+    const boardMentions = commentBoardChannel ? this.boardMentionsForPage(page) : new Map<string, string>();
     const result: PageReadResult = {
       pageId: page.pageId,
       materialized: true,
@@ -3321,12 +3481,14 @@ export class PageAuthorityStore {
       docGeneration: page.docGeneration,
       ...(page.threadBinding ? { threadBinding: deepClone(page.threadBinding) } : {}),
       blocks,
+      ...(commentBoardChannel ? { commentBoardChannel } : {}),
       members: Array.from(this.getEffectiveMembers(page).values()).map((m) => ({
         actorId: m.actorId,
         handle: m.handle,
         kind: m.kind,
         role: m.role,
         ...(m.harness ? { harness: m.harness } : {}),
+        ...(!m.isolatedSessionRequired && boardMentions.has(m.actorId) ? { boardMention: boardMentions.get(m.actorId) } : {}),
       })),
     };
 
@@ -4534,6 +4696,12 @@ export class PageAuthorityStore {
           }
         }
       }
+      if (
+        op.op === "comment" &&
+        (typeof op.text !== "string" || (op.quotedText !== undefined && typeof op.quotedText !== "string"))
+      ) {
+        throw new PageAuthorityError("invalid_comment", "Comment text and quoted text must be strings.", 400);
+      }
       if (op.op === "propose_block") {
         if (op.block) validateBlockShape(op.block);
         if (op.draftBlocks) {
@@ -4568,6 +4736,7 @@ export class PageAuthorityStore {
         // Build strictly in-memory draft! Do NOT materialize or write to disk before full validation!
         const built = this.buildInitialThreadPageDraft(actor, req.threadBinding, {
           requesterId: req.requesterId,
+          unverifiedThreadBinding: internalOpts?.unverifiedThreadBinding,
         });
         draft = built.draft;
         draftDoc = built.draftYDoc;
@@ -4575,7 +4744,7 @@ export class PageAuthorityStore {
       }
 
       // Live access check (applies even on idempotent replay!)
-      this.assertAccess(actor, draft, "agent_write");
+      const writer = this.assertAccess(actor, draft, "agent_write");
       this.assertNotArchived(draft);
 
       // Exact opId idempotency check
@@ -4634,6 +4803,8 @@ export class PageAuthorityStore {
       const results: PageApplyItemResult[] = [];
       const resultsByKey = new Map<string, PageApplyItemResult>();
       const dispatchIntents: PostCommitDispatchIntent[] = [];
+      const commentDeliveries: PageCommentDeliveryRef[] = [];
+      const canRelayComments = canRelayPageComments(draft, actor, writer);
       const liveMutationState = {
         mutated: false,
         changedBlockIds: new Set<string>(),
@@ -4711,6 +4882,17 @@ export class PageAuthorityStore {
             break;
           case "comment":
             itemResult = this.execCommentOp(draft, actor, op, resultsByKey, now);
+            if (
+              canRelayComments && itemResult.status === "delivered" && itemResult.commentId && itemResult.commentThreadId &&
+              !isAskDiscussion(draft, draft.commentThreads[itemResult.commentThreadId]!, itemResult.commentId)
+            ) {
+              draft.pendingCommentDeliveries ??= {};
+              draft.pendingCommentDeliveries[itemResult.commentId] = {
+                commentThreadId: itemResult.commentThreadId,
+                ...(actor.kind === "agent" ? { authorSessionId: actor.sessionId } : {}),
+              };
+              commentDeliveries.push({ pageId: draft.pageId, commentId: itemResult.commentId });
+            }
             break;
           case "ask_peer":
             itemResult = this.execAskPeerOp(draft, actor, op, resultsByKey, dispatchIntents, now);
@@ -4859,6 +5041,15 @@ export class PageAuthorityStore {
       });
       if (receipt.dispatchIntents.length > 0) {
         this.emitDispatchIntents(receipt.dispatchIntents);
+      }
+      if (commentDeliveries.length > 0) {
+        for (const listener of this.commentDeliveryListeners) {
+          try {
+            listener(deepClone(commentDeliveries));
+          } catch {
+            // Delivery can resume from the durable pointers on the next sweep.
+          }
+        }
       }
       return receipt;
     });
@@ -5843,6 +6034,8 @@ export class PageAuthorityStore {
     now: string,
   ): PageApplyItemResult {
     const commentId = `cmt_${randomUUID().slice(0, 12)}`;
+    const refRes = op.refOpKey ? resultsByKey.get(op.refOpKey) : undefined;
+    const askId = op.askId || op.answerFor?.askId || refRes?.askId;
     const comment: PageComment = {
       commentId,
       authorId: actor.actorId,
@@ -5851,7 +6044,7 @@ export class PageAuthorityStore {
       text: op.text,
       createdAt: now,
       ...(op.isClarification ? { isClarification: true } : {}),
-      ...(op.askId ? { askId: op.askId } : {}),
+      ...(askId ? { askId } : {}),
     };
 
     if (op.commentThreadId) {
@@ -5887,7 +6080,6 @@ export class PageAuthorityStore {
       };
     }
 
-    const refRes = op.refOpKey ? resultsByKey.get(op.refOpKey) : undefined;
     const block = op.blockId ? page.blocks.find((b) => b.blockId === op.blockId) : undefined;
     const quotedText =
       op.quotedText ??
@@ -7632,6 +7824,8 @@ export class PageAuthorityStore {
         throw new PageAuthorityError("invalid_backup", `Invalid page entry "${keyPageId}" in backup bundle.`, 400);
       }
       const state = deepClone(entry.state);
+      // Restoring a snapshot must never replay a publishing side effect that may have since succeeded.
+      delete state.pendingCommentDeliveries;
       const repaired = repairPageTableCells(state);
       const ydoc = new Y.Doc();
       const raw = Buffer.from(entry.yjsUpdateBase64 ?? "", "base64");

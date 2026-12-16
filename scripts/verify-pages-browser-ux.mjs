@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PageAuthorityServer, PageAuthorityStore } from "../src/pages/index.ts";
+import { verifyCommentAnchors } from "./verify-pages-comment-anchors.mjs";
 
 const ADA = { actorId: "human:ada", kind: "human", handle: "ada", displayName: "Ada" };
 const BEN = { actorId: "human:ben", kind: "human", handle: "ben", displayName: "Ben" };
@@ -660,6 +661,8 @@ async function runBrowserSuite(browserType, browserName) {
       { timeout: 8_000 },
     );
 
+    await verifyCommentAnchors({ page: adaPage, viewer: benPage, store, server, owner: ADA, reader: BEN });
+
     assert(consoleErrors.length === 0, `${browserName}: console errors: ${consoleErrors.join(" | ")}`);
     assert(pageErrors.length === 0, `${browserName}: page errors: ${pageErrors.join(" | ")}`);
 
@@ -674,6 +677,7 @@ async function runBrowserSuite(browserType, browserName) {
       inlineCalloutOrderMatch: true,
       spreadsheetPasteAndUndoVerified: true,
       proposalAcceptConverged: true,
+      anchoredCommentsVerified: true,
       directCanvasTalkTableVerified: true,
       talkChecks,
       consoleErrors: 0,

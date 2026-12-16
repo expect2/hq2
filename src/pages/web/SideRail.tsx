@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   PageAsk,
   PageAskTask,
@@ -7,6 +7,9 @@ import type {
   PageReadResult,
   PageRevision,
 } from "../types.js";
+import type { ProseSelectionQuote } from "./ProseEditor.js";
+import { CommentMentionInput } from "./CommentMentionInput.js";
+import { commentMentions } from "./comment-mentions.js";
 import { pageApi } from "./api.js";
 import { formatProposalCellTarget } from "./table-helpers.js";
 
@@ -27,11 +30,21 @@ interface SideRailProps {
   activeTab: RailTab;
   drawerOpen: boolean;
   askTarget: AskDraftTarget | null;
+  selectionQuote: ProseSelectionQuote | null;
+  commentRequest: ProseSelectionQuote | null;
+  onClearSelection: () => void;
   onSelectTab: (tab: RailTab) => void;
   onCloseDrawer: () => void;
   onClearAskTarget: () => void;
   onComposerDirtyChange: (dirty: boolean) => void;
   onRefreshPage: () => Promise<void>;
+}
+
+// Preserve the open picker's layout until the button receives its click. Blurring
+// on mousedown closes the inline list and moves the button before mouseup.
+function keepMentionFieldFocused(event: React.MouseEvent<HTMLButtonElement>): void {
+  const field = event.currentTarget.parentElement?.querySelector('[role="combobox"][aria-expanded="true"]');
+  if (event.button === 0 && field && field === document.activeElement) event.preventDefault();
 }
 
 function taskBadgeTone(status: PageAskTask["status"]): string {
@@ -55,6 +68,9 @@ export function SideRail({
   activeTab,
   drawerOpen,
   askTarget,
+  selectionQuote,
+  commentRequest,
+  onClearSelection,
   onSelectTab,
   onCloseDrawer,
   onClearAskTarget,
@@ -70,8 +86,21 @@ export function SideRail({
   const [selectedAgentId, setSelectedAgentId] = useState<string>(admittedAgents[0]?.actorId ?? "");
   const [askInstruction, setAskInstruction] = useState("");
 
+  const mentions = useMemo(() => commentMentions(page.members), [page.members]);
+
   // Comment composer state
   const [commentText, setCommentText] = useState("");
+  // Before typing, the composer follows the document selection. A started
+  // draft owns its target until posted or explicitly retargeted by its author.
+  const [draftTarget, setDraftTarget] = useState<ProseSelectionQuote | null>();
+  const commentTarget = draftTarget === undefined ? selectionQuote : draftTarget;
+  const commentInput = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    if (!commentRequest) return;
+    commentInput.current?.focus();
+    setDraftTarget(commentRequest);
+  }, [commentRequest]);
+
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
 
   // Share / invite state
@@ -217,15 +246,17 @@ export function SideRail({
 
   const handleCreateComment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!commentText.trim()) return;
+    if (!canEdit || !commentText.trim()) return;
     setBusyId("__comment__");
     setErrorMsg(null);
     try {
       await pageApi.addComment(page.pageId, {
         text: commentText.trim(),
-        quotedText: page.title,
+        ...(commentTarget ?? { quotedText: page.title }),
       });
       setCommentText("");
+      setDraftTarget(undefined);
+      onClearSelection();
       await onRefreshPage();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Comment failed.");
@@ -606,15 +637,40 @@ export function SideRail({
             {canEdit ? (
               <form className="lp-card" onSubmit={(e) => void handleCreateComment(e)}>
                 <strong>New comment</strong>
-                <textarea
-                  className="lp-textarea"
-                  placeholder="Add a comment…"
+                <span className="lp-muted">
+                  {page.commentBoardChannel
+                    ? `Also posts to the original thread in #${page.commentBoardChannel.replace(/^#/, "")}.`
+                    : "Visible to members of this Page."}
+                </span>
+                {commentTarget ? (
+                  <>
+                    <blockquote className="lp-comment-quote">{commentTarget.quotedText}</blockquote>
+                    <button
+                      type="button"
+                      className="lp-btn lp-btn--ghost"
+                      onClick={() => {
+                        setDraftTarget(commentText ? null : undefined);
+                        onClearSelection();
+                      }}
+                    >
+                      Remove quote
+                    </button>
+                  </>
+                ) : null}
+                <CommentMentionInput
+                  id="lp-new-comment"
+                  commentRef={commentInput}
+                  mentions={mentions}
                   value={commentText}
-                  onChange={(e) => setCommentText(e.target.value)}
+                  onChange={(value) => {
+                    setDraftTarget(value ? commentTarget : undefined);
+                    setCommentText(value);
+                  }}
                 />
                 <button
                   type="submit"
                   className="lp-btn lp-btn--primary"
+                  onMouseDown={keepMentionFieldFocused}
                   disabled={busyId !== null || !commentText.trim()}
                 >
                   Post comment
@@ -627,7 +683,7 @@ export function SideRail({
               commentThreads.map((thread) => (
                 <article key={thread.commentThreadId} className="lp-card">
                   <div className="lp-card-head">
-                    <span className="lp-muted">{thread.quotedText || "Page comment"}</span>
+                    <span className="lp-muted lp-comment-quote">{thread.quotedText || "Page comment"}</span>
                     <span className={`lp-pill ${thread.status === "open" ? "lp-pill--warn" : "lp-pill--working"}`}>
                       {thread.status}
                     </span>
@@ -639,22 +695,20 @@ export function SideRail({
                   ))}
                   {canEdit ? (
                     <div className="lp-card-actions">
-                      <input
-                        type="text"
-                        className="lp-input"
-                        placeholder="Reply…"
+                      <CommentMentionInput
+                        id={`lp-reply-${thread.commentThreadId}`}
+                        mentions={mentions}
                         value={replyDrafts[thread.commentThreadId] ?? ""}
-                        onChange={(e) =>
-                          setReplyDrafts((prev) => ({
-                            ...prev,
-                            [thread.commentThreadId]: e.target.value,
-                          }))
-                        }
+                        onChange={(value) => setReplyDrafts((prev) => ({
+                          ...prev,
+                          [thread.commentThreadId]: value,
+                        }))}
                       />
                       <button
                         type="button"
                         className="lp-btn"
                         disabled={busyId !== null || !(replyDrafts[thread.commentThreadId] ?? "").trim()}
+                        onMouseDown={keepMentionFieldFocused}
                         onClick={() => void handleReplyComment(thread.commentThreadId)}
                       >
                         Reply

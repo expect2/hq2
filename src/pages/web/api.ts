@@ -105,17 +105,23 @@ export const pageApi = {
       `/api/pages/${encodeURIComponent(pageId)}/tasks/${encodeURIComponent(taskId)}/cancel`,
       { method: "POST", body: JSON.stringify({}) },
     ),
-  addComment: (
+  addComment: async (
     pageId: string,
     payload: { commentThreadId?: string; blockId?: string; quotedText?: string; text: string },
-  ) =>
-    apiFetch<PageApplyReceipt>(`/api/pages/${encodeURIComponent(pageId)}/apply`, {
+  ) => {
+    const receipt = await apiFetch<PageApplyReceipt>(`/api/pages/${encodeURIComponent(pageId)}/apply`, {
       method: "POST",
       body: JSON.stringify({
         opId: `cmt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
         ops: [{ op: "comment", key: "c1", ...payload }],
       }),
-    }),
+    });
+    const result = receipt.results[0];
+    if (result?.status !== "delivered" || !result.commentId) {
+      throw new Error(result?.reason ?? "The Page could not save this comment.");
+    }
+    return receipt;
+  },
   resolveComment: (pageId: string, threadId: string) =>
     apiFetch<{ thread: PageCommentThread }>(
       `/api/pages/${encodeURIComponent(pageId)}/comments/${encodeURIComponent(threadId)}/resolve`,

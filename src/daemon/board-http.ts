@@ -17,6 +17,13 @@ export interface BoardThreadApiTarget {
   replyToSeq?: number;
 }
 
+/** A definitive refusal to publish under the requested Board profile. */
+export class BoardProfileDeniedError extends Error {}
+
+export function isBoardProfileDenial(message: string): boolean {
+  return /(?:profile.{0,90}(?:forbidden|not found|not registered|not (?:permitted|allowed|authorized))|(?:forbidden|not (?:permitted|allowed|authorized)|permission denied|cannot (?:act|post) as).{0,90}profile)/i.test(message);
+}
+
 export class BoardHttpConflictError extends Error {
   readonly status = 409;
   constructor(message: string) {
@@ -412,6 +419,7 @@ export class DirectBoardHttpClient {
     options?: {
       tail?: number;
       after?: string;
+      verifyChannel?: boolean;
       cachedRoot?: BoardMessage;
       cachedChannel?: string;
     },
@@ -543,15 +551,15 @@ export class DirectBoardHttpClient {
     const channelId = typeof threadObj?.channelId === "string" ? threadObj.channelId : undefined;
     const resolvedChannel =
       options?.cachedChannel ??
-      (await this.resolveChannelName(api, boardUrl, token, channelId)) ??
-      "general";
+      (await this.resolveChannelName(api, boardUrl, token, channelId));
+    if (options?.verifyChannel && !resolvedChannel) return null;
     const totalMessages =
       typeof threadObj?.messageCount === "number" ? threadObj.messageCount : undefined;
 
     const normalized = rawMessages
       .map((m) =>
         normalizeHttpMessage(m, {
-          channel: resolvedChannel,
+          channel: resolvedChannel ?? "general",
           rootMessageId: target.rootMessageId,
         }),
       )
@@ -564,7 +572,7 @@ export class DirectBoardHttpClient {
     if (!root && rootRes?.ok && Array.isArray(rootRes.data?.messages) && rootRes.data.messages[0]) {
       root =
         normalizeHttpMessage(rootRes.data.messages[0], {
-          channel: resolvedChannel,
+          channel: resolvedChannel ?? "general",
           rootMessageId: target.rootMessageId,
         }) ?? undefined;
     }
@@ -709,6 +717,11 @@ export class DirectBoardHttpClient {
         idempotencyKey,
       },
     );
+
+    if (params.asProfile && params.labels?.hq2_page_author_kind === "agent" &&
+        [400, 403, 404].includes(res.status) && isBoardProfileDenial(JSON.stringify(res.data))) {
+      throw new BoardProfileDeniedError("Board denied the Page author's profile.");
+    }
 
     if (res.status === 409 && afterSeq !== null) {
       const msg =

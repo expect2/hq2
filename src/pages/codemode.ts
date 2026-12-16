@@ -28,6 +28,8 @@ export interface PageCodeModeOptions {
   maxOutputBytes?: number;
   maxCodeBytes?: number;
   workerPath?: string;
+  /** A binding supplied by a Page client cannot establish a Board destination. */
+  unverifiedThreadBinding?: boolean;
   /** Optional lifecycle hook invoked after the guest completes a host read RPC (for deterministic tests). */
   onAfterRead?: (info: { pageId: string; method: string; readCalls: number }) => Promise<void> | void;
   /** Optional lifecycle hook invoked after the guest exits cleanly and BEFORE the host commits or releases results. */
@@ -543,6 +545,7 @@ export async function runPageCodeMode(
           ops: guestOutcome.stagedOps,
         },
         {
+          unverifiedThreadBinding: options?.unverifiedThreadBinding,
           runReceipt: {
             requestHash,
             result: guestOutcome.result,
