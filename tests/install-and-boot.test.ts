@@ -999,6 +999,7 @@ describe("install.sh: syntax, F11b unzip check, F8 PATH rc, F9 warnings, and HQ2
     // When bun >= 1.4.4 IS installed on Linux without unzip, unzip is NOT required
     const fakeCheckout = join(tmp, "checkout-with-bun");
     mkdirSync(join(fakeCheckout, "bin"), { recursive: true });
+    mkdirSync(join(fakeCheckout, ".git"));
     copyFileSync(INSTALL_SH, join(fakeCheckout, "install.sh"));
     writeFileSync(join(fakeCheckout, "package.json"), '{"name":"hq2"}\n', "utf8");
     writeExecutable(join(fakeCheckout, "bin", "hq2.mjs"), "#!/bin/sh\nexit 0\n");
@@ -1024,6 +1025,7 @@ describe("install.sh: syntax, F11b unzip check, F8 PATH rc, F9 warnings, and HQ2
     const fakeCheckout = join(tmp, "checkout");
     const stubBin = join(tmp, "stub-bin");
     mkdirSync(join(fakeCheckout, "bin"), { recursive: true });
+    mkdirSync(join(fakeCheckout, ".git"));
     mkdirSync(stubBin, { recursive: true });
 
     copyFileSync(INSTALL_SH, join(fakeCheckout, "install.sh"));
@@ -3109,11 +3111,9 @@ exit 69
     });
     expect(res.status).toBe(1);
     const stderr = res.stderr.replace(/\x1b\[[0-9;]*m/g, "");
-    expect(stderr).toContain("Missing required prerequisite(s): git tmux bun");
-    // M9: CLT message printed and NO git clone/fetch ever attempted
-    expect(stderr).toContain(
-      "macOS needs Apple's Command Line Tools: run xcode-select --install, then re-run this installer",
-    );
+    expect(stderr).toContain("Missing required prerequisite(s): tmux bun");
+    // Fresh installs can fall back to a GitHub archive without Command Line Tools.
+    expect(stderr).not.toContain("xcode-select --install");
     const gitCalls = readFileSync(gitCallsLog, "utf8").trim().split("\n");
     expect(gitCalls).toEqual(["--version"]);
     expect(existsSync(join(home, ".hq2", "app"))).toBe(false);
@@ -3133,7 +3133,7 @@ exit 69
     expect(stderr).toContain("source ~/.zprofile");
   });
 
-  it("M9: fails at prerequisite check when git stub exits 69 even when tmux and bun are present", () => {
+  it("M9: offers the archive path when a Git shim fails and tmux and Bun are present", () => {
     const { stubBin, home, standaloneScript } = setupBareMacInstallerEnv("hq2-batch-f-git69-only-");
     const gitCallsLog = join(home, "git-calls.log");
     writeExecutable(
@@ -3155,10 +3155,8 @@ exit 69
     });
     expect(res.status).toBe(1);
     const stderr = res.stderr.replace(/\x1b\[[0-9;]*m/g, "");
-    expect(stderr).toContain("Missing required prerequisite(s): git");
-    expect(stderr).toContain(
-      "macOS needs Apple's Command Line Tools: run xcode-select --install, then re-run this installer",
-    );
+    expect(stderr).toContain("Downloading an hq2 archive requires curl and tar");
+    expect(stderr).not.toContain("xcode-select --install");
     expect(readFileSync(gitCallsLog, "utf8").trim().split("\n")).toEqual(["--version"]);
     expect(existsSync(join(home, ".hq2", "app"))).toBe(false);
   });

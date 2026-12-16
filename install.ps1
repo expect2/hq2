@@ -27,15 +27,21 @@ if (-not $distros) {
 $repoUrl = if ($env:HQ2_REPO_URL) { $env:HQ2_REPO_URL } else { "https://github.com/expect2/hq2.git" }
 $rawInstallUrl = "https://raw.githubusercontent.com/expect2/hq2/main/install.sh"
 
-# If invoked from a local checkout, convert its Windows path into WSL and run ./install.sh
+# Pass overrides to the WSL installer as arguments so paths and refs stay literal.
+$installEnv = @()
+foreach ($name in @("HQ2_REPO_URL", "HQ2_REF")) {
+  $value = [Environment]::GetEnvironmentVariable($name)
+  if ($value) { $installEnv += "${name}=$value" }
+}
+# A local clone or extracted GitHub ZIP uses the same installer.
 $scriptDir = $PSScriptRoot
 if ($scriptDir -and (Test-Path (Join-Path $scriptDir "install.sh")) -and (Test-Path (Join-Path $scriptDir "package.json"))) {
   $wslPath = (& wsl.exe wslpath -a ($scriptDir -replace "\\", "/")).Trim()
-  Write-Hq2 "Installing hq2 inside WSL2 from local checkout: $wslPath"
-  & wsl.exe bash -lc "cd '$wslPath' && chmod +x ./install.sh && ./install.sh"
+  Write-Hq2 "Installing hq2 inside WSL2 from $wslPath"
+  & wsl.exe --exec env @installEnv bash --login "$wslPath/install.sh"
 } else {
   Write-Hq2 "Installing hq2 inside WSL2 from $repoUrl..."
-  & wsl.exe bash -lc "HQ2_REPO_URL='$repoUrl' curl -fsSL '$rawInstallUrl' | bash"
+  & wsl.exe --exec env @installEnv bash -lc "set -o pipefail; curl -fsSL '$rawInstallUrl' | bash"
 }
 
 if ($LASTEXITCODE -ne 0) {

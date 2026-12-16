@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import * as esbuild from "esbuild";
 
@@ -39,6 +39,7 @@ function hashSourceTree(baseDir: string): string {
 }
 
 function computeBuildId(): string {
+  if (!existsSync(join(rootDir, ".git"))) return `nogit-${hashSourceTree(rootDir)}`;
   try {
     const sha = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
       cwd: rootDir,

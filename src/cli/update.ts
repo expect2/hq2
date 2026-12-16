@@ -4,25 +4,43 @@ import { join } from "node:path";
 import { runningHq2SourceRoot } from "../shared/source-repo.js";
 import { assertNotBlockedInAgentSession } from "./operator.js";
 
-export function runUpdate(args: string[]): void {
+export async function runUpdate(args: string[]): Promise<void> {
   if (args.length === 1 && (args[0] === "-h" || args[0] === "--help")) {
     console.log([
-      "Usage: hq2 update",
+      "Usage: hq2 update [--harnesses]",
       "",
-      "Fast-forward this installation from its tracking branch, or the origin default for an untracked branch.",
+      "Update this Git checkout or download a fresh copy of the installed GitHub archive.",
+      "--harnesses   Also update the installed Claude Code, Codex, Antigravity and Grok CLIs.",
       "Install locked dependencies and rebuild with Bun, even when the branch is current.",
       "Run `hq2 restart` once agents are idle to load the new build.",
     ].join("\n"));
     return;
   }
-  if (args.length) throw new Error("Usage: hq2 update");
+  const withHarnesses = args.length === 1 && args[0] === "--harnesses";
+  if (args.length && !withHarnesses) throw new Error("Usage: hq2 update [--harnesses]");
   assertNotBlockedInAgentSession("update");
 
   const root = runningHq2SourceRoot();
-  if (!root || !existsSync(join(root, ".git"))) {
-    throw new Error(`hq2 update requires an hq2 Git checkout. Check the installation at ${root ?? import.meta.dirname}.`);
+  if (!root) throw new Error("Could not locate the hq2 installation.");
+  if (existsSync(join(root, ".git"))) {
+    updateCheckout(root);
+  } else {
+    const { ARCHIVE_METADATA, updateArchive } = await import("../../scripts/archive-install.js");
+    if (!existsSync(join(root, ARCHIVE_METADATA))) {
+      throw new Error(`Run bash install.sh in the extracted hq2 folder first (${root}), then run hq2 update.`);
+    }
+    const changed = updateArchive(root);
+    console.log(changed
+      ? "Updated the hq2 archive. Run `hq2 restart` once agents are idle, then reopen the TUI."
+      : "Archive installation is up to date.");
   }
+  if (withHarnesses) {
+    const { updateHarnesses } = await import("./update-harnesses.js");
+    if (!await updateHarnesses()) process.exitCode = 1;
+  }
+}
 
+function updateCheckout(root: string): void {
   // Git hooks and other callers may export their own repository or index. Clear
   // Git's repository-local environment for the build as well as for Git itself.
   const env = { ...process.env };

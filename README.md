@@ -89,7 +89,7 @@ For high-stakes build-vs-buy, vendor, or architecture evaluations, describe a cu
 
 ## Install
 
-**Prerequisites:** macOS, Linux, or Windows (WSL2) · `git`, `tmux`, `bun >= 1.4.4` · at least one coding CLI (`claude`, `codex`, `agy`, or `grok`).  
+**Prerequisites:** macOS, Linux, or Windows (WSL2) · `tmux`, `bun >= 1.4.4` · at least one coding CLI (`claude`, `codex`, `agy`, or `grok`).
 *(Teams work locally out of the box. To sync threads through a shared Vercel Board, run `vercel login`, then connect a board in Settings (`S`) or type `/board`.)*
 
 **macOS, Linux, or WSL2:**
@@ -104,13 +104,17 @@ curl -fsSL https://raw.githubusercontent.com/expect2/hq2/main/install.sh | bash
 irm https://raw.githubusercontent.com/expect2/hq2/main/install.ps1 | iex
 ```
 
-*(From a local clone, run `./install.sh` or `.\install.ps1`.)*
+**Download from GitHub without Git.** Choose **Code → Download ZIP**, extract the ZIP, and run `bash install.sh` in the extracted folder (on Windows, run `.\install.ps1` there using PowerShell and WSL2). The installer builds a managed copy under `~/.hq2/archive`. You can remove the download after installation. The one-line installer above also uses an archive when Git is unavailable. Archive downloads use `curl` and `tar`. Git is still needed for Git operations such as creating helper worktrees.
+
+From a Git clone, run `./install.sh` or `.\install.ps1` to use that checkout.
 
 **macOS note:** `hq2d` runs as a per-user LaunchAgent, so on your first GUI login after installing, macOS shows a standard "Background Items Added — hq2" notification; this is expected. (Over SSH before anyone has logged in at the Mac, `hq2d` starts after that first login.)
 
-**Upgrading.** Run `hq2 update` from any directory (inside your WSL2 distro on Windows). It updates the checkout your `hq2` command points to, either the installer-managed `~/.hq2/app` or your linked local clone. It fast-forwards the current branch from its configured upstream and rebuilds with Bun. A branch without an upstream can fast-forward to the default branch on `origin` when it has no commits of its own. A checkout pinned to a tag or commit stays pinned. If the build fails, fix the error and run `hq2 update` again.
+**Upgrading.** Run `hq2 update` from any directory (inside your WSL2 distro on Windows). For archive installs, it downloads the configured GitHub source (normally `main`), installs locked dependencies, builds a new copy, then switches the launcher to it. If the download or build fails, the previous copy stays active. For a ZIP downloaded from a different branch, tag, or commit, set `HQ2_REF` to that ref when running the installer. For Git installs, it fast-forwards the current branch in the checkout your launcher points to and rebuilds with Bun. A branch without an upstream can fast-forward to the default branch on `origin` when it has no commits of its own. A checkout pinned to a tag or commit stays pinned. If the build fails, fix the error and run `hq2 update` again.
 
-Sessions keep running during the update. Once agents are idle, run `hq2 restart` to load the new build, then reopen the TUI. For older installations that do not recognize `hq2 update`, rerun the installer once (for a local clone, update the clone first).
+To update Claude Code, Codex, Antigravity, and Grok too, run `hq2 update --harnesses` from your terminal. It runs each installed CLI’s own updater, skips CLIs with live local hq2 sessions, and reports each result. Package-manager installations can show a vendor-specific upgrade command. Plain `hq2 update` updates hq2 alone.
+
+Sessions keep running during the hq2 update. Once agents are idle, run `hq2 restart` to load the new build, then reopen the TUI. For older installations that do not recognize `hq2 update`, rerun the installer once (for a local clone, update the clone first).
 
 **Uninstall:** Run `hq2 uninstall` to stop `hq2d` and remove the boot service, `~/.local/bin/hq2` symlink, and agent skill links while keeping `~/.hq2` data (add `--purge` to delete `~/.hq2` as well).
 

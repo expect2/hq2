@@ -44,6 +44,14 @@ function fixture(layout: "managed" | "linked" = "linked") {
     mkdirSync(join(upstream, dirname(file)), { recursive: true });
     cpSync(join(sourceRoot, file), join(upstream, file));
   }
+  // Sentinel for the optional post-build step. All vendor processes stay outside this Git fixture.
+  writeFileSync(join(upstream, "src/cli/update-harnesses.ts"), `
+    import { writeFileSync } from "node:fs";
+    export function updateHarnesses() {
+      writeFileSync(process.env.HQ2_HOME + "/harness-check", "called");
+      return !process.env.FAIL_HARNESS;
+    }
+  `);
   writeFileSync(join(upstream, ".gitignore"), "/dist/\n/node_modules/\n");
   writeFileSync(join(upstream, "package.json"), JSON.stringify({
     name: "hq2", version: "1.0.0", dependencies: { marker: "file:./marker" },
@@ -73,7 +81,7 @@ function fixture(layout: "managed" | "linked" = "linked") {
     if (result.error) throw result.error;
     return { status: result.status, output: result.stdout + result.stderr };
   };
-  return { git, commit, install, caller, upstream, initial, invoke };
+  return { git, commit, install, caller, upstream, initial, invoke, hq2Home };
 }
 
 describe("hq2 update", () => {
@@ -185,6 +193,17 @@ describe("hq2 update", () => {
     expect(git(install, "branch", "--show-current")).toBe("");
     expect(git(install, "rev-parse", "HEAD")).toBe(initial);
     expect(existsSync(join(install, "dist"))).toBe(false);
+  });
+
+  it("runs the optional harness step only after a successful operator update and reports partial failure", () => {
+    const { invoke, hq2Home } = fixture();
+    const marker = join(hq2Home, "harness-check");
+    expect(invoke().status).toBe(0);
+    expect(invoke(["--harnesses"], { HQ2_SESSION_ID: "test-agent" }).status).not.toBe(0);
+    expect(invoke(["--harnesses"], { FAIL_BUILD: "1" }).status).not.toBe(0);
+    expect(existsSync(marker)).toBe(false);
+    expect(invoke(["--harnesses"], { FAIL_HARNESS: "1" }).status).toBe(1);
+    expect(readFileSync(marker, "utf8")).toBe("called");
   });
 
   it("shows command help and restricts mutation to the operator", () => {

@@ -25,8 +25,10 @@ REPO_URL="${HQ2_REPO_URL:-https://github.com/expect2/hq2.git}"
 HQ2_REF="${HQ2_REF:-}"
 FORCE_RESTART="${HQ2_FORCE_RESTART:-0}"
 OVERRIDE_REMOTE_NAME=""
+ARCHIVE_TEMP=""
 
 cleanup_override_remote() {
+  if [ -n "$ARCHIVE_TEMP" ]; then rm -rf "$ARCHIVE_TEMP"; fi
   if [ -n "$OVERRIDE_REMOTE_NAME" ] && [ -d "$INSTALL_DIR/.git" ]; then
     git -C "$INSTALL_DIR" remote remove "$OVERRIDE_REMOTE_NAME" >/dev/null 2>&1 || true
     OVERRIDE_REMOTE_NAME=""
@@ -87,17 +89,27 @@ if command -v brew >/dev/null 2>&1; then
   HAS_BREW=1
 fi
 
-GIT_BIN="$(command -v git 2>/dev/null || true)"
-GIT_MISSING=0
-if [ -z "$GIT_BIN" ]; then
-  GIT_MISSING=1
-elif [ "$OS_NAME" = "Darwin" ] && [ "$GIT_BIN" = "/usr/bin/git" ] && ! xcode-select -p >/dev/null 2>&1; then
-  GIT_MISSING=1
-elif ! git --version >/dev/null 2>&1; then
-  GIT_MISSING=1
+SCRIPT_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  candidate="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [ -f "$candidate/package.json" ] && [ -f "$candidate/bin/hq2.mjs" ]; then SCRIPT_DIR="$candidate"; fi
 fi
-if [ "$GIT_MISSING" -eq 1 ]; then
-  MISSING_DEPS+=("git")
+
+ARCHIVE_INSTALL=0
+if [ -n "$SCRIPT_DIR" ] && [ ! -e "$SCRIPT_DIR/.git" ]; then
+  # GitHub's Download ZIP / source tarball. No Git or macOS CLT probe is necessary.
+  ARCHIVE_INSTALL=1
+elif [ -z "$SCRIPT_DIR" ] && [ -L "$HQ2_HOME/archive/current" ] && [ ! -e "$INSTALL_DIR/.git" ]; then
+  ARCHIVE_INSTALL=1
+else
+  GIT_BIN="$(command -v git 2>/dev/null || true)"
+  if [ -z "$GIT_BIN" ] || { [ "$OS_NAME" = "Darwin" ] && [ "$GIT_BIN" = "/usr/bin/git" ] && ! xcode-select -p >/dev/null 2>&1; } || ! git --version >/dev/null 2>&1; then
+    if [ -n "$SCRIPT_DIR" ] || [ -e "$INSTALL_DIR/.git" ]; then
+      MISSING_DEPS+=("git")
+    else
+      ARCHIVE_INSTALL=1
+    fi
+  fi
 fi
 
 if ! command -v tmux >/dev/null 2>&1; then
@@ -196,14 +208,42 @@ if [ "${#MISSING_DEPS[@]}" -gt 0 ]; then
   exit 1
 fi
 
-SCRIPT_DIR=""
-if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
-  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-fi
-
 mkdir -p "$HQ2_HOME" "$BIN_DIR"
 
-if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/package.json" ] && [ -f "$SCRIPT_DIR/bin/hq2.mjs" ]; then
+if [ "$ARCHIVE_INSTALL" -eq 1 ]; then
+  archive_repo="${REPO_URL#https://github.com/}"
+  archive_repo="${archive_repo%/}"
+  archive_repo="${archive_repo%.git}"
+  archive_ref="${HQ2_REF:-main}"
+  if [[ "$REPO_URL" != https://github.com/* || ! "$archive_repo" =~ ^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$ || "$archive_repo" == *..* ]]; then
+    die "Archive installs require an HTTPS GitHub repository URL (HQ2_REPO_URL)."
+  fi
+  if [[ ! "$archive_ref" =~ ^[a-zA-Z0-9._/-]+$ || "$archive_ref" == *..* || "$archive_ref" == /* ]]; then
+    die "Invalid GitHub archive ref: $archive_ref"
+  fi
+  SRC_DIR="$HQ2_HOME/archive/current"
+  archive_source="$SCRIPT_DIR"
+  if [ -z "$archive_source" ] && [ -L "$SRC_DIR" ] && [ -z "$HQ2_REF" ] && [ "$HQ2_REPO_URL_EXPLICIT" -eq 0 ]; then
+    # Re-running the one-liner follows the archive's recorded repository and ref.
+    "$SRC_DIR/bin/hq2.mjs" update
+  else
+    if [ -z "$archive_source" ]; then
+      command -v curl >/dev/null && command -v tar >/dev/null || die "Downloading an hq2 archive requires curl and tar. You can also extract GitHub's Download ZIP and run bash install.sh."
+      ARCHIVE_TEMP="$(mktemp -d "${TMPDIR:-/tmp}/hq2-install.XXXXXXXX")"
+      archive_source="$ARCHIVE_TEMP/source"
+      mkdir "$archive_source"
+      say "Downloading $archive_repo at $archive_ref"
+      curl -q --fail --silent --show-error --proto '=https' --max-filesize 67108864 \
+        --output "$ARCHIVE_TEMP/source.tar.gz" -- "https://codeload.github.com/$archive_repo/tar.gz/$archive_ref"
+      tar -xzf "$ARCHIVE_TEMP/source.tar.gz" --no-same-owner --no-same-permissions --strip-components=1 -C "$archive_source"
+    fi
+    if [ ! -f "$archive_source/scripts/archive-install.ts" ]; then
+      die "This source version predates the Git-free installer. Select a newer ref or install it with Git."
+    fi
+    say "Installing hq2 from source archive into $HQ2_HOME/archive"
+    bun "$archive_source/scripts/archive-install.ts" "$archive_source" "$HQ2_HOME/archive" "$archive_repo" "$archive_ref"
+  fi
+elif [ -n "$SCRIPT_DIR" ]; then
   say "Installing hq2 from local checkout: $SCRIPT_DIR"
   SRC_DIR="$SCRIPT_DIR"
 else
@@ -359,9 +399,11 @@ else
   SRC_DIR="$INSTALL_DIR"
 fi
 
-say "Installing dependencies and building..."
-(cd "$SRC_DIR" && bun install --frozen-lockfile 2>/dev/null || bun install)
-(cd "$SRC_DIR" && bun run build)
+if [ "$ARCHIVE_INSTALL" -eq 0 ]; then
+  say "Installing dependencies and building..."
+  (cd "$SRC_DIR" && bun install --frozen-lockfile 2>/dev/null || bun install)
+  (cd "$SRC_DIR" && bun run build)
+fi
 
 chmod +x "$SRC_DIR/bin/hq2.mjs"
 ln -sf "$SRC_DIR/bin/hq2.mjs" "$BIN_DIR/hq2"

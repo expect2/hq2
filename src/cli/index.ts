@@ -282,7 +282,7 @@ export async function runCli(argv: string[]): Promise<void> {
   }
 
   if (cmd === "update") {
-    runUpdate(rest);
+    await runUpdate(rest);
     return;
   }
 
@@ -5483,7 +5483,7 @@ Usage:
   hq2 x <subcommand> [args...]                         Run plugin-contributed agent CLI command
   hq2 logs [--tui | --stream <id>] [--grep <p>] [-n N] Show or filter hq2d, TUI, or session stream logs
   hq2 daemon [--replace] [--stdio] [--ide2-bin <path>] Run the hq2d supervisor daemon
-  hq2 update                                           Fast-forward and rebuild this hq2 installation
+  hq2 update [--harnesses]                             Update hq2 and optionally its installed coding CLIs
   hq2 restart                                          Restart hq2d safely while preserving tmux sessions
   hq2 down                                             Stop local sessions and shut down hq2d
   hq2 uninstall [--purge] [--yes]                      Stop hq2d, remove boot service, symlink & skills (keeps ~/.hq2 unless --purge)`);

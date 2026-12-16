@@ -14,7 +14,7 @@ if (process.argv[2] === "update") {
   // Keep recovery available even when a previous build or dependency install failed.
   try {
     const { runUpdate } = await import("../src/cli/update.ts");
-    runUpdate(process.argv.slice(3));
+    await runUpdate(process.argv.slice(3));
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
     process.exitCode = 1;
