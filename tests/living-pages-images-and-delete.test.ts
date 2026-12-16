@@ -20,6 +20,7 @@ import type {
   PageActor,
   PageApplyReceipt,
   PageReadResult,
+  TableBlock,
   ThreadBinding,
 } from "../src/pages/types.js";
 
@@ -889,6 +890,154 @@ describe("Living Pages image support & safe delete_block", () => {
       if (child instanceof Y.XmlElement) fragIds2.push(String(child.getAttribute("blockId") ?? ""));
     }
     expect(fragIds2).toEqual(["blk-real-png"]);
+  });
+
+  it("stages agent delete_block on a table block as a block_deletion proposal (preserving human cell edits), marks stale on version bump, and cleanly handles Decline & Keep", async () => {
+    const dataDir = makeTempDir("hq2-pages-delete-table-");
+    const store = new PageAuthorityStore({ dataDir });
+    const { pageId, agentActor } = await setupPrivatePageWithMembers(store);
+
+    // 1. Agent creates a table block (block.humanTouched === false)
+    const createTable = await store.pageApply(agentActor, {
+      pageId,
+      opId: "op-agent-create-table",
+      ops: [
+        {
+          key: "tbl1",
+          op: "propose_block",
+          block: {
+            blockId: "blk-agent-tbl",
+            type: "table",
+            table: {
+              tableId: "tbl-steward",
+              title: "Launch Checklist",
+              columns: [
+                { colId: "item", name: "Item", type: "text" },
+                { colId: "status", name: "Status", type: "status", options: ["todo", "done"] },
+              ],
+              rows: {
+                r1: {
+                  rowId: "r1",
+                  cells: {
+                    item: { value: "Verify images", version: 1, updatedAt: "2026-12-16T00:00:00Z", updatedBy: agentActor.actorId },
+                    status: { value: "todo", version: 1, updatedAt: "2026-12-16T00:00:00Z", updatedBy: agentActor.actorId },
+                  },
+                  createdAt: "2026-12-16T00:00:00Z",
+                  createdBy: agentActor.actorId,
+                  updatedAt: "2026-12-16T00:00:00Z",
+                  updatedBy: agentActor.actorId,
+                },
+              },
+              rowOrder: ["r1"],
+            },
+          },
+        },
+      ],
+    });
+    expect(createTable.ok).toBe(true);
+    expect(createTable.results[0]?.appliedLive).toBe(true);
+
+    // 2. Human edits a cell in that agent-created table (cell.humanTouched = true, table.version = 2, block.humanTouched remains false)
+    await store.humanEditTableCell(OWNER, pageId, {
+      tableId: "tbl-steward",
+      rowId: "r1",
+      colId: "status",
+      value: "done",
+    });
+
+    const beforeDel = store.pageRead(OWNER, { pageId });
+    const tblBefore = beforeDel.blocks.find((b): b is TableBlock => b.blockId === "blk-agent-tbl");
+    expect(tblBefore).toBeDefined();
+    expect(tblBefore?.humanTouched).toBe(false);
+    expect(tblBefore?.version).toBe(2);
+    expect(tblBefore?.table.rows.r1?.cells.status?.value).toBe("done");
+    expect(tblBefore?.table.rows.r1?.cells.status?.humanTouched).toBe(true);
+
+    // 3. Agent calls delete_block on the table block -> MUST stage a pending block_deletion proposal (never live delete)
+    const delTableAttempt = await store.pageApply(agentActor, {
+      pageId,
+      opId: "op-agent-del-table-1",
+      ops: [
+        {
+          key: "del_tbl",
+          op: "delete_block",
+          blockId: "blk-agent-tbl",
+          expectedVersion: 2,
+          rationale: "Superseded by new table",
+        },
+      ],
+    });
+    expect(delTableAttempt.ok).toBe(true);
+    expect(delTableAttempt.results[0]?.appliedLive).toBeUndefined();
+    const propId1 = delTableAttempt.results[0]!.proposalId!;
+    expect(propId1).toBeTruthy();
+
+    // Table and human cell edit remain intact while proposal is pending
+    const pendingSnap = store.pageRead(OWNER, { pageId, includeProposals: true });
+    const pendingTbl = pendingSnap.blocks.find((b): b is TableBlock => b.blockId === "blk-agent-tbl");
+    expect(pendingTbl?.table.rows.r1?.cells.status?.value).toBe("done");
+    const prop1 = pendingSnap.proposals?.find((p) => p.proposalId === propId1);
+    expect(prop1?.kind).toBe("block_deletion");
+    expect(prop1?.status).toBe("pending");
+    expect(prop1?.expectedVersion).toBe(2);
+
+    // 4. Decline preserves the table and human cell edit
+    const declineRes = await store.decideProposal(OWNER, pageId, {
+      proposalId: propId1,
+      decision: "decline",
+      decisionOpId: "dec-decline-tbl-1",
+    });
+    expect(declineRes.ok).toBe(true);
+    const afterDeclineTbl = store
+      .pageRead(OWNER, { pageId })
+      .blocks.find((b): b is TableBlock => b.blockId === "blk-agent-tbl");
+    expect(afterDeclineTbl?.table.rows.r1?.cells.status?.value).toBe("done");
+
+    // 5. Stage a proposal at v2, then human edits cell (bumps table to v3) -> Keep marks stale cleanly
+    const delTableStale = await store.pageApply(agentActor, {
+      pageId,
+      opId: "op-agent-del-table-2",
+      ops: [{ key: "del_tbl_2", op: "delete_block", blockId: "blk-agent-tbl", expectedVersion: 2 }],
+    });
+    const stalePropId = delTableStale.results[0]!.proposalId!;
+    await store.humanEditTableCell(OWNER, pageId, {
+      tableId: "tbl-steward",
+      rowId: "r1",
+      colId: "item",
+      value: "Verify images + tables",
+    });
+    const keepStaleRes = await store.decideProposal(OWNER, pageId, {
+      proposalId: stalePropId,
+      decision: "keep",
+      decisionOpId: "dec-keep-stale-tbl",
+    });
+    expect(keepStaleRes.ok).toBe(false);
+    expect(keepStaleRes.status).toBe("stale_target");
+    expect(store.pageRead(OWNER, { pageId }).blocks.some((b) => b.blockId === "blk-agent-tbl")).toBe(true);
+
+    // 6. Fresh block_deletion proposal with current version (v3) followed by Keep deletes the table cleanly (blocks + Yjs)
+    const delTableCurrent = await store.pageApply(agentActor, {
+      pageId,
+      opId: "op-agent-del-table-3",
+      ops: [{ key: "del_tbl_3", op: "delete_block", blockId: "blk-agent-tbl", expectedVersion: 3 }],
+    });
+    expect(delTableCurrent.ok).toBe(true);
+    expect(delTableCurrent.results[0]?.appliedLive).toBeUndefined();
+    const keepPropId = delTableCurrent.results[0]!.proposalId!;
+
+    const keepRes = await store.decideProposal(OWNER, pageId, {
+      proposalId: keepPropId,
+      decision: "keep",
+      decisionOpId: "dec-keep-tbl-3",
+    });
+    expect(keepRes.ok).toBe(true);
+    expect(store.pageRead(OWNER, { pageId }).blocks.some((b) => b.blockId === "blk-agent-tbl")).toBe(false);
+
+    const yjsAfterKeep = store.getYjsState(OWNER, pageId);
+    const ydocAfter = new Y.Doc();
+    Y.applyUpdate(ydocAfter, yjsAfterKeep.update);
+    expect(ydocAfter.getMap("tableMeta").has("tbl-steward")).toBe(false);
+    expect(ydocAfter.getArray<string>("blockOrder").toArray()).not.toContain("blk-agent-tbl");
   });
 
   it("retrying page_apply with the same opId (image bytesBase64 + delete_block) deduplicates cleanly with zero duplicate image blocks", async () => {

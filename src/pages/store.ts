@@ -6172,7 +6172,7 @@ export class PageAuthorityStore {
 
     const blockHumanTouched = isBlockHumanTouched(page, targetBlock);
     const targetSummary = op.expectedText ?? (currentText || `[${targetBlock.type} block]`);
-    if (!forceProposal && (isHumanActor || !blockHumanTouched)) {
+    if (!forceProposal && (isHumanActor || (!blockHumanTouched && targetBlock.type !== "table"))) {
       page.blocks.splice(targetIdx, 1);
       if (isHumanActor) page.lastHumanEditAt = now;
       this.markCommentsForDeletedBlock(page, targetBlock.blockId);
