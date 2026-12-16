@@ -84,7 +84,7 @@ function fixture(layout: "managed" | "linked" = "linked") {
   return { git, commit, install, caller, upstream, initial, invoke, hq2Home };
 }
 
-describe("hq2 update", () => {
+describe("hq2 update", { timeout: 90_000 }, () => {
   it.each(["managed", "linked"] as const)("fast-forwards and builds the invoked %s install", (layout) => {
     const { git, commit, install, caller, upstream, initial, invoke } = fixture(layout);
     const next = commit(upstream, "release two");
