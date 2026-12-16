@@ -859,9 +859,13 @@ export function createSlackPluginRuntime(
   let config: SlackPluginConfig = defaultConfig();
   let unsubscribeEvents: (() => void) | null = null;
   let digestTimer: ReturnType<typeof setInterval> | null = null;
-  // Approval events wait until startup approval reconciliation has run, so a live request
-  // or resolution can't race its pending-items snapshot. Board/Slack delivery doesn't wait.
-  let approvalsReady: Promise<void> = Promise.resolve();
+  // During startup, approval events queue behind the approval reconciliation and then run
+  // one at a time in arrival order, so a live request or resolution can't race its
+  // pending-items snapshot or each other. Once that queue drains, approval events run
+  // concurrently as before (with in-flight terminal handling). Board/Slack delivery never waits.
+  let startupApprovalQueue: Promise<void> | null = null;
+  let startupApprovalsReconciled = false;
+  let queuedStartupApprovalEvents = 0;
   let releaseApprovals: () => void = () => {};
   let recipientGeneration = 0;
   const inFlightEntries = new Map<string, InFlightPostEntry>();
@@ -1319,9 +1323,26 @@ export function createSlackPluginRuntime(
   }
 
   async function handleEvent(event: SlackDaemonEvent): Promise<void> {
-    if (event.type.startsWith("interaction.") || event.type === "plugin.approvals_toggled") {
-      await approvalsReady;
+    const isApprovalEvent =
+      event.type.startsWith("interaction.") || event.type === "plugin.approvals_toggled";
+    if (!isApprovalEvent || !startupApprovalQueue) {
+      await handleEventNow(event);
+      return;
     }
+    queuedStartupApprovalEvents += 1;
+    const run = startupApprovalQueue.then(() => handleEventNow(event));
+    startupApprovalQueue = run.catch(() => {});
+    try {
+      await run;
+    } finally {
+      queuedStartupApprovalEvents -= 1;
+      if (queuedStartupApprovalEvents === 0 && startupApprovalsReconciled) {
+        startupApprovalQueue = null;
+      }
+    }
+  }
+
+  async function handleEventNow(event: SlackDaemonEvent): Promise<void> {
     if (event.type === "interaction.requested") {
       const approvalCfg = await ctx.getPluginApprovalConfig();
       const item: SlackPendingInteractionItem = {
@@ -3190,11 +3211,17 @@ export function createSlackPluginRuntime(
     });
   }
 
+  function finishStartupApprovalReconciliation(): void {
+    startupApprovalsReconciled = true;
+    releaseApprovals();
+    if (queuedStartupApprovalEvents === 0) startupApprovalQueue = null;
+  }
+
   async function runStartupRecovery(): Promise<void> {
     try {
       await reconcilePendingInteractions();
     } finally {
-      releaseApprovals();
+      finishStartupApprovalReconciliation();
     }
     if (config.slackUserId && Object.keys(config.teamLinks ?? {}).length > 0) {
       await bridge.catchUpLinkedChannels();
@@ -3233,7 +3260,8 @@ export function createSlackPluginRuntime(
       await saveConfig();
     }
 
-    approvalsReady = new Promise<void>((resolve) => {
+    startupApprovalsReconciled = false;
+    startupApprovalQueue = new Promise<void>((resolve) => {
       releaseApprovals = resolve;
     });
     unsubscribeEvents = ctx.onSessionEvent(async (event) => {
@@ -3247,7 +3275,7 @@ export function createSlackPluginRuntime(
       await bridge.syncLocalAssignmentsToHost();
       await syncSocketConnection();
     } catch (err) {
-      releaseApprovals();
+      finishStartupApprovalReconciliation();
       throw err;
     }
 

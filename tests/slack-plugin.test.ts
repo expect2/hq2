@@ -2409,4 +2409,61 @@ describe("Startup approval reconciliation is ordered before live approval events
     const lastEdit = slack.updatedMessages.at(-1);
     expect(lastEdit?.blocks?.some((b) => b.type === "actions")).toBe(false);
   });
+
+  it("handles a request and its resolution both received during startup in arrival order", async () => {
+    const { host, runtime, releaseSnapshot } = await startWithDeferredSnapshot([]);
+    const item = makePendingItem({ interaction: { ...makePendingItem().interaction, id: "int-both" } });
+    const request = host.emitEvent({ type: "interaction.requested", ...item });
+    const resolution = host.emitEvent({
+      type: "interaction.resolved",
+      sessionId: item.sessionId,
+      interactionId: item.interaction.id,
+      outcome: "allow",
+      source: "activity",
+      host: "local",
+    });
+    releaseSnapshot();
+    await Promise.all([request, resolution]);
+    expect(runtime.getConfig().activeCards["local:s-nova:int-both"]).toBeUndefined();
+  });
+
+  it("keeps arrival order for a resolution received while the startup queue is still draining", async () => {
+    const { host, runtime, releaseSnapshot } = await startWithDeferredSnapshot([]);
+    // Hold the queued request at its first await (approval config) after reconciliation has
+    // finished, so the resolution arrives while the startup queue is still draining.
+    const realConfig = host.ctx.getPluginApprovalConfig.bind(host.ctx);
+    let configCalls = 0;
+    let releaseRequest!: () => void;
+    const requestHeld = new Promise<void>((resolve) => {
+      releaseRequest = resolve;
+    });
+    let requestReachedConfig!: () => void;
+    const reachedConfig = new Promise<void>((resolve) => {
+      requestReachedConfig = resolve;
+    });
+    host.ctx.getPluginApprovalConfig = async () => {
+      configCalls += 1;
+      if (configCalls === 1) {
+        requestReachedConfig();
+        await requestHeld;
+      }
+      return await realConfig();
+    };
+    const item = makePendingItem({ interaction: { ...makePendingItem().interaction, id: "int-draining" } });
+    const request = host.emitEvent({ type: "interaction.requested", ...item });
+    releaseSnapshot();
+    await reachedConfig;
+    const resolution = host.emitEvent({
+      type: "interaction.resolved",
+      sessionId: item.sessionId,
+      interactionId: item.interaction.id,
+      outcome: "allow",
+      source: "activity",
+      host: "local",
+    });
+    await flushMicrotasks();
+    releaseRequest();
+    await Promise.all([request, resolution]);
+    expect(runtime.getConfig().activeCards["local:s-nova:int-draining"]).toBeUndefined();
+  });
 });
