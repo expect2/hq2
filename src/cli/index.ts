@@ -1273,7 +1273,7 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
   const macViewer =
     process.platform === "darwin" ? new MacViewer({ hq2Home: tuiHome, log: viewerLog }) : undefined;
   const itermViewer =
-    process.platform === "darwin" ? new ItermViewer({ hq2Home: tuiHome, log: viewerLog }) : undefined;
+    process.platform === "darwin" ? new ItermViewer({ log: viewerLog }) : undefined;
   if (macViewer && readViewerSurface() === "viewer") {
     // Build ahead of the first open (no-op when the binary matches the source hash).
     void macViewer.prepare();

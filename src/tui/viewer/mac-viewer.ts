@@ -590,9 +590,11 @@ export function createReviewUrlOpener(deps: ReviewUrlOpenerDeps): (url: string) 
     }
     if (platform === "darwin" && surface === "iterm" && isLocalViewerUrl(url) && deps.itermViewer) {
       const itermViewer = deps.itermViewer;
+      const safeUrl = url.replace(/\/launch\/lnch_[a-f0-9]+/gi, "/launch/lnch_<redacted>");
       const fallback = (reason: string) => {
-        deps.log?.(`iTerm2 browser tab could not open ${url}: ${reason}; opening the browser instead`);
-        deps.notify?.(`iTerm2 tab unavailable (${reason}); opened in browser`);
+        const safeReason = reason.replace(/\/launch\/lnch_[a-f0-9]+/gi, "/launch/lnch_<redacted>");
+        deps.log?.(`iTerm2 browser tab could not open ${safeUrl}: ${safeReason}; opening the browser instead`);
+        deps.notify?.(`iTerm2 tab unavailable (${safeReason}); opened in browser`);
         deps.openInBrowser(url);
       };
       void itermViewer.open(url).then(

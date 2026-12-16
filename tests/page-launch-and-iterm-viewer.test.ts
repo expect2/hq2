@@ -1,10 +1,9 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
-import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import type { IncomingMessage, Server as HttpServer, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { WebSocketServer } from "ws";
 import { runCli } from "../src/cli/index.js";
 import { runPageCli } from "../src/cli/page.js";
 import { BoardRouter } from "../src/daemon/board-router.js";
@@ -23,12 +22,9 @@ import {
 } from "../src/pages/index.js";
 import { formatOsc8Link, supportsOsc8Hyperlinks } from "../src/shared/osc8.js";
 import {
-  buildOsascriptAuthScript,
-  decodeVarint,
-  encodeVarint,
   ItermViewer,
-  parseOsascriptCookieAndKey,
-  sanitizeItermSessionId,
+  redactLaunchUrl,
+  type ItermExecFn,
 } from "../src/tui/viewer/iterm-viewer.js";
 import { createReviewUrlOpener } from "../src/tui/viewer/mac-viewer.js";
 
@@ -55,212 +51,6 @@ const AGENT_FABLE: PageActor = {
   handle: "fable",
   harness: "claude",
 };
-
-// ── Minimal Protobuf helpers for the mock iTerm2 Unix-socket server ──────────────────────────────
-
-function pbTag(fieldNumber: number, wireType: number): Buffer {
-  return encodeVarint((fieldNumber << 3) | wireType);
-}
-function pbVarint(fieldNumber: number, value: number): Buffer {
-  return Buffer.concat([pbTag(fieldNumber, 0), encodeVarint(value)]);
-}
-function pbBytes(fieldNumber: number, payload: Buffer): Buffer {
-  return Buffer.concat([pbTag(fieldNumber, 2), encodeVarint(payload.length), payload]);
-}
-function pbString(fieldNumber: number, value: string): Buffer {
-  return pbBytes(fieldNumber, Buffer.from(value, "utf8"));
-}
-
-interface ParsedMockClientMessage {
-  id: number;
-  kind: "list_sessions" | "create_tab" | "focus" | "unknown";
-  createTab?: {
-    profileName?: string;
-    windowId?: string;
-    selectTab?: boolean;
-    customProfileProperties: Array<{ key: string; jsonValue: string }>;
-  };
-}
-
-function parseFields(buf: Buffer): Array<{ field: number; wire: number; val: number | Buffer }> {
-  const out: Array<{ field: number; wire: number; val: number | Buffer }> = [];
-  let offset = 0;
-  while (offset < buf.length) {
-    const t = decodeVarint(buf, offset);
-    offset = t.nextOffset;
-    const field = Math.floor(t.value / 8);
-    const wire = t.value & 0x07;
-    if (wire === 0) {
-      const v = decodeVarint(buf, offset);
-      offset = v.nextOffset;
-      out.push({ field, wire, val: v.value });
-    } else if (wire === 2) {
-      const len = decodeVarint(buf, offset);
-      offset = len.nextOffset;
-      out.push({ field, wire, val: buf.subarray(offset, offset + len.value) });
-      offset += len.value;
-    } else if (wire === 1) {
-      out.push({ field, wire, val: buf.subarray(offset, offset + 8) });
-      offset += 8;
-    } else if (wire === 5) {
-      out.push({ field, wire, val: buf.subarray(offset, offset + 4) });
-      offset += 4;
-    } else {
-      throw new Error(`Unexpected wire type ${wire}`);
-    }
-  }
-  return out;
-}
-
-function parseMockClientMessage(buf: Buffer): ParsedMockClientMessage {
-  let id = 0;
-  let kind: ParsedMockClientMessage["kind"] = "unknown";
-  let createTab: ParsedMockClientMessage["createTab"];
-
-  for (const f of parseFields(buf)) {
-    if (f.field === 1 && typeof f.val === "number") {
-      id = f.val;
-    } else if (f.field === 106) {
-      kind = "list_sessions";
-    } else if (f.field === 117) {
-      kind = "focus";
-    } else if (f.field === 108 && Buffer.isBuffer(f.val)) {
-      kind = "create_tab";
-      const parsed: NonNullable<ParsedMockClientMessage["createTab"]> = {
-        customProfileProperties: [],
-      };
-      for (const cf of parseFields(f.val)) {
-        if (cf.field === 1 && Buffer.isBuffer(cf.val)) parsed.profileName = cf.val.toString("utf8");
-        else if (cf.field === 2 && Buffer.isBuffer(cf.val)) parsed.windowId = cf.val.toString("utf8");
-        else if (cf.field === 6 && typeof cf.val === "number") parsed.selectTab = cf.val === 1;
-        else if (cf.field === 5 && Buffer.isBuffer(cf.val)) {
-          let key = "";
-          let jsonValue = "";
-          for (const pf of parseFields(cf.val)) {
-            if (pf.field === 1 && Buffer.isBuffer(pf.val)) key = pf.val.toString("utf8");
-            else if (pf.field === 2 && Buffer.isBuffer(pf.val)) jsonValue = pf.val.toString("utf8");
-          }
-          parsed.customProfileProperties.push({ key, jsonValue });
-        }
-      }
-      createTab = parsed;
-    }
-  }
-  return { id, kind, createTab };
-}
-
-function encodeMockListSessionsResponse(
-  id: number,
-  windows: Array<{ windowId: string; sessionIds: string[] }>,
-): Buffer {
-  const winBufs = windows.map((w) => {
-    const links = w.sessionIds.map((sid) => {
-      const sessionSummary = pbString(1, sid);
-      return pbBytes(2, pbBytes(1, sessionSummary)); // SplitTreeNode.links -> SplitTreeLink.session
-    });
-    const splitTreeNode = Buffer.concat(links);
-    const tab = pbBytes(1, splitTreeNode); // Tab.root
-    return Buffer.concat([pbBytes(1, tab), pbString(2, w.windowId)]);
-  });
-  const listResp = Buffer.concat(winBufs.map((wb) => pbBytes(1, wb)));
-  return Buffer.concat([pbVarint(1, id), pbBytes(106, listResp)]);
-}
-
-function encodeMockFocusResponse(
-  id: number,
-  windows: Array<{ windowStatus: number; windowId: string }>,
-): Buffer {
-  const notifs = windows.map((w) => {
-    const winMsg = Buffer.concat([pbVarint(1, w.windowStatus), pbString(2, w.windowId)]);
-    return pbBytes(1, pbBytes(2, winMsg)); // FocusResponse.notifications -> FocusChangedNotification.window
-  });
-  return Buffer.concat([pbVarint(1, id), pbBytes(117, Buffer.concat(notifs))]);
-}
-
-function encodeMockCreateTabResponse(
-  id: number,
-  resp: { status: number; windowId?: string; tabId?: string; sessionId?: string },
-): Buffer {
-  const parts: Buffer[] = [pbVarint(1, resp.status)];
-  if (resp.windowId) parts.push(pbString(2, resp.windowId));
-  if (resp.tabId) parts.push(pbString(3, resp.tabId));
-  if (resp.sessionId) parts.push(pbString(4, resp.sessionId));
-  return Buffer.concat([pbVarint(1, id), pbBytes(108, Buffer.concat(parts))]);
-}
-
-function encodeMockErrorResponse(id: number, error: string): Buffer {
-  return Buffer.concat([pbVarint(1, id), pbString(2, error)]);
-}
-
-async function startMockItermServer(
-  onMessage: (
-    msg: ParsedMockClientMessage,
-    send: (buf: Buffer) => void,
-    reqHeaders: IncomingMessage["headers"],
-  ) => void,
-  opts?: {
-    authorizeUpgrade?: (req: IncomingMessage) => boolean | number;
-  },
-): Promise<{
-  socketPath: string;
-  handshakes: Array<IncomingMessage["headers"]>;
-  messages: ParsedMockClientMessage[];
-}> {
-  const dir = makeTempDir("hq2-iterm-");
-  const socketPath = join(dir, "api.sock");
-  const handshakes: Array<IncomingMessage["headers"]> = [];
-  const messages: ParsedMockClientMessage[] = [];
-
-  const httpServer = createHttpServer();
-  const wss = new WebSocketServer({
-    noServer: true,
-    handleProtocols: (protocols) => (protocols.has("api.iterm2.com") ? "api.iterm2.com" : false),
-  });
-
-  httpServer.on("upgrade", (req, socket, head) => {
-    handshakes.push(req.headers);
-    if (opts?.authorizeUpgrade) {
-      const verdict = opts.authorizeUpgrade(req);
-      if (verdict !== true) {
-        const code = typeof verdict === "number" ? verdict : 401;
-        socket.write(`HTTP/1.1 ${code} Unauthorized\r\nContent-Length: 0\r\n\r\n`);
-        socket.destroy();
-        return;
-      }
-    }
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit("connection", ws, req);
-    });
-  });
-
-  wss.on("connection", (ws, req) => {
-    ws.on("message", (raw) => {
-      const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
-      const parsed = parseMockClientMessage(buf);
-      messages.push(parsed);
-      onMessage(parsed, (reply) => ws.send(reply), req.headers);
-    });
-  });
-
-  await new Promise<void>((resolveListen, rejectListen) => {
-    httpServer.once("error", rejectListen);
-    httpServer.listen(socketPath, () => resolveListen());
-  });
-
-  cleanups.push(async () => {
-    for (const client of wss.clients) {
-      try {
-        client.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    await new Promise<void>((r) => wss.close(() => r()));
-    await new Promise<void>((r) => httpServer.close(() => r()));
-  });
-
-  return { socketPath, handshakes, messages };
-}
 
 // ── (a) Stable local Page launch URL tests ───────────────────────────────────────────────────────
 
@@ -645,343 +435,304 @@ describe("iterm viewer-surface preference and opener routing", () => {
   });
 });
 
-// ── (d) ItermViewer wire protocol against a real local Unix-socket WebSocket mock server ─────────
+// ── (d) ItermViewer bundled `it2` CLI + ephemeral 0o600 Dynamic Profile tests ────────────────────
 
-describe("ItermViewer wire protocol over Unix-socket WebSocket", () => {
-  it("parses AppleScript cookie/key output safely and builds sanitized reusable AppleScript auth requests", () => {
-    expect(parseOsascriptCookieAndKey("cookie-abc key-xyz\n")).toEqual({
-      cookie: "cookie-abc",
-      key: "key-xyz",
-    });
-    expect(parseOsascriptCookieAndKey("only-one")).toBeNull();
-    expect(parseOsascriptCookieAndKey("")).toBeNull();
-
-    expect(sanitizeItermSessionId("w0t0p0:1234-ABCD")).toBe("w0t0p0:1234-ABCD");
-    expect(sanitizeItermSessionId('bad"quote')).toBeUndefined();
-    expect(sanitizeItermSessionId("bad\nnewline")).toBeUndefined();
-    expect(sanitizeItermSessionId("bad\x1bctrl")).toBeUndefined();
-
-    expect(buildOsascriptAuthScript("w0t0p0:1234-ABCD")).toBe(
-      'tell application "iTerm2" to request cookie and key for app named "hq2" reusable true session id "w0t0p0:1234-ABCD"',
-    );
-    expect(buildOsascriptAuthScript(undefined)).toBe(
-      'tell application "iTerm2" to request cookie and key for app named "hq2" reusable true',
-    );
-    expect(buildOsascriptAuthScript('w0t0p0:"inject')).toBe(
-      'tell application "iTerm2" to request cookie and key for app named "hq2" reusable true',
-    );
-  });
-
-  it("verifies handshake headers, targets window via ITERM_SESSION_ID, and sends Browser CreateTabRequest", async () => {
+describe("ItermViewer (bundled it2 CLI + ephemeral Dynamic Profile)", () => {
+  it("writes a 0o600 Dynamic Profile, polls profile list via a real stub it2 executable, opens tab in ITERM_SESSION_ID window, and deletes temp profile in finally", async () => {
     const targetUrl = "http://127.0.0.1:4555/p/page_42/launch/lnch_1234567890abcdef1234567890abcdef";
-    const mock = await startMockItermServer((msg, send) => {
-      if (msg.kind === "list_sessions") {
-        send(
-          encodeMockListSessionsResponse(msg.id, [
-            { windowId: "pty-window-other", sessionIds: ["AAAA-1111"] },
-            { windowId: "pty-window-mine", sessionIds: ["BBBB-2222"] },
-          ]),
-        );
-      } else if (msg.kind === "create_tab") {
-        send(
-          encodeMockCreateTabResponse(msg.id, {
-            status: 0,
-            windowId: msg.createTab?.windowId ?? "pty-window-default",
-            tabId: "tab-99",
-            sessionId: "sess-browser-99",
-          }),
-        );
-      }
-    });
+    const root = makeTempDir("hq2-it2-stub-");
+    const dynamicProfilesDir = join(root, "DynamicProfiles");
+    const callsLogPath = join(root, "it2-calls.jsonl");
+    const observedProfilePath = join(root, "observed-profile.json");
+    const stubBin = join(root, "fake-it2");
 
-    const authCachePath = join(makeTempDir("hq2-iterm-cache-"), "iterm2-auth.json");
+    // Real executable Node/Bun stub simulating iTerm2's bundled `it2` CLI
+    const stubScript = [
+      `#!${process.execPath}`,
+      `import { appendFileSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";`,
+      `import { join } from "node:path";`,
+      `const args = process.argv.slice(2);`,
+      `const dpDir = ${JSON.stringify(dynamicProfilesDir)};`,
+      `const callsLog = ${JSON.stringify(callsLogPath)};`,
+      `const obsPath = ${JSON.stringify(observedProfilePath)};`,
+      `appendFileSync(callsLog, JSON.stringify(args) + "\\n");`,
+      `if (args[0] === "profile" && args[1] === "list") {`,
+      `  const files = readdirSync(dpDir).filter((f) => f.endsWith(".json"));`,
+      `  for (const f of files) {`,
+      `    const full = join(dpDir, f);`,
+      `    const raw = JSON.parse(readFileSync(full, "utf8"));`,
+      `    const mode = statSync(full).mode & 0o777;`,
+      `    writeFileSync(obsPath, JSON.stringify({ file: f, mode, content: raw }));`,
+      `    for (const p of raw.Profiles || []) console.log(p.Name + "  " + p.Guid);`,
+      `  }`,
+      `  process.exit(0);`,
+      `}`,
+      `if (args[0] === "session" && args[1] === "list" && args[2] === "--json") {`,
+      `  console.log(JSON.stringify([`,
+      `    { id: "AAAA-1111", window_id: "pty-window-other" },`,
+      `    { id: "BBBB-2222", window_id: "pty-window-mine" }`,
+      `  ]));`,
+      `  process.exit(0);`,
+      `}`,
+      `if (args[0] === "tab" && args[1] === "new") {`,
+      `  console.log("Created new tab: tab-99");`,
+      `  process.exit(0);`,
+      `}`,
+      `process.stderr.write("unexpected args: " + args.join(" ") + "\\n");`,
+      `process.exit(1);`,
+    ].join("\n");
+    writeFileSync(stubBin, `${stubScript}\n`, { encoding: "utf8", mode: 0o755 });
+    chmodSync(stubBin, 0o755);
+
     const viewer = new ItermViewer({
       platform: "darwin",
-      socketPath: mock.socketPath,
-      authCachePath,
-      env: {
-        ITERM2_COOKIE: "test-cookie-1",
-        ITERM2_KEY: "test-key-1",
-        ITERM_SESSION_ID: "w0t1p0:BBBB-2222",
-      },
-      timeoutMs: 3000,
+      it2BinPath: stubBin,
+      dynamicProfilesDir,
+      env: { ITERM_SESSION_ID: "w0t1p0:BBBB-2222" },
+      pollIntervalMs: 10,
+      profilePollTimeoutMs: 2000,
     });
 
     const res = await viewer.open(targetUrl);
-    expect(res).toEqual({
-      ok: true,
-      windowId: "pty-window-mine",
-      tabId: "tab-99",
-      sessionId: "sess-browser-99",
-    });
+    expect(res).toEqual({ ok: true, windowId: "pty-window-mine", tabId: "tab-99" });
 
-    // Verify exact RFC 6455 handshake headers required by real iTerm2 3.7.7 API
-    expect(mock.handshakes).toHaveLength(1);
-    const hdrs = mock.handshakes[0]!;
-    expect(hdrs["sec-websocket-protocol"]).toBe("api.iterm2.com");
-    expect(hdrs["origin"]).toBe("ws://localhost/");
-    expect(hdrs["x-iterm2-cookie"]).toBe("test-cookie-1");
-    expect(hdrs["x-iterm2-key"]).toBe("test-key-1");
-    expect(hdrs["x-iterm2-disable-auth-ui"]).toBe("true");
-    expect(hdrs["x-iterm2-library-version"]).toBe("hq2 1.0");
-    expect(hdrs["x-iterm2-advisory-name"]).toBe("hq2");
+    // Dynamic Profile was written with 0o600 permissions inside 0o700 dir with exact Browser fields
+    expect(statSync(dynamicProfilesDir).mode & 0o777).toBe(0o700);
+    const observed = JSON.parse(readFileSync(observedProfilePath, "utf8")) as {
+      file: string;
+      mode: number;
+      content: { Profiles: Array<Record<string, unknown>> };
+    };
+    expect(observed.file).toMatch(/^hq2-open-[0-9a-f-]+\.json$/);
+    expect(observed.mode).toBe(0o600);
+    expect(observed.content.Profiles).toHaveLength(1);
+    const prof = observed.content.Profiles[0]!;
+    expect(prof["Custom Command"]).toBe("Browser");
+    expect(prof["Initial URL"]).toBe(targetUrl);
+    expect(String(prof.Name)).toMatch(/^hq2 Review [0-9a-f]{8}$/);
+    expect(String(prof.Guid)).toMatch(/^hq2-open-[0-9a-f-]+$/);
 
-    // Verify Protobuf message sequence: ListSessionsRequest -> CreateTabRequest
-    expect(mock.messages.map((m) => m.kind)).toEqual(["list_sessions", "create_tab"]);
-    const createTab = mock.messages[1]!.createTab!;
-    expect(createTab.windowId).toBe("pty-window-mine");
-    expect(createTab.selectTab).toBe(true);
-    expect(createTab.customProfileProperties).toEqual([
-      { key: "Custom Command", jsonValue: '"Browser"' },
-      { key: "Initial URL", jsonValue: JSON.stringify(targetUrl) },
+    // Exact it2 command sequence
+    const calls = readFileSync(callsLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as string[]);
+    expect(calls).toEqual([
+      ["profile", "list"],
+      ["session", "list", "--json"],
+      ["tab", "new", "--window", "pty-window-mine", "--profile", String(prof.Name)],
     ]);
+
+    // Temp Dynamic Profile JSON file (and any .tmp file) is ALWAYS deleted in finally -> zero leftover files!
+    expect(readdirSync(dynamicProfilesDir)).toEqual([]);
   });
 
-  it("persists reusable cookie at 0o600, reuses it across instances, refreshes once on HTTP 401, and never leaks secrets in errors", async () => {
-    const targetUrl = "http://127.0.0.1:4555/p/page_cache/launch/lnch_0123456789abcdef0123456789abcdef";
-    const cacheDir = makeTempDir("hq2-iterm-authcache-");
-    const authCachePath = join(cacheDir, "nested", "iterm2-auth.json");
+  it("falls through ITERM_SESSION_ID -> app get-focus -> window list -> window new (and retries window new on stale window)", async () => {
+    const targetUrl = "http://localhost:4555/p/page_7/launch/lnch_abcdef1234567890abcdef1234567890";
+    const dynamicProfilesDir = join(makeTempDir("hq2-it2-cascade-"), "DynamicProfiles");
 
-    let validCookie = "reusable-cookie-v1";
-    let validKey = "reusable-key-v1";
+    const readCurrentGuid = () => {
+      const files = readdirSync(dynamicProfilesDir).filter((f) => f.endsWith(".json"));
+      const parsed = JSON.parse(readFileSync(join(dynamicProfilesDir, files[0]!), "utf8")) as {
+        Profiles: Array<{ Guid: string; Name: string }>;
+      };
+      return parsed.Profiles[0]!;
+    };
 
-    const mock = await startMockItermServer(
-      (msg, send) => {
-        if (msg.kind === "list_sessions") {
-          send(encodeMockListSessionsResponse(msg.id, [{ windowId: "win-1", sessionIds: ["SESSION-1"] }]));
-        } else if (msg.kind === "focus") {
-          send(encodeMockFocusResponse(msg.id, [{ windowStatus: 0, windowId: "win-1" }]));
-        } else if (msg.kind === "create_tab") {
-          send(
-            encodeMockCreateTabResponse(msg.id, {
-              status: 0,
-              windowId: "win-1",
-              tabId: "tab-cache",
-              sessionId: "sess-cache",
-            }),
-          );
-        }
-      },
-      {
-        authorizeUpgrade: (req) => {
-          return (
-            req.headers["x-iterm2-cookie"] === validCookie &&
-            req.headers["x-iterm2-key"] === validKey
-          );
-        },
-      },
+    // Case 1: No ITERM_SESSION_ID -> uses `app get-focus` (`Current window: pty-focused-1`)
+    const calls1: string[][] = [];
+    const execFocus: ItermExecFn = async (_bin, args) => {
+      calls1.push(args);
+      if (args[0] === "profile" && args[1] === "list") {
+        const p = readCurrentGuid();
+        return { stdout: `${p.Name}  ${p.Guid}\n`, stderr: "" };
+      }
+      if (args[0] === "app" && args[1] === "get-focus") {
+        return { stdout: "Current window: pty-focused-1\n", stderr: "" };
+      }
+      if (args[0] === "tab" && args[1] === "new") {
+        return { stdout: "Created new tab: tab-focus-1\n", stderr: "" };
+      }
+      throw new Error(`unexpected ${args.join(" ")}`);
+    };
+    const res1 = await new ItermViewer({
+      platform: "darwin",
+      dynamicProfilesDir,
+      env: {},
+      execIt2: execFocus,
+      pollIntervalMs: 10,
+    }).open(targetUrl);
+    expect(res1).toEqual({ ok: true, windowId: "pty-focused-1", tabId: "tab-focus-1" });
+    expect(calls1.map((c) => c.slice(0, 2))).toEqual([
+      ["profile", "list"],
+      ["app", "get-focus"],
+      ["tab", "new"],
+    ]);
+    expect(readdirSync(dynamicProfilesDir)).toEqual([]);
+
+    // Case 2: `app get-focus` has no window -> falls back to `window list`; then `tab new` fails with `No such window` -> retries with `window new`
+    const calls2: string[][] = [];
+    const execWinListAndRetry: ItermExecFn = async (_bin, args) => {
+      calls2.push(args);
+      if (args[0] === "profile" && args[1] === "list") {
+        const p = readCurrentGuid();
+        return { stdout: `${p.Name}  ${p.Guid}\n`, stderr: "" };
+      }
+      if (args[0] === "app" && args[1] === "get-focus") {
+        return { stdout: "Current window: (none)\n", stderr: "" };
+      }
+      if (args[0] === "window" && args[1] === "list") {
+        return { stdout: "ID              Title\npty-stale-9     zsh\n", stderr: "" };
+      }
+      if (args[0] === "tab" && args[1] === "new") {
+        throw new Error("No such window: pty-stale-9");
+      }
+      if (args[0] === "window" && args[1] === "new") {
+        return { stdout: "Created new window: pty-fresh-2\nCreated new tab: tab-fresh-2\n", stderr: "" };
+      }
+      throw new Error(`unexpected ${args.join(" ")}`);
+    };
+    const res2 = await new ItermViewer({
+      platform: "darwin",
+      dynamicProfilesDir,
+      env: {},
+      execIt2: execWinListAndRetry,
+      pollIntervalMs: 10,
+    }).open(targetUrl);
+    expect(res2).toEqual({ ok: true, windowId: "pty-fresh-2", tabId: "tab-fresh-2" });
+    expect(calls2.map((c) => c.slice(0, 2))).toEqual([
+      ["profile", "list"],
+      ["app", "get-focus"],
+      ["window", "list"],
+      ["tab", "new"],
+      ["window", "new"],
+    ]);
+    expect(readdirSync(dynamicProfilesDir)).toEqual([]);
+
+    // Case 3: Zero windows exist -> goes straight to `window new --profile <Name>`
+    const calls3: string[][] = [];
+    let pollCount = 0;
+    const execNoWindows: ItermExecFn = async (_bin, args) => {
+      calls3.push(args);
+      if (args[0] === "profile" && args[1] === "list") {
+        pollCount += 1;
+        // Simulate 100ms ingestion delay: appear on second poll
+        if (pollCount < 2) return { stdout: "Default  default-guid\n", stderr: "" };
+        const p = readCurrentGuid();
+        return { stdout: `Default  default-guid\n${p.Name}  ${p.Guid}\n`, stderr: "" };
+      }
+      if (args[0] === "app" && args[1] === "get-focus") {
+        return { stdout: "", stderr: "" };
+      }
+      if (args[0] === "window" && args[1] === "list") {
+        return { stdout: "", stderr: "" };
+      }
+      if (args[0] === "window" && args[1] === "new") {
+        return { stdout: "Created new tab: tab-brand-new\n", stderr: "" };
+      }
+      throw new Error(`unexpected ${args.join(" ")}`);
+    };
+    const res3 = await new ItermViewer({
+      platform: "darwin",
+      dynamicProfilesDir,
+      env: {},
+      execIt2: execNoWindows,
+      pollIntervalMs: 10,
+    }).open(targetUrl);
+    expect(res3).toEqual({ ok: true, tabId: "tab-brand-new" });
+    expect(pollCount).toBe(2);
+    expect(calls3.map((c) => c.slice(0, 2))).toEqual([
+      ["profile", "list"],
+      ["profile", "list"],
+      ["app", "get-focus"],
+      ["window", "list"],
+      ["window", "new"],
+    ]);
+    expect(readdirSync(dynamicProfilesDir)).toEqual([]);
+  });
+
+  it("handles missing it2 binary, non-macOS, non-local URLs, poll timeouts, and it2 errors (redacting lnch_ and deleting temp profile) with browser fallback", async () => {
+    const secretLaunchToken = "lnch_deadbeef0123456789abcdef01234567";
+    const localUrl = `http://127.0.0.1:4317/p/page_1/launch/${secretLaunchToken}`;
+    const dynamicProfilesDir = join(makeTempDir("hq2-it2-err-"), "DynamicProfiles");
+
+    expect(redactLaunchUrl(`failed opening ${localUrl}`)).toBe(
+      "failed opening http://127.0.0.1:4317/p/page_1/launch/lnch_<redacted>",
     );
 
-    // (a) First instance requests reusable cookie and persists it with 0o600 permissions inside 0o700 dir
-    const requestAuth1 = vi.fn(async () => ({ cookie: validCookie, key: validKey }));
-    const viewer1 = new ItermViewer({
+    // 1. Missing it2 binary -> clear error, no profile written
+    const missingRes = await new ItermViewer({
       platform: "darwin",
-      socketPath: mock.socketPath,
-      authCachePath,
-      env: { ITERM_SESSION_ID: "w0t0p0:SESSION-1" },
-      requestAuth: requestAuth1,
-      timeoutMs: 3000,
-    });
-    const res1 = await viewer1.open(targetUrl);
-    expect(res1).toEqual({ ok: true, windowId: "win-1", tabId: "tab-cache", sessionId: "sess-cache" });
-    expect(requestAuth1).toHaveBeenCalledTimes(1);
-    expect(requestAuth1).toHaveBeenCalledWith(30_000, "w0t0p0:SESSION-1");
-    expect(statSync(join(cacheDir, "nested")).mode & 0o777).toBe(0o700);
-    expect(statSync(authCachePath).mode & 0o777).toBe(0o600);
-    expect(JSON.parse(readFileSync(authCachePath, "utf8"))).toEqual({
-      cookie: "reusable-cookie-v1",
-      key: "reusable-key-v1",
-    });
+      it2BinPath: join(makeTempDir("hq2-no-it2-"), "missing-it2"),
+      dynamicProfilesDir,
+    }).open(localUrl);
+    expect(missingRes.ok).toBe(false);
+    if (!missingRes.ok) expect(missingRes.error).toContain("bundled it2 CLI not found");
 
-    // (b) Second ItermViewer instance (simulating close & reopen) reuses cached cookie with ZERO requestAuth calls
-    const requestAuth2 = vi.fn(async () => ({ cookie: "should-not-be-called", key: "nope" }));
-    const viewer2 = new ItermViewer({
-      platform: "darwin",
-      socketPath: mock.socketPath,
-      authCachePath,
-      env: {},
-      requestAuth: requestAuth2,
-      timeoutMs: 3000,
-    });
-    const res2 = await viewer2.open(targetUrl);
-    expect(res2).toEqual({ ok: true, windowId: "win-1", tabId: "tab-cache", sessionId: "sess-cache" });
-    expect(requestAuth2).not.toHaveBeenCalled();
+    // 2. Non-macOS and non-local URLs rejected before calling execIt2
+    const execUnused = vi.fn<ItermExecFn>(async () => ({ stdout: "", stderr: "" }));
+    expect(
+      (
+        await new ItermViewer({
+          platform: "linux",
+          dynamicProfilesDir,
+          execIt2: execUnused,
+        }).open(localUrl)
+      ).ok,
+    ).toBe(false);
+    expect(
+      (
+        await new ItermViewer({
+          platform: "darwin",
+          dynamicProfilesDir,
+          execIt2: execUnused,
+        }).open("https://example.com/phish")
+      ).ok,
+    ).toBe(false);
+    expect(execUnused).not.toHaveBeenCalled();
 
-    // (c) Simulate iTerm2 revoking/expiring v1 cookie -> HTTP 401 invalidates stale cache, refreshes once, persists new 0o600 cookie, and succeeds
-    validCookie = "reusable-cookie-v2";
-    validKey = "reusable-key-v2";
-    const requestAuth3 = vi.fn(async () => ({ cookie: validCookie, key: validKey }));
-    const viewer3 = new ItermViewer({
-      platform: "darwin",
-      socketPath: mock.socketPath,
-      authCachePath,
-      env: {},
-      requestAuth: requestAuth3,
-      timeoutMs: 3000,
-    });
-    const res3 = await viewer3.open(targetUrl);
-    expect(res3).toEqual({ ok: true, windowId: "win-1", tabId: "tab-cache", sessionId: "sess-cache" });
-    expect(requestAuth3).toHaveBeenCalledTimes(1);
-    expect(statSync(authCachePath).mode & 0o777).toBe(0o600);
-    expect(JSON.parse(readFileSync(authCachePath, "utf8"))).toEqual({
-      cookie: "reusable-cookie-v2",
-      key: "reusable-key-v2",
-    });
-
-    // (d) Cookie and key NEVER appear in error strings even if the server echoes them in an error
-    const secretCookie = "super-secret-cookie-999";
-    const secretKey = "super-secret-key-888";
-    const leakMock = await startMockItermServer((msg, send) => {
-      if (msg.kind === "focus") send(encodeMockFocusResponse(msg.id, []));
-      else if (msg.kind === "create_tab") {
-        send(encodeMockErrorResponse(msg.id, `auth failed for ${secretCookie} / ${secretKey}`));
-      }
-    });
+    // 3. `it2` fails with error containing launch URL -> redacts lnch_ token, cleans up Dynamic Profile, and triggers browser fallback in createReviewUrlOpener
     const logs: string[] = [];
-    const leakRes = await new ItermViewer({
+    const notices: string[] = [];
+    const browserFallback = vi.fn(() => true);
+    const failingViewer = new ItermViewer({
       platform: "darwin",
-      socketPath: leakMock.socketPath,
-      authCachePath: join(cacheDir, "unused.json"),
-      cookie: secretCookie,
-      key: secretKey,
-      env: {},
+      dynamicProfilesDir,
+      execIt2: async () => {
+        throw new Error(`Python API disabled while opening ${localUrl}`);
+      },
       log: (m) => logs.push(m),
-    }).open(targetUrl);
-    expect(leakRes.ok).toBe(false);
-    if (!leakRes.ok) {
-      expect(leakRes.error).not.toContain(secretCookie);
-      expect(leakRes.error).not.toContain(secretKey);
-      expect(leakRes.error).toContain("[redacted]");
-    }
-    expect(logs.join("\n")).not.toContain(secretCookie);
-    expect(logs.join("\n")).not.toContain(secretKey);
-  });
-
-  it("falls back to FocusRequest window targeting when ITERM_SESSION_ID is absent and handles error status + retry on INVALID_WINDOW_ID", async () => {
-    const targetUrl = "http://localhost:4555/p/page_7/launch/lnch_aaa";
-    const cacheDir = makeTempDir("hq2-iterm-focus-");
-    let createCalls = 0;
-    const mock = await startMockItermServer((msg, send) => {
-      if (msg.kind === "focus") {
-        send(
-          encodeMockFocusResponse(msg.id, [
-            { windowStatus: 2, windowId: "win-resigned" },
-            { windowStatus: 0, windowId: "win-focused" },
-          ]),
-        );
-      } else if (msg.kind === "create_tab") {
-        createCalls += 1;
-        if (createCalls === 1) {
-          // Simulate stale window -> INVALID_WINDOW_ID (2), client retries without window_id
-          send(encodeMockCreateTabResponse(msg.id, { status: 2 }));
-        } else {
-          send(
-            encodeMockCreateTabResponse(msg.id, {
-              status: 0,
-              windowId: "win-fallback",
-              tabId: "tab-2",
-              sessionId: "sess-2",
-            }),
-          );
-        }
-      }
     });
 
-    const viewer = new ItermViewer({
+    const open = createReviewUrlOpener({
+      openInBrowser: browserFallback,
+      readSurface: () => "iterm",
+      itermViewer: failingViewer,
       platform: "darwin",
-      socketPath: mock.socketPath,
-      authCachePath: join(cacheDir, "auth.json"),
-      env: {},
-      requestAuth: async () => ({ cookie: "osa-cookie", key: "osa-key" }),
-      timeoutMs: 3000,
+      log: (m) => logs.push(m),
+      notify: (m) => notices.push(m),
     });
-    const res = await viewer.open(targetUrl);
-    expect(res).toEqual({
-      ok: true,
-      windowId: "win-fallback",
-      tabId: "tab-2",
-      sessionId: "sess-2",
-    });
-    expect(mock.messages.map((m) => m.kind)).toEqual(["focus", "create_tab", "create_tab"]);
-    expect(mock.messages[1]!.createTab?.windowId).toBe("win-focused");
-    expect(mock.messages[2]!.createTab?.windowId).toBeUndefined();
+    expect(open(localUrl)).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
 
-    // Non-retryable error status (INVALID_PROFILE_NAME = 1) and ServerOriginatedMessage.error
-    const errMock = await startMockItermServer((msg, send) => {
-      if (msg.kind === "focus") {
-        send(encodeMockFocusResponse(msg.id, []));
-      } else if (msg.kind === "create_tab") {
-        send(encodeMockCreateTabResponse(msg.id, { status: 1 }));
-      }
-    });
-    const errViewer = new ItermViewer({
-      platform: "darwin",
-      socketPath: errMock.socketPath,
-      authCachePath: join(cacheDir, "auth2.json"),
-      cookie: "c",
-      key: "k",
-      env: {},
-    });
-    const errRes = await errViewer.open(targetUrl);
-    expect(errRes.ok).toBe(false);
-    if (!errRes.ok) expect(errRes.error).toContain("INVALID_PROFILE_NAME");
+    expect(browserFallback).toHaveBeenCalledWith(localUrl);
+    expect(readdirSync(dynamicProfilesDir)).toEqual([]); // temp profile deleted in finally even on error!
+    expect(logs.join("\n")).not.toContain(secretLaunchToken);
+    expect(logs.join("\n")).toContain("lnch_<redacted>");
+    expect(notices.join("\n")).not.toContain(secretLaunchToken);
+    expect(notices.join("\n")).toContain("lnch_<redacted>");
 
-    const apiErrMock = await startMockItermServer((msg, send) => {
-      if (msg.kind === "focus") send(encodeMockFocusResponse(msg.id, []));
-      else if (msg.kind === "create_tab") send(encodeMockErrorResponse(msg.id, "browser plugin disabled"));
-    });
-    const apiErrRes = await new ItermViewer({
+    // 4. Profile poll timeout cleans up temp Dynamic Profile
+    const timeoutRes = await new ItermViewer({
       platform: "darwin",
-      socketPath: apiErrMock.socketPath,
-      authCachePath: join(cacheDir, "auth3.json"),
-      cookie: "c",
-      key: "k",
-      env: {},
-    }).open(targetUrl);
-    expect(apiErrRes).toEqual({ ok: false, error: "iTerm2 API error: browser plugin disabled" });
-  });
-
-  it("handles server timeouts, non-local URLs, and missing socket cleanly without hanging", async () => {
-    const cacheDir = makeTempDir("hq2-iterm-timeout-");
-    // Silent mock server that never responds to any RPC
-    const silentMock = await startMockItermServer(() => {
-      // intentionally never reply
-    });
-    const start = Date.now();
-    const timedOut = await new ItermViewer({
-      platform: "darwin",
-      socketPath: silentMock.socketPath,
-      authCachePath: join(cacheDir, "auth.json"),
-      cookie: "c",
-      key: "k",
-      env: {},
-      timeoutMs: 150,
-    }).open("http://127.0.0.1:4317/p/page_1/launch/lnch_timeout");
-    expect(timedOut.ok).toBe(false);
-    if (!timedOut.ok) expect(timedOut.error).toMatch(/timed out/i);
-    expect(Date.now() - start).toBeLessThan(2000);
-
-    // Non-local URL rejected immediately without calling requestAuth
-    const authSpy = vi.fn(async () => ({ cookie: "c", key: "k" }));
-    const nonLocal = await new ItermViewer({
-      platform: "darwin",
-      socketPath: silentMock.socketPath,
-      authCachePath: join(cacheDir, "auth2.json"),
-      requestAuth: authSpy,
-    }).open("https://example.com/phish");
-    expect(nonLocal.ok).toBe(false);
-    expect(authSpy).not.toHaveBeenCalled();
-
-    // Missing socket fails fast without calling requestAuth (avoids launching iTerm2 via osascript)
-    const missing = await new ItermViewer({
-      platform: "darwin",
-      socketPath: join(makeTempDir("hq2-missing-"), "does-not-exist.sock"),
-      authCachePath: join(cacheDir, "auth3.json"),
-      requestAuth: authSpy,
-    }).open("http://127.0.0.1:4317/p/page_1/launch/lnch_missing");
-    expect(missing.ok).toBe(false);
-    if (!missing.ok) expect(missing.error).toContain("socket not found");
-    expect(authSpy).not.toHaveBeenCalled();
+      dynamicProfilesDir,
+      execIt2: async () => ({ stdout: "Default  other-guid\n", stderr: "" }),
+      pollIntervalMs: 10,
+      profilePollTimeoutMs: 60,
+    }).open(localUrl);
+    expect(timeoutRes.ok).toBe(false);
+    if (!timeoutRes.ok) expect(timeoutRes.error).toMatch(/timed out/i);
+    expect(readdirSync(dynamicProfilesDir)).toEqual([]);
   });
 });
 
