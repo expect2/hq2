@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -11,7 +11,7 @@ let server: Server | undefined;
 const sockets = new Set<Socket>();
 
 beforeEach(() => {
-  home = mkdtempSync(join(tmpdir(), "hq2-vendor-"));
+  home = realpathSync(mkdtempSync(join(tmpdir(), "hq2-vendor-")));
   writeFileSync(join(home, "run.ts"), `import { updateHarnesses } from ${JSON.stringify(updater)};
     try { if (!await updateHarnesses()) process.exitCode = 1; }
     catch (err) { console.error(err.message); process.exitCode = 1; }`);
@@ -55,7 +55,7 @@ it("uses native updaters without a daemon, skips absent CLIs and continues after
   expect(existsSync(join(home, "hq2d.sock"))).toBe(false);
 });
 
-it("skips working and attached local harnesses, while stopped and remote sessions permit updates", async () => {
+it.each(["working", "waiting_for_input"])("protects %s and attached local sessions and permits idle persistent sessions", async status => {
   for (const name of ["claude", "codex", "agy", "grok"]) addHarness(name);
   server = createServer(socket => {
     sockets.add(socket);
@@ -64,9 +64,10 @@ it("skips working and attached local harnesses, while stopped and remote session
       onRequest(method) {
         if (method !== "snapshot") throw new Error("unexpected RPC");
         return { hostAlias: "desktop", sessions: [
-          { host: "local", harness: "claude", status: "working" },
-          { host: "desktop", harness: "codex", status: "waiting_for_input", attachedClients: 1 },
-          { host: "local", harness: "agy", status: "stopped" },
+          { host: "local", harness: "claude", status },
+          { host: "desktop", harness: "codex", status: "completed", attachedClients: 1 },
+          { host: "local", harness: "agy", status: "completed", desiredState: "running", attachedClients: 0 },
+          { host: "local", harness: "grok", status: "stopped" },
           { host: "other-host", harness: "grok", status: "working" },
         ] };
       },
@@ -77,8 +78,8 @@ it("skips working and attached local harnesses, while stopped and remote session
   await new Promise<void>((done, reject) => server!.once("error", reject).listen(join(home, "hq2d.sock"), done));
   const result = await run();
   expect(result.status, result.text).toBe(0);
-  expect(result.text).toContain("claude: skipped (live local session)");
-  expect(result.text).toContain("codex: skipped (live local session)");
+  expect(result.text).toContain("claude: skipped (busy or attached local session)");
+  expect(result.text).toContain("codex: skipped (busy or attached local session)");
   expect(readFileSync(join(home, "calls"), "utf8")).toBe("agy\ngrok\n");
 });
 

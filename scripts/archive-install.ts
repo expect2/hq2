@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { gunzipSync } from "node:zlib";
 
 type Source = { repo: string; ref: string };
-type Release = Source & { root: string; inputDigest?: string; releaseDigest?: string };
+type Release = Source & { root: string; previousRelease?: string; inputDigest?: string; releaseDigest?: string };
 export const ARCHIVE_METADATA = ".hq2-archive.json";
 
 function validateSource(source: Source): void {
@@ -122,6 +122,23 @@ function currentRelease(home: string): Release | undefined {
   return { ...metadata, root };
 }
 
+// The predecessor comes only from a previously activated release. A concurrent
+// build and unrelated directories under releases/ are never cleanup candidates.
+function prunePredecessor(home: string, previous: Release): void {
+  const name = previous.previousRelease;
+  if (typeof name !== "string" || !/^release-[a-zA-Z0-9]+$/.test(name) || name === basename(previous.root)) return;
+  const root = join(home, "releases", name);
+  try {
+    if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return;
+    const path = join(root, ARCHIVE_METADATA);
+    if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return;
+    const metadata = JSON.parse(readFileSync(path, "utf8"));
+    if (metadata?.version === 1 && metadata.release === name) rmSync(root, { recursive: true });
+  } catch (err) {
+    console.warn(`Could not clean up old hq2 release at ${root}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 function publish(sourceDir: string, home: string, source: Source, expected: Release | undefined): boolean {
   const stage = mkdtempSync(join(home, "releases", "release-"));
   let published = false;
@@ -149,7 +166,8 @@ function publish(sourceDir: string, home: string, source: Source, expected: Rele
       if (!lstatSync(join(stage, output)).isFile()) throw new Error(`Missing archive build output ${output}.`);
     }
     writeFileSync(join(stage, ARCHIVE_METADATA), JSON.stringify({
-      version: 1, release: basename(stage), repo: source.repo, ref: source.ref, inputDigest, releaseDigest: treeDigest(stage),
+      version: 1, release: basename(stage), previousRelease: expected && basename(expected.root),
+      repo: source.repo, ref: source.ref, inputDigest, releaseDigest: treeDigest(stage),
     }) + "\n", { flag: "wx", mode: 0o600 });
 
     // Serialize just the compare-and-rename. A slow build cannot supersede a
@@ -169,6 +187,7 @@ function publish(sourceDir: string, home: string, source: Source, expected: Rele
       symlinkSync(relative(home, stage), link);
       renameSync(link, join(home, "current"));
       published = true;
+      if (expected) prunePredecessor(home, expected);
       return true;
     } finally {
       rmSync(lock, { recursive: true });

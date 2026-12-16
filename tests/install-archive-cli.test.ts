@@ -11,7 +11,7 @@ afterEach(() => {
 });
 
 it.each(["Download ZIP", "piped installer"])("installs via %s and updates through the launcher with no Git", mode => {
-  const root = mkdtempSync(join(tmpdir(), "hq2-archive-cli-"));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "hq2-archive-cli-")));
   dirs.push(root);
   const home = join(root, "home");
   const source = join(root, "incoming/from/github/zip/hq2-main");

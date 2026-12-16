@@ -15,7 +15,7 @@ afterEach(() => {
 });
 
 function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), "hq2-archive-test-"));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "hq2-archive-test-")));
   scratch.push(dir);
   const home = join(dir, "home");
   const archive = join(home, "archive");
@@ -114,6 +114,28 @@ describe("Git-free managed archive releases", () => {
     expect(JSON.parse(readFileSync(f.env.CURL_LOG, "utf8")).at(-1)).toBe("https://codeload.github.com/example/hq2/tar.gz/feature/release");
     expect(f.update(old).output).toContain("current managed archive");
     expect(readFileSync(f.env.CURL_LOG, "utf8").trim().split("\n")).toHaveLength(1);
+  });
+
+  it("keeps the current and previous release across updates, leaving unowned directories alone", () => {
+    const f = fixture();
+    expect(f.install().status).toBe(0);
+    const first = realpathSync(f.current);
+    const unrelated = join(dirname(first), "release-unmanaged");
+    mkdirSync(unrelated);
+    const releases: string[] = [first];
+    for (const version of ["two", "three", "four"]) {
+      f.put("src/version.ts", version);
+      f.pack();
+      const update = f.update();
+      expect(update.status, update.output).toBe(0);
+      releases.push(realpathSync(f.current));
+      expect(f.releases()).toEqual([...releases.slice(-2).map(path => basename(path)), basename(unrelated)].sort());
+    }
+    f.put("src/version.ts", "five");
+    f.pack();
+    expect(f.update(f.current, { FAIL_BUILD: "1" }).status).not.toBe(0);
+    expect(realpathSync(f.current)).toBe(releases.at(-1));
+    expect(readFileSync(join(releases.at(-2)!, "dist/hq2d.mjs"), "utf8")).toBe("three");
   });
 
   it("reuses unchanged releases and records a different ref even when its product inputs match", () => {
