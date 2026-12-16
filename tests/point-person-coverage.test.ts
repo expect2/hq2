@@ -2572,6 +2572,14 @@ describe("A49@1 Automatic Point-Person Quota Failover & Restoration", () => {
           home,
         ]);
         ownTmux = true;
+        // afterEach also runs when the test times out; the finally below does not.
+        cleanups.push(() => {
+          try {
+            execFileSync("tmux", ["-L", socket, "kill-server"], { stdio: "ignore" });
+          } catch {
+            // already gone
+          }
+        });
       }
 
       const modulePath = join(process.cwd(), "src", "daemon", "index.ts");
