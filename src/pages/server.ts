@@ -42,6 +42,7 @@ export interface AuthorityLockInfo {
   pid: number;
   claimId?: string;
   url: string;
+  localUrl?: string;
   wsUrl: string;
   serviceToken: string;
   startedAt: string;
@@ -382,9 +383,8 @@ export async function forwardToLiveAuthority<T>(
     return { forwarded: false };
   }
 
-  let resp: Response;
-  try {
-    resp = await fetch(`${lock.url.replace(/\/$/, "")}/api/service/rpc`, {
+  const postServiceRpc = (baseUrl: string): Promise<Response> =>
+    fetch(`${baseUrl.replace(/\/$/, "")}/api/service/rpc`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${lock.serviceToken}`,
@@ -392,16 +392,42 @@ export async function forwardToLiveAuthority<T>(
       },
       body: JSON.stringify({ method, actor, params }),
     });
-  } catch (err) {
-    // A66@2 ROOM_DISCONNECT: NEVER fall back to local store while a live room owns authority.lock.json!
-    if (isPidAlive(lock.pid)) {
+
+  let resp: Response;
+  if (method === "page.mintLaunchUrl" && lock.localUrl) {
+    try {
+      resp = await postServiceRpc(lock.localUrl);
+    } catch (err) {
+      if (!isPidAlive(lock.pid)) {
+        return { forwarded: false };
+      }
+      if (lock.localUrl.startsWith("https://")) {
+        throw new PageAuthorityError(
+          "local_launch_unavailable",
+          "local_launch_unavailable: Local launch link is unavailable over loopback TLS; use the single-use browser redeem link instead.",
+          503,
+        );
+      }
       throw new PageAuthorityError(
         "authority_unreachable",
         `Live Page Authority (pid ${lock.pid}) is temporarily unreachable: ${err instanceof Error ? err.message : String(err)}`,
         503,
       );
     }
-    return { forwarded: false };
+  } else {
+    try {
+      resp = await postServiceRpc(lock.url);
+    } catch (err) {
+      // A66@2 ROOM_DISCONNECT: NEVER fall back to local store while a live room owns authority.lock.json!
+      if (isPidAlive(lock.pid)) {
+        throw new PageAuthorityError(
+          "authority_unreachable",
+          `Live Page Authority (pid ${lock.pid}) is temporarily unreachable: ${err instanceof Error ? err.message : String(err)}`,
+          503,
+        );
+      }
+      return { forwarded: false };
+    }
   }
 
   const text = await resp.text();
@@ -678,6 +704,23 @@ export class PageAuthorityServer {
     return `${scheme}://${displayHost}:${this.boundPort}`;
   }
 
+  /**
+   * Builds the loopback origin directly from the bound local listener (ignoring `publicUrl`).
+   * Returns `null` if the server has not started or is bound to a non-loopback/non-wildcard interface.
+   */
+  getLocalLoopbackBaseUrl(): string | null {
+    if (this.boundPort === null) return null;
+    const scheme = this.tlsEnabled ? "https" : "http";
+    const host = this.host.trim().toLowerCase();
+    if (host === "127.0.0.1" || host === "localhost" || host === "0.0.0.0") {
+      return `${scheme}://127.0.0.1:${this.boundPort}`;
+    }
+    if (host === "::1" || host === "::" || host === "[::1]" || host === "[::]") {
+      return `${scheme}://[::1]:${this.boundPort}`;
+    }
+    return null;
+  }
+
   getWsBaseUrl(): string | null {
     const base = this.getBaseUrl();
     if (!base) return null;
@@ -761,8 +804,15 @@ export class PageAuthorityServer {
       );
     }
     this.store.pageRead(actor, { pageId, includeBlocks: false });
-    const base = this.getBaseUrl();
-    if (!base) return null;
+    if (this.boundPort === null) return null;
+    const base = this.getLocalLoopbackBaseUrl();
+    if (!base) {
+      throw new PageAuthorityError(
+        "local_launch_unavailable",
+        "local_launch_unavailable: Stable local launch links require a loopback-bound Page Authority listener. Use a single-use browser redeem link for remote authorities.",
+        400,
+      );
+    }
     const now = Date.now();
     const effectiveTtl = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : DEFAULT_LOCAL_LAUNCH_TTL_MS;
     let existing: LocalLaunchRecord | null = null;
@@ -1025,10 +1075,12 @@ export class PageAuthorityServer {
       });
 
       this.serviceToken = randomBytes(32).toString("hex");
+      const localUrl = this.getLocalLoopbackBaseUrl() ?? undefined;
       const lockInfo: AuthorityLockInfo = {
         pid: process.pid,
         claimId: claim.claimId,
         url: this.getBaseUrl()!,
+        ...(localUrl ? { localUrl } : {}),
         wsUrl: this.getWsBaseUrl()!,
         serviceToken: this.serviceToken,
         startedAt: new Date().toISOString(),
@@ -1918,8 +1970,15 @@ export class PageAuthorityServer {
         return {};
       };
 
-      // POST /api/pages/mint-launch-url (authenticated human-only minting of stable local launch URL)
+      // POST /api/pages/mint-launch-url (authenticated human-only loopback minting of stable local launch URL)
       if (method === "POST" && path === "/api/pages/mint-launch-url") {
+        if (!isLoopbackRemoteAddress(req.socket?.remoteAddress)) {
+          throw new PageAuthorityError(
+            "loopback_required",
+            "loopback_required: Stable local launch links are only available from loopback addresses. Use the single-use browser redeem flow for remote authorities.",
+            403,
+          );
+        }
         const actor = requireActor();
         const body = await readJsonBody(req);
         const target = resolveRemoteTarget(actor, body);

@@ -23,6 +23,7 @@ import {
   ensureViewerBinary,
   isLocalViewerUrl,
   MacViewer,
+  redactReviewUrlSecrets,
   resolveViewerSourcePath,
   VIEWER_BUILDING_MESSAGE,
   type CompileFn,
@@ -280,6 +281,60 @@ describe("createReviewUrlOpener", () => {
     );
     expect(viewer.open).not.toHaveBeenCalled();
     expect(browser).toHaveBeenCalledTimes(5);
+  });
+
+  it("redacts launch tokens and query credentials (?code=, ?token=, ?invite=) from log and notify on both viewer and iterm surfaces", async () => {
+    const launchSecret = "lnch_0123456789abcdef0123456789abcdef";
+    const redeemSecret = "supersecretcode987654";
+    const tokenSecret = "tokensecret456";
+    const inviteSecret = "invitesecret789";
+
+    expect(
+      redactReviewUrlSecrets(
+        `http://127.0.0.1:4317/p/pg1/launch/${launchSecret} bare ${launchSecret} ?code=${redeemSecret}&token=${tokenSecret}&invite=${inviteSecret}`,
+      ),
+    ).toBe(
+      "http://127.0.0.1:4317/p/pg1/launch/lnch_<redacted> bare lnch_<redacted> ?code=<redacted>&token=<redacted>&invite=<redacted>",
+    );
+
+    const urls = [
+      `http://127.0.0.1:4317/p/pg1/launch/${launchSecret}`,
+      `http://127.0.0.1:4317/p/pg1/redeem?code=${redeemSecret}`,
+    ];
+
+    for (const surface of ["viewer", "iterm"] as const) {
+      for (const secretUrl of urls) {
+        const logs: string[] = [];
+        const notices: string[] = [];
+        const browser = vi.fn(() => true);
+        const failingViewer = {
+          open: vi.fn(async (u: string) => ({
+            ok: false as const,
+            error: `failed to open ${u} (raw ${launchSecret} ?token=${tokenSecret}&invite=${inviteSecret})`,
+          })),
+        };
+        const open = createReviewUrlOpener({
+          viewer: surface === "viewer" ? failingViewer : undefined,
+          itermViewer: surface === "iterm" ? failingViewer : undefined,
+          platform: "darwin",
+          readSurface: () => surface,
+          openInBrowser: browser,
+          log: (m) => logs.push(m),
+          notify: (m) => notices.push(m),
+        });
+        expect(open(secretUrl)).toBe(true);
+        await waitFor(() => browser.mock.calls.length === 1);
+        expect(browser).toHaveBeenCalledWith(secretUrl);
+
+        const combined = [...logs, ...notices].join("\n");
+        expect(logs.length).toBeGreaterThan(0);
+        expect(combined).not.toContain(launchSecret);
+        expect(combined).not.toContain(redeemSecret);
+        expect(combined).not.toContain(tokenSecret);
+        expect(combined).not.toContain(inviteSecret);
+        expect(combined).toContain("<redacted>");
+      }
+    }
   });
 });
 

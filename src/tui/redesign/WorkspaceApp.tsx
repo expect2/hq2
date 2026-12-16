@@ -72,6 +72,7 @@ import {
 } from "../TextInputBox.js";
 import { truncateToWidth } from "../text-wrap.js";
 import { T } from "../tokens.js";
+import { redactReviewUrlSecrets } from "../viewer/mac-viewer.js";
 import { ToastStack, type Toast } from "../ui/Feedback.js";
 import { KeyHints } from "../ui/KeyHints.js";
 import { ModePill, type Tone } from "../ui/ModePill.js";
@@ -209,6 +210,42 @@ import {
  * Extended backend methods for the redesigned workspace (all optional so the TUI degrades
  * gracefully even if briefly connected to a legacy hq2d daemon during alternation).
  */
+export const PAGE_OPEN_FAILURE_TOAST =
+  "Could not open Living Page in viewer or browser. Run 'hq2 page url <id>' in your terminal.";
+
+export function formatPageOpenErrorToast(err: unknown): string {
+  return redactReviewUrlSecrets(err instanceof Error ? err.message : String(err));
+}
+
+export function shouldFallbackToPageRedeemUrl(err: unknown): boolean {
+  const code =
+    err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+      ? (err as { code: string }).code
+      : "";
+  if (code === "local_launch_unavailable" || code === "loopback_required") return true;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /unknown.*method|not found|local_launch_unavailable|loopback_required|local launch link.*unavailable|require a loopback-bound|only available from loopback/i.test(
+    msg,
+  );
+}
+
+export async function resolvePageOpenUrl(
+  backend: Pick<WorkspaceRedesignBackend, "mintPageLaunchUrl" | "mintPageRedeemUrl">,
+  pageId: string,
+): Promise<{ url: string; pageId: string }> {
+  if (backend.mintPageLaunchUrl) {
+    try {
+      return await backend.mintPageLaunchUrl({ pageId });
+    } catch (launchErr) {
+      if (backend.mintPageRedeemUrl && shouldFallbackToPageRedeemUrl(launchErr)) {
+        return await backend.mintPageRedeemUrl({ pageId });
+      }
+      throw launchErr;
+    }
+  }
+  return await backend.mintPageRedeemUrl!({ pageId });
+}
+
 export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
   setLastConversation?(conversationId: string): Promise<void>;
   markActivityRead?(ids: string[]): Promise<void>;
@@ -3425,29 +3462,15 @@ export function WorkspaceApp({
         return;
       }
       try {
-        let res: { url: string; pageId: string };
-        if (backend.mintPageLaunchUrl) {
-          try {
-            res = await backend.mintPageLaunchUrl({ pageId });
-          } catch (launchErr) {
-            const msg = launchErr instanceof Error ? launchErr.message : String(launchErr);
-            if (backend.mintPageRedeemUrl && /unknown.*method|not found/i.test(msg)) {
-              res = await backend.mintPageRedeemUrl({ pageId });
-            } else {
-              throw launchErr;
-            }
-          }
-        } else {
-          res = await backend.mintPageRedeemUrl!({ pageId });
-        }
+        const res = await resolvePageOpenUrl(backend, pageId);
         const opened = backend.openUrlInBrowser ? backend.openUrlInBrowser(res.url) : false;
         if (!opened) {
-          pushToast("info", `Living Page URL: ${res.url}`);
+          pushToast("warn", PAGE_OPEN_FAILURE_TOAST);
         } else {
           pushToast("info", "Opened Living Page in viewer.");
         }
       } catch (err) {
-        pushToast("error", err instanceof Error ? err.message : String(err));
+        pushToast("error", formatPageOpenErrorToast(err));
       }
     },
     [backend, pushToast],

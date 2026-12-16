@@ -1,8 +1,23 @@
 import { EventEmitter } from "node:events";
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  lutimesSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import type { IncomingMessage, Server as HttpServer, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli/index.js";
 import { runPageCli } from "../src/cli/page.js";
@@ -15,18 +30,32 @@ import {
   writeOperatorViewerSurface,
 } from "../src/daemon/viewer-pref.js";
 import {
+  AUTHORITY_LOCK_FILENAME,
+  forwardToLiveAuthority,
   isLoopbackRemoteAddress,
+  PageAuthorityError,
   PageAuthorityServer,
   PageAuthorityStore,
   type PageActor,
 } from "../src/pages/index.js";
 import { formatOsc8Link, supportsOsc8Hyperlinks } from "../src/shared/osc8.js";
+import type { DaemonSnapshot } from "../src/shared/protocol.js";
+import { createEmptyWorkspaceState } from "../src/shared/workspace.js";
+import {
+  formatPageOpenErrorToast,
+  PAGE_OPEN_FAILURE_TOAST,
+  resolvePageOpenUrl,
+  shouldFallbackToPageRedeemUrl,
+  WorkspaceApp,
+  type WorkspaceRedesignBackend,
+} from "../src/tui/redesign/WorkspaceApp.js";
 import {
   ItermViewer,
   redactLaunchUrl,
   type ItermExecFn,
 } from "../src/tui/viewer/iterm-viewer.js";
 import { createReviewUrlOpener } from "../src/tui/viewer/mac-viewer.js";
+import { renderTui } from "./helpers/tui.js";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 
@@ -296,6 +325,221 @@ describe("Living Pages stable local launch URLs", () => {
     })) as { url: string; pageId: string; title: string };
     expect(forwarded.url.startsWith(`${extStarted.url}/p/${extPage.pageId}/launch/lnch_`)).toBe(true);
     expect(forwarded.title).toBe("External Authority Page");
+  });
+
+  it("enforces loopback origin when publicUrl is configured, forwards over localUrl, and rejects non-loopback listeners or callers", async () => {
+    const dataDir = makeTempDir("hq2-pages-publicurl-");
+    const store = new PageAuthorityStore({ dataDir });
+    const server = new PageAuthorityServer({
+      store,
+      host: "127.0.0.1",
+      port: 0,
+      publicUrl: "https://pages.example.test",
+    });
+    const started = await server.start();
+    cleanups.push(() => server.close());
+
+    const page = await store.createPrivatePage(ADA, {
+      workspaceId: "ws-pub",
+      title: "Public Origin Page",
+    });
+
+    // getBaseUrl() uses publicUrl, while getLocalLoopbackBaseUrl() and mintLocalLaunchUrl() always use the loopback listener
+    expect(started.url).toBe("https://pages.example.test");
+    const localBase = `http://127.0.0.1:${started.port}`;
+    expect(server.getLocalLoopbackBaseUrl()).toBe(localBase);
+
+    const launchUrl = server.mintLocalLaunchUrl(ADA, page.pageId)!;
+    expect(launchUrl.startsWith(`${localBase}/p/${encodeURIComponent(page.pageId)}/launch/lnch_`)).toBe(true);
+    expect(launchUrl).not.toContain("pages.example.test");
+
+    // Loopback redemption succeeds cleanly against the bound local listener
+    const click = await fetch(launchUrl, { redirect: "manual" });
+    expect(click.status).toBe(302);
+    expect(click.headers.get("location")).toBe(`/p/${encodeURIComponent(page.pageId)}`);
+
+    // forwardToLiveAuthority talks directly to lock.localUrl (NOT https://pages.example.test) for page.mintLaunchUrl
+    const fwd = await forwardToLiveAuthority<{ url: string; pageId: string; title: string }>(
+      dataDir,
+      "page.mintLaunchUrl",
+      ADA,
+      { pageId: page.pageId },
+    );
+    expect(fwd.forwarded).toBe(true);
+    if (fwd.forwarded) {
+      expect(fwd.result.url).toBe(launchUrl);
+      expect(fwd.result.pageId).toBe(page.pageId);
+    }
+
+    // Ordinary service RPCs (e.g. page.list, page.read) continue using lock.url even when lock.localUrl is present
+    const observedFetchUrls: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      observedFetchUrls.push(String(input));
+      return new Response(JSON.stringify({ result: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    try {
+      await forwardToLiveAuthority(dataDir, "page.list", ADA, {});
+      await forwardToLiveAuthority(dataDir, "page.read", ADA, { pageId: page.pageId });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+    expect(observedFetchUrls).toEqual([
+      "https://pages.example.test/api/service/rpc",
+      "https://pages.example.test/api/service/rpc",
+    ]);
+
+    // When lock.url is reachable (live server) AND lock.localUrl is a failing https:// loopback listener:
+    // 1) page.mintLaunchUrl hits ONLY lock.localUrl (never lock.url) and throws PageAuthorityError(local_launch_unavailable, 503)
+    // 2) Taking exact new Error(caught.message) (plain Error crossing JSON-RPC with NO .code),
+    //    shouldFallbackToPageRedeemUrl / resolvePageOpenUrl falls back cleanly to mintPageRedeemUrl over lock.url
+    // 3) Ordinary page.read / page.list continue using lock.url and succeed
+    const realLock = JSON.parse(readFileSync(join(dataDir, AUTHORITY_LOCK_FILENAME), "utf8")) as {
+      serviceToken: string;
+    };
+    const tlsLockDir = makeTempDir("hq2-pages-tls-lock-");
+    writeFileSync(
+      join(tlsLockDir, AUTHORITY_LOCK_FILENAME),
+      JSON.stringify({
+        pid: process.pid,
+        url: localBase, // reachable live authority endpoint
+        localUrl: `https://127.0.0.1:${started.port}`, // plain HTTP listener -> loopback TLS handshake fails
+        wsUrl: `ws://127.0.0.1:${started.port}`,
+        serviceToken: realLock.serviceToken,
+        startedAt: new Date().toISOString(),
+      }),
+      { encoding: "utf8", mode: 0o600 },
+    );
+
+    const origFetch = globalThis.fetch;
+    const tlsFetchCalls: string[] = [];
+    const tlsFetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      tlsFetchCalls.push(String(input));
+      return origFetch(input, init);
+    });
+    let tlsErr: unknown;
+    try {
+      await forwardToLiveAuthority(tlsLockDir, "page.mintLaunchUrl", ADA, { pageId: page.pageId });
+    } catch (err) {
+      tlsErr = err;
+    } finally {
+      tlsFetchSpy.mockRestore();
+    }
+    expect(tlsFetchCalls).toEqual([`https://127.0.0.1:${started.port}/api/service/rpc`]);
+    expect(tlsErr).toBeInstanceOf(PageAuthorityError);
+    expect((tlsErr as PageAuthorityError).code).toBe("local_launch_unavailable");
+    expect((tlsErr as PageAuthorityError).statusCode).toBe(503);
+    expect((tlsErr as PageAuthorityError).message).toContain("local_launch_unavailable:");
+
+    // Exact plain Error text crossing daemon JSON-RPC (no `.code` property)
+    const rpcSerializedErr = new Error((tlsErr as PageAuthorityError).message);
+    expect("code" in rpcSerializedErr).toBe(false);
+    expect(shouldFallbackToPageRedeemUrl(rpcSerializedErr)).toBe(true);
+
+    const resolvedViaFallback = await resolvePageOpenUrl(
+      {
+        mintPageLaunchUrl: async () => {
+          try {
+            const r = await forwardToLiveAuthority<{ url: string; pageId: string }>(
+              tlsLockDir,
+              "page.mintLaunchUrl",
+              ADA,
+              { pageId: page.pageId },
+            );
+            if (!r.forwarded) throw new Error("not forwarded");
+            return r.result;
+          } catch (err) {
+            throw new Error(err instanceof Error ? err.message : String(err));
+          }
+        },
+        mintPageRedeemUrl: async ({ pageId }) => {
+          const r = await forwardToLiveAuthority<{ url: string; pageId: string }>(
+            tlsLockDir,
+            "page.mintBrowserRedeemUrl",
+            ADA,
+            { pageId },
+          );
+          if (!r.forwarded) throw new Error("not forwarded");
+          return r.result;
+        },
+      },
+      page.pageId,
+    );
+    expect(resolvedViaFallback.pageId).toBe(page.pageId);
+    expect(resolvedViaFallback.url).toContain(`/p/${encodeURIComponent(page.pageId)}/redeem?code=`);
+
+    // Ordinary page.list & page.read continue using lock.url and succeed
+    const listFwd = await forwardToLiveAuthority<Array<{ pageId: string }>>(
+      tlsLockDir,
+      "page.list",
+      ADA,
+      {},
+    );
+    expect(listFwd.forwarded).toBe(true);
+    if (listFwd.forwarded) {
+      expect(listFwd.result.some((p) => p.pageId === page.pageId)).toBe(true);
+    }
+    const readFwd = await forwardToLiveAuthority<{ pageId: string; title: string }>(
+      tlsLockDir,
+      "page.read",
+      ADA,
+      { pageId: page.pageId, includeBlocks: false },
+    );
+    expect(readFwd.forwarded).toBe(true);
+    if (readFwd.forwarded) {
+      expect(readFwd.result.title).toBe("Public Origin Page");
+    }
+
+    // Non-loopback HTTP caller to POST /api/pages/mint-launch-url is rejected with 403 loopback_required
+    const adaToken = server.issueSessionToken(ADA);
+    const rawHttpServer = (server as unknown as { server: HttpServer }).server;
+    const nonLoopbackMint = await new Promise<{ statusCode: number; body: string }>((resolveReq) => {
+      const fakeReq = Object.assign(new EventEmitter(), {
+        method: "POST",
+        url: "/api/pages/mint-launch-url",
+        headers: {
+          host: `127.0.0.1:${started.port}`,
+          authorization: `Bearer ${adaToken}`,
+          "content-type": "application/json",
+        },
+        socket: { remoteAddress: "10.20.30.40" },
+      }) as unknown as IncomingMessage;
+      let statusCode = 0;
+      const chunks: Buffer[] = [];
+      const fakeRes = {
+        writeHead(code: number) {
+          statusCode = code;
+          return this;
+        },
+        end(chunk?: string | Buffer) {
+          if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          resolveReq({ statusCode, body: Buffer.concat(chunks).toString("utf8") });
+        },
+      } as unknown as ServerResponse;
+      rawHttpServer.emit("request", fakeReq, fakeRes);
+      process.nextTick(() => {
+        fakeReq.emit("data", Buffer.from(JSON.stringify({ pageId: page.pageId })));
+        fakeReq.emit("end");
+      });
+    });
+    expect(nonLoopbackMint.statusCode).toBe(403);
+    expect(JSON.parse(nonLoopbackMint.body)).toMatchObject({
+      error: { code: "loopback_required" },
+    });
+
+    // Non-loopback bound listener returns local_launch_unavailable (400)
+    const nonLoopbackServer = new PageAuthorityServer({
+      store,
+      host: "10.0.0.5",
+      port: 0,
+    });
+    (nonLoopbackServer as unknown as { boundPort: number }).boundPort = 4455;
+    expect(nonLoopbackServer.getLocalLoopbackBaseUrl()).toBeNull();
+    expect(() => nonLoopbackServer.mintLocalLaunchUrl(ADA, page.pageId)).toThrow(
+      /loopback-bound Page Authority listener/i,
+    );
   });
 });
 
@@ -736,6 +980,85 @@ describe("ItermViewer (bundled it2 CLI + ephemeral Dynamic Profile)", () => {
     if (!timeoutRes.ok) expect(timeoutRes.error).toMatch(/timed out/i);
     expect(readdirSync(dynamicProfilesDir)).toEqual([]);
   });
+
+  it("sweeps ONLY stale UUID hq2-open-<uuid>.json/.tmp regular files older than 60s while leaving non-UUID names, symlinks, fresh files, and unrelated profiles untouched", async () => {
+    const localUrl = "http://127.0.0.1:4317/p/page_sweep/launch/lnch_11112222333344445555666677778888";
+    const root = makeTempDir("hq2-it2-sweep-");
+    const dynamicProfilesDir = join(root, "DynamicProfiles");
+    mkdirSync(dynamicProfilesDir, { recursive: true, mode: 0o700 });
+
+    const staleUuidJson = join(
+      dynamicProfilesDir,
+      "hq2-open-11111111-2222-3333-4444-555555555555.json",
+    );
+    const staleUuidTmp = join(
+      dynamicProfilesDir,
+      "hq2-open-11111111-2222-3333-4444-555555555555.json.123.tmp",
+    );
+    const stalePersonalJson = join(dynamicProfilesDir, "hq2-open-personal.json");
+    const freshUuidFilename = "hq2-open-99999999-8888-7777-6666-555555555555.json";
+    const freshUuidJson = join(dynamicProfilesDir, freshUuidFilename);
+    const unrelatedJson = join(dynamicProfilesDir, "user-custom-profile.json");
+
+    const symlinkTarget = join(root, "important-target.json");
+    const staleSymlinkFilename = "hq2-open-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.json";
+    const staleSymlinkPath = join(dynamicProfilesDir, staleSymlinkFilename);
+
+    for (const f of [staleUuidJson, staleUuidTmp, stalePersonalJson, freshUuidJson, unrelatedJson, symlinkTarget]) {
+      writeFileSync(f, "{}\n", { encoding: "utf8", mode: 0o600 });
+    }
+    symlinkSync(symlinkTarget, staleSymlinkPath);
+
+    const twoMinutesAgo = new Date(Date.now() - 120_000);
+    utimesSync(staleUuidJson, twoMinutesAgo, twoMinutesAgo);
+    utimesSync(staleUuidTmp, twoMinutesAgo, twoMinutesAgo);
+    utimesSync(stalePersonalJson, twoMinutesAgo, twoMinutesAgo);
+    utimesSync(unrelatedJson, twoMinutesAgo, twoMinutesAgo);
+    utimesSync(symlinkTarget, twoMinutesAgo, twoMinutesAgo);
+    lutimesSync(staleSymlinkPath, twoMinutesAgo, twoMinutesAgo);
+
+    const preservedNames = new Set([freshUuidFilename, staleSymlinkFilename, "hq2-open-personal.json"]);
+    const execSweep: ItermExecFn = async (_bin, args) => {
+      if (args[0] === "profile" && args[1] === "list") {
+        const currentFiles = readdirSync(dynamicProfilesDir).filter(
+          (f) => f.startsWith("hq2-open-") && f.endsWith(".json") && !preservedNames.has(f),
+        );
+        const raw = JSON.parse(readFileSync(join(dynamicProfilesDir, currentFiles[0]!), "utf8")) as {
+          Profiles: Array<{ Guid: string; Name: string }>;
+        };
+        const p = raw.Profiles[0]!;
+        return { stdout: `${p.Name}  ${p.Guid}\n`, stderr: "" };
+      }
+      if (args[0] === "app" && args[1] === "get-focus") {
+        return { stdout: "Current window: pty-sweep-1\n", stderr: "" };
+      }
+      if (args[0] === "tab" && args[1] === "new") {
+        return { stdout: "Created new tab: tab-sweep-1\n", stderr: "" };
+      }
+      throw new Error(`unexpected ${args.join(" ")}`);
+    };
+
+    const res = await new ItermViewer({
+      platform: "darwin",
+      dynamicProfilesDir,
+      env: {},
+      execIt2: execSweep,
+      pollIntervalMs: 10,
+    }).open(localUrl);
+    expect(res).toEqual({ ok: true, windowId: "pty-sweep-1", tabId: "tab-sweep-1" });
+
+    // Stale UUID regular files (>60s) were swept
+    expect(existsSync(staleUuidJson)).toBe(false);
+    expect(existsSync(staleUuidTmp)).toBe(false);
+    // Stale non-UUID `hq2-open-personal.json` (>60s) is untouched
+    expect(existsSync(stalePersonalJson)).toBe(true);
+    // Stale symlink matching UUID pattern (>60s) and its target are both untouched
+    expect(lstatSync(staleSymlinkPath).isSymbolicLink()).toBe(true);
+    expect(existsSync(symlinkTarget)).toBe(true);
+    // Fresh UUID file and unrelated user profile are untouched
+    expect(existsSync(freshUuidJson)).toBe(true);
+    expect(existsSync(unrelatedJson)).toBe(true);
+  });
 });
 
 // ── (e) CLI `hq2 page url` and `hq2 page open` behavior ──────────────────────────────────────────
@@ -862,13 +1185,58 @@ describe("CLI hq2 page url and hq2 page open", () => {
     });
     expect(browserOpened).toEqual([expectedPrivUrl]);
 
-    // 6. Invalid --surface throws clear error
+    // 6. Explicit `--surface viewer` throws actionable error without opening browser; invalid `--surface` throws clear error
+    const browserOnExplicitViewer = vi.fn(() => true);
+    await expect(
+      runPageCli(["open", privPage.pageId, "--surface", "viewer"], {
+        env: remoteEnv,
+        platform: "darwin",
+        stdout: () => {},
+        openInBrowser: browserOnExplicitViewer,
+      }),
+    ).rejects.toThrow(/docked macOS viewer only runs inside the live hq2 TUI/i);
+    expect(browserOnExplicitViewer).not.toHaveBeenCalled();
+
+    // 6b. No `--surface` when saved preference is `"viewer"` falls back to browser with stderr notice
+    const fallbackBrowserOpened: string[] = [];
+    const stderrLines: string[] = [];
+    await runPageCli(["open", privPage.pageId, "--plain"], {
+      env: remoteEnv,
+      platform: "darwin",
+      stdoutIsTTY: false,
+      stdout: () => {},
+      stderr: (l) => stderrLines.push(l),
+      readSurface: () => "viewer",
+      openInBrowser: (u) => {
+        fallbackBrowserOpened.push(u);
+        return true;
+      },
+    });
+    expect(fallbackBrowserOpened).toEqual([expectedPrivUrl]);
+    expect(stderrLines.join("\n")).toContain(
+      "Docked viewer is only available inside the hq2 TUI; opening in default browser instead.",
+    );
+
     await expect(
       runPageCli(["open", privPage.pageId, "--surface", "nope"], {
         env: remoteEnv,
         stdout: () => {},
       }),
     ).rejects.toThrow(/Invalid --surface/);
+
+    // 6c. Non-loopback `--url` / `HQ2_PAGE_URL` throws actionable local-only error
+    await expect(
+      runPageCli(["url", privPage.pageId, "--url", "https://pages.example.test", "--token", adaToken], {
+        env: {},
+        stdout: () => {},
+      }),
+    ).rejects.toThrow(/Stable local launch links require a loopback Page Authority URL/i);
+    await expect(
+      runPageCli(["open", privPage.pageId], {
+        env: { HQ2_PAGE_URL: "https://pages.example.test", HQ2_PAGE_TOKEN: adaToken },
+        stdout: () => {},
+      }),
+    ).rejects.toThrow(/Stable local launch links require a loopback Page Authority URL/i);
 
     // 7. Blocked via assertNotBlockedInAgentSession in agent, assistant, and board-profile sessions
     await expect(
@@ -901,5 +1269,157 @@ describe("CLI hq2 page url and hq2 page open", () => {
         stdout: () => {},
       }),
     ).rejects.toThrow(/Refused to run `hq2 page url` from inside an agent session/);
+  });
+});
+
+// ── (f) WorkspaceApp handleOpenPageInViewer secret redaction & fallback regression ───────────────
+
+describe("WorkspaceApp handleOpenPageInViewer secret safety and remote fallback", () => {
+  it("omits raw launch and redeem URLs from toasts when openUrlInBrowser returns false and redacts error toasts", async () => {
+    const launchSecret = "lnch_cafebabe0123456789abcdef01234567";
+    const redeemSecret = "onetimesecretcode999";
+
+    expect(
+      formatPageOpenErrorToast(
+        new Error(`open failed for http://127.0.0.1:4317/p/pg1/launch/${launchSecret} ?code=${redeemSecret}`),
+      ),
+    ).toBe("open failed for http://127.0.0.1:4317/p/pg1/launch/lnch_<redacted> ?code=<redacted>");
+
+    const snap: DaemonSnapshot = {
+      daemonPid: process.pid,
+      hostAlias: "local",
+      teams: [],
+      sessions: [],
+      hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],
+      harnesses: [{ id: "claude", name: "Claude Code", available: true, binary: "claude", source: "builtin" }],
+      boardConfigured: false,
+      pluginViews: [],
+      plugins: [],
+      workspace: createEmptyWorkspaceState(),
+      artifacts: [],
+    };
+
+    const makeBackend = (overrides: Partial<WorkspaceRedesignBackend>): WorkspaceRedesignBackend =>
+      ({
+        getSnapshot: async () => snap,
+        subscribe: () => () => {},
+        capturePane: async () => "",
+        getTranscript: async (sessionId: string) => ({ sessionId, items: [], queuedMessages: [] }),
+        sendInput: async () => ({ delivered: true, steered: false, queued: false }),
+        respondInteraction: async () => ({ ok: true }),
+        createSession: async () => {
+          throw new Error("unused");
+        },
+        createTeam: async () => {
+          throw new Error("unused");
+        },
+        addTeamMember: async () => {
+          throw new Error("unused");
+        },
+        stopSession: async () => {},
+        startSession: async () => {},
+        stopTeam: async () => {},
+        startTeam: async () => {},
+        discoverExternalSessions: async () => [],
+        importSession: async () => {
+          throw new Error("unused");
+        },
+        listTemplates: async () => [],
+        listAllTemplates: async () => ({ team: [], system: [] }),
+        listBoardChannels: async () => [],
+        listBoardThreads: async () => [],
+        readBoardThread: async () => null,
+        postBoardMessage: async () => null,
+        replyBoardThread: async () => null,
+        attachSession: async () => {},
+        addHost: async () => {},
+        removeHost: async () => {},
+        togglePlugin: async () => {},
+        removePlugin: async () => {},
+        installPlugin: async () => {},
+        setLastConversation: async () => {},
+        markActivityRead: async () => {},
+        ...overrides,
+      }) as WorkspaceRedesignBackend;
+
+    // Case 1: launch URL minted, openUrlInBrowser returns false -> safe toast, ZERO raw launchSecret
+    const mintLaunchSpy = vi.fn(async ({ pageId }: { pageId: string }) => ({
+      pageId,
+      url: `http://127.0.0.1:4317/p/${pageId}/launch/${launchSecret}`,
+      title: "Secret Launch Page",
+    }));
+    const tui1 = await renderTui(
+      React.createElement(WorkspaceApp, {
+        backend: makeBackend({
+          listPages: async () => [
+            {
+              pageId: "pg_secret_1",
+              title: "Secret Launch Page",
+              visibility: "private",
+              seq: 1,
+              updatedAt: new Date().toISOString(),
+            },
+          ],
+          mintPageLaunchUrl: mintLaunchSpy,
+          openUrlInBrowser: () => false,
+        }),
+        cwd: process.cwd(),
+        initialSnapshot: snap,
+      }),
+      { columns: 120, rows: 32 },
+    );
+    cleanups.push(() => tui1.unmount());
+    await tui1.settle();
+    tui1.stdin.write("/pages\r");
+    await tui1.settle();
+    tui1.stdin.write("\r");
+    await tui1.settle();
+
+    expect(mintLaunchSpy).toHaveBeenCalledWith({ pageId: "pg_secret_1" });
+    const frame1 = tui1.lastFrame();
+    expect(frame1).toContain("Could not open Living Page");
+    expect(frame1).not.toContain(launchSecret);
+    expect(PAGE_OPEN_FAILURE_TOAST).toContain("hq2 page url");
+
+    // Case 2: launch URL fails with local_launch_unavailable -> falls back to mintPageRedeemUrl,
+    // and when openUrlInBrowser returns false -> ZERO raw redeemSecret in toast!
+    const mintRedeemSpy = vi.fn(async ({ pageId }: { pageId: string }) => ({
+      pageId,
+      url: `https://pages.example.test/p/${pageId}/redeem?code=${redeemSecret}`,
+    }));
+    const tui2 = await renderTui(
+      React.createElement(WorkspaceApp, {
+        backend: makeBackend({
+          listPages: async () => [
+            {
+              pageId: "pg_secret_2",
+              title: "Remote Redeem Page",
+              visibility: "private",
+              seq: 1,
+              updatedAt: new Date().toISOString(),
+            },
+          ],
+          mintPageLaunchUrl: async () => {
+            throw new Error("local_launch_unavailable: loopback required");
+          },
+          mintPageRedeemUrl: mintRedeemSpy,
+          openUrlInBrowser: () => false,
+        }),
+        cwd: process.cwd(),
+        initialSnapshot: snap,
+      }),
+      { columns: 120, rows: 32 },
+    );
+    cleanups.push(() => tui2.unmount());
+    await tui2.settle();
+    tui2.stdin.write("/pages\r");
+    await tui2.settle();
+    tui2.stdin.write("\r");
+    await tui2.settle();
+
+    expect(mintRedeemSpy).toHaveBeenCalledWith({ pageId: "pg_secret_2" });
+    const frame2 = tui2.lastFrame();
+    expect(frame2).toContain("Could not open Living Page");
+    expect(frame2).not.toContain(redeemSecret);
   });
 });

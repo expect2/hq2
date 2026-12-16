@@ -36,6 +36,14 @@ const COMPILE_RECIPE = "swiftc -O -swift-version 5 -framework AppKit -framework 
 
 const LOCAL_VIEWER_HOSTS = new Set(["127.0.0.1", "localhost"]);
 
+/** Redacts launch tokens and query credentials (`code`, `token`, `invite`) from URLs and error text. */
+export function redactReviewUrlSecrets(text: string): string {
+  return text
+    .replace(/\/launch\/lnch_[a-f0-9]+/gi, "/launch/lnch_<redacted>")
+    .replace(/\blnch_[a-f0-9]+/gi, "lnch_<redacted>")
+    .replace(/([?&](?:code|token|invite)=)[^&\s"'<>]+/gi, "$1<redacted>");
+}
+
 /** True only for `http://127.0.0.1…` and `http://localhost…` — the only URLs the viewer shows. */
 export function isLocalViewerUrl(raw: string): boolean {
   let url: URL;
@@ -388,7 +396,10 @@ export class MacViewer {
       try {
         child.stdin?.write(`${JSON.stringify({ ...command, id })}\n`);
       } catch (err) {
-        this.failPending(entry, err instanceof Error ? err.message : String(err));
+        this.failPending(
+          entry,
+          redactReviewUrlSecrets(err instanceof Error ? err.message : String(err)),
+        );
       }
     });
   }
@@ -450,12 +461,13 @@ export class MacViewer {
   }
 
   private noteCrash(reason: string): void {
-    this.log(reason);
+    const safeReason = redactReviewUrlSecrets(reason);
+    this.log(safeReason);
     const now = Date.now();
     this.crashTimes = this.crashTimes.filter((t) => now - t < 60_000);
     this.crashTimes.push(now);
     if (this.crashTimes.length >= (this.opts.maxCrashesPerMinute ?? 3)) {
-      this.disabledReason = `viewer stopped ${this.crashTimes.length} times in a minute (${reason}); using the browser`;
+      this.disabledReason = `viewer stopped ${this.crashTimes.length} times in a minute (${safeReason}); using the browser`;
       this.log(this.disabledReason);
     }
   }
@@ -465,19 +477,25 @@ export class MacViewer {
     try {
       parsed = JSON.parse(line);
     } catch {
-      this.log(`viewer: ignoring non-JSON output: ${line.slice(0, 200)}`);
+      this.log(`viewer: ignoring non-JSON output: ${redactReviewUrlSecrets(line.slice(0, 200))}`);
       return;
     }
     const obj = (parsed && typeof parsed === "object" ? parsed : {}) as Record<string, unknown>;
     const entry = typeof obj.id === "number" ? this.pending.get(obj.id) : undefined;
     if (!entry) {
-      this.log(`viewer: ignoring reply without a matching id: ${line.slice(0, 200)}`);
+      this.log(`viewer: ignoring reply without a matching id: ${redactReviewUrlSecrets(line.slice(0, 200))}`);
       return;
     }
     this.pending.delete(entry.id);
     clearTimeout(entry.timer);
     if (obj.ok === true) entry.resolve({ ok: true });
-    else entry.resolve({ ok: false, error: typeof obj.error === "string" ? obj.error : "viewer refused the command" });
+    else
+      entry.resolve({
+        ok: false,
+        error: redactReviewUrlSecrets(
+          typeof obj.error === "string" ? obj.error : "viewer refused the command",
+        ),
+      });
   }
 
   private installExitHook(): void {
@@ -590,9 +608,9 @@ export function createReviewUrlOpener(deps: ReviewUrlOpenerDeps): (url: string) 
     }
     if (platform === "darwin" && surface === "iterm" && isLocalViewerUrl(url) && deps.itermViewer) {
       const itermViewer = deps.itermViewer;
-      const safeUrl = url.replace(/\/launch\/lnch_[a-f0-9]+/gi, "/launch/lnch_<redacted>");
+      const safeUrl = redactReviewUrlSecrets(url);
       const fallback = (reason: string) => {
-        const safeReason = reason.replace(/\/launch\/lnch_[a-f0-9]+/gi, "/launch/lnch_<redacted>");
+        const safeReason = redactReviewUrlSecrets(reason);
         deps.log?.(`iTerm2 browser tab could not open ${safeUrl}: ${safeReason}; opening the browser instead`);
         deps.notify?.(`iTerm2 tab unavailable (${safeReason}); opened in browser`);
         deps.openInBrowser(url);
@@ -610,8 +628,10 @@ export function createReviewUrlOpener(deps: ReviewUrlOpenerDeps): (url: string) 
     if (platform !== "darwin" || !viewer || surface !== "viewer" || !isLocalViewerUrl(url)) {
       return deps.openInBrowser(url);
     }
+    const safeUrl = redactReviewUrlSecrets(url);
     const fallback = (reason: string) => {
-      deps.log?.(`hq2 viewer could not open ${url}: ${reason}; opening the browser instead`);
+      const safeReason = redactReviewUrlSecrets(reason);
+      deps.log?.(`hq2 viewer could not open ${safeUrl}: ${safeReason}; opening the browser instead`);
       deps.openInBrowser(url);
     };
     // Resolves within `buildWaitMs` (default 1.5s) plus one reply: while the first build runs

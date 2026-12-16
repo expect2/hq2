@@ -17,21 +17,25 @@ import {
   chmodSync,
   constants,
   existsSync,
+  lstatSync,
   mkdirSync,
+  readdirSync,
   renameSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { isLocalViewerUrl } from "./mac-viewer.js";
+import { isLocalViewerUrl, redactReviewUrlSecrets } from "./mac-viewer.js";
 
 export const DEFAULT_IT2_BIN = "/Applications/iTerm.app/Contents/Resources/utilities/it2";
+export const STALE_DYNAMIC_PROFILE_MAX_AGE_MS = 60_000;
 
 const DEFAULT_POLL_INTERVAL_MS = 75;
 const DEFAULT_PROFILE_POLL_TIMEOUT_MS = 2_500;
 const DEFAULT_COMMAND_TIMEOUT_MS = 3_000;
-const LAUNCH_TOKEN_RE = /\/launch\/lnch_[a-f0-9]+/gi;
+const STALE_PROFILE_FILE_RE =
+  /^hq2-open-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json(?:\.\d+\.tmp)?$/i;
 
 export type ItermViewerResult =
   | { ok: true; windowId?: string; tabId?: string }
@@ -56,7 +60,36 @@ export interface ItermViewerOptions {
 }
 
 export function redactLaunchUrl(text: string): string {
-  return text.replace(LAUNCH_TOKEN_RE, "/launch/lnch_<redacted>");
+  return redactReviewUrlSecrets(text);
+}
+
+/**
+ * Best-effort cleanup of stale ephemeral `hq2-open-*.json` / `hq2-open-*.tmp` Dynamic Profile
+ * files older than `maxAgeMs` (e.g. left behind after a prior SIGKILL). Never throws.
+ */
+export function sweepStaleDynamicProfiles(
+  dynamicProfilesDir: string,
+  maxAgeMs = STALE_DYNAMIC_PROFILE_MAX_AGE_MS,
+): void {
+  try {
+    if (!existsSync(dynamicProfilesDir)) return;
+    const now = Date.now();
+    const threshold = Math.max(0, maxAgeMs);
+    for (const entry of readdirSync(dynamicProfilesDir)) {
+      if (!STALE_PROFILE_FILE_RE.test(entry)) continue;
+      const fullPath = join(dynamicProfilesDir, entry);
+      try {
+        const st = lstatSync(fullPath);
+        if (st.isFile() && now - st.mtimeMs > threshold) {
+          unlinkSync(fullPath);
+        }
+      } catch {
+        // ignore individual lstat/unlink races
+      }
+    }
+  } catch {
+    // best-effort sweep: ignore directory errors
+  }
 }
 
 export function getDefaultDynamicProfilesDir(homeDir = homedir()): string {
@@ -258,6 +291,7 @@ export class ItermViewer {
 
     try {
       mkdirSync(dynamicProfilesDir, { recursive: true, mode: 0o700 });
+      sweepStaleDynamicProfiles(dynamicProfilesDir);
       const payload = JSON.stringify(
         {
           Profiles: [

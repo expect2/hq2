@@ -15,7 +15,6 @@ import {
   type PageBackupBundle,
 } from "../pages/index.js";
 import {
-  parseViewerSurface,
   readOperatorViewerSurface,
   type ViewerSurface,
 } from "../daemon/viewer-pref.js";
@@ -25,9 +24,19 @@ import { ItermViewer } from "../tui/viewer/iterm-viewer.js";
 import {
   createReviewUrlOpener,
   openUrlInDefaultBrowser,
-  type MacViewer,
 } from "../tui/viewer/mac-viewer.js";
 import { assertNotBlockedInAgentSession } from "./operator.js";
+
+const LOOPBACK_URL_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return LOOPBACK_URL_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
 
 const OPERATOR_ONLY_PAGE_SUBCOMMANDS = new Set([
   "serve",
@@ -51,7 +60,6 @@ export interface PageCliDeps {
   platform?: NodeJS.Platform;
   openInBrowser?: (url: string) => boolean;
   readSurface?: () => ViewerSurface;
-  viewer?: Pick<MacViewer, "open">;
   itermViewer?: Pick<ItermViewer, "open">;
   client?: {
     call: <T>(method: string, params?: Record<string, unknown>) => Promise<T>;
@@ -112,7 +120,7 @@ function printPageHelp(out: (line: string) => void): void {
       "  hq2 page run [--thread <threadId>] --json-stdin",
       "  hq2 page list [--workspace <id>]",
       "  hq2 page url <pageId|threadId> [--plain] [--json] [--workspace <id>]",
-      "  hq2 page open <pageId|threadId> [--surface viewer|browser|iterm] [--plain] [--workspace <id>]",
+      "  hq2 page open <pageId|threadId> [--surface browser|iterm] [--plain] [--workspace <id>]",
       "  hq2 page share <pageId> --agent <actorId> --handle <h> --harness <harness> [--isolated-session <id>]",
       "  hq2 page share <pageId> --remove <actorId>",
       "  hq2 page invite <pageId> --user <userId> --handle <handle> [--role editor|viewer] [--ttl-ms <ms>]",
@@ -478,19 +486,30 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
         throw new Error(
           sub === "url"
             ? "Usage: hq2 page url <pageId|threadId> [--plain] [--json]"
-            : "Usage: hq2 page open <pageId|threadId> [--surface viewer|browser|iterm]",
+            : "Usage: hq2 page open <pageId|threadId> [--surface browser|iterm]",
         );
       }
 
-      let surfaceOverride: ViewerSurface | undefined;
+      if (remoteUrl && !isLoopbackUrl(remoteUrl)) {
+        throw new Error(
+          `Stable local launch links require a loopback Page Authority URL (got "${remoteUrl}"). Use a single-use browser redeem link for remote Page authorities.`,
+        );
+      }
+
+      let surfaceOverride: "browser" | "iterm" | undefined;
       if (sub === "open" && flags.has("surface")) {
-        const rawSurface = flags.get("surface");
-        surfaceOverride = parseViewerSurface(rawSurface);
-        if (!surfaceOverride) {
+        const rawSurface = flags.get("surface")?.trim().toLowerCase() ?? "";
+        if (rawSurface === "viewer") {
           throw new Error(
-            `Invalid --surface "${rawSurface ?? ""}". Expected one of: viewer, browser, iterm.`,
+            "The docked macOS viewer only runs inside the live hq2 TUI (it closes when the CLI exits). Use --surface iterm or --surface browser, or open the Page from inside hq2.",
           );
         }
+        if (rawSurface !== "browser" && rawSurface !== "iterm") {
+          throw new Error(
+            `Invalid --surface "${flags.get("surface") ?? ""}". Expected one of: browser, iterm.`,
+          );
+        }
+        surfaceOverride = rawSurface;
       }
 
       type MintLaunchResult = { url: string; pageId: string; title?: string };
@@ -551,24 +570,28 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
 
       if (sub === "open") {
         const platform = deps?.platform ?? process.platform;
-        const readSurface =
-          surfaceOverride !== undefined
-            ? () => surfaceOverride!
-            : (deps?.readSurface ??
-              (() => readOperatorViewerSurface({ hq2Home: env.HQ2_HOME, env, platform }).surface));
+        const errOut = deps?.stderr ?? ((line: string) => console.error(line));
+        let effectiveSurface: "browser" | "iterm";
+        if (surfaceOverride !== undefined) {
+          effectiveSurface = surfaceOverride;
+        } else {
+          const savedSurface = deps?.readSurface
+            ? deps.readSurface()
+            : readOperatorViewerSurface({ hq2Home: env.HQ2_HOME, env, platform }).surface;
+          if (savedSurface === "viewer") {
+            errOut(
+              "Docked viewer is only available inside the hq2 TUI; opening in default browser instead.",
+            );
+            effectiveSurface = "browser";
+          } else {
+            effectiveSurface = savedSurface;
+          }
+        }
+
         const rawItermViewer =
           deps?.itermViewer ?? (platform === "darwin" ? new ItermViewer({ env, platform }) : undefined);
 
         let pendingAsync: Promise<unknown> | null = null;
-        const trackedViewer = deps?.viewer
-          ? {
-              open: (u: string) => {
-                const p = deps.viewer!.open(u);
-                pendingAsync = p;
-                return p;
-              },
-            }
-          : undefined;
         const trackedItermViewer = rawItermViewer
           ? {
               open: (u: string) => {
@@ -578,11 +601,9 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
               },
             }
           : undefined;
-        const errOut = deps?.stderr ?? ((line: string) => console.error(line));
         const opener = createReviewUrlOpener({
           openInBrowser: deps?.openInBrowser ?? openUrlInDefaultBrowser,
-          readSurface,
-          viewer: trackedViewer,
+          readSurface: () => effectiveSurface,
           itermViewer: trackedItermViewer,
           platform,
           notify: (msg) => errOut(msg),

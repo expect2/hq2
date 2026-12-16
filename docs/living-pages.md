@@ -55,7 +55,7 @@ Opening a page from the TUI (or `hq2 page open`) mints a stable loopback-only lo
 - **Browser fallback:** Automatically opens in your default browser on Linux/WSL2, for non-local URLs, if `hq2-viewer` or iTerm2 cannot open the URL, or when `surface` is set to `browser`.
 - **CLI launch & clickable terminal links:**
   - `hq2 page url <pageId|threadId> [--plain] [--json]` — prints the stable local launch link as an OSC 8 clickable hyperlink on TTYs (or plain URL when piped / `--plain`).
-  - `hq2 page open <pageId|threadId> [--surface viewer|browser|iterm]` — opens the page using your configured viewer surface (or `--surface` override) and prints the clickable link.
+  - `hq2 page open <pageId|threadId> [--surface browser|iterm]` — opens the page in an iTerm2 Web Browser tab or your default browser (if your saved `viewer-surface` is `viewer`, falls back to the default browser since the docked viewer runs inside the live TUI) and prints the clickable link.
 - **Unsaved-work protection (`window.__hq2Dirty`):** The Living Page app exposes `window.__hq2Dirty()`, which returns `true` whenever local Yjs edits are still unacknowledged, any rail composer (Ask, Comment, Comment reply, or Milestone name) has unsaved text, or the session is in a `quarantined` conflict state. `native/macos/hq2-viewer/main.swift` consults `window.__hq2Dirty()` before navigating or hiding so unconfirmed edits are not silently lost.
 
 ---
