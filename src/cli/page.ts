@@ -27,6 +27,7 @@ import {
   openUrlInDefaultBrowser,
   type MacViewer,
 } from "../tui/viewer/mac-viewer.js";
+import { assertNotBlockedInAgentSession } from "./operator.js";
 
 const OPERATOR_ONLY_PAGE_SUBCOMMANDS = new Set([
   "serve",
@@ -208,6 +209,11 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
   // Enforce ephemeral work helper exclusion across CLI transport
   if (env.HQ2_SESSION_KIND === "work") {
     throw new Error("Ephemeral work sessions are not permitted to access Living Pages.");
+  }
+
+  // Enforce operator-only session guard on `hq2 page url` / `hq2 page open` (including hq2 Assistant)
+  if (sub === "url" || sub === "open") {
+    assertNotBlockedInAgentSession(`page ${sub}`, env);
   }
 
   // Block operator-only subcommands inside ANY managed agent session (even when --data-dir is passed!)
@@ -591,7 +597,8 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
 
       const isStdoutTty = deps?.stdoutIsTTY ?? Boolean(process.stdout.isTTY);
       const osc8Enabled = !flags.has("plain") && supportsOsc8Hyperlinks(env, isStdoutTty);
-      out(formatOsc8Link(minted.url, minted.url, { enabled: osc8Enabled }));
+      const visibleLabel = osc8Enabled ? (minted.title?.trim() || minted.url) : minted.url;
+      out(formatOsc8Link(minted.url, visibleLabel, { enabled: osc8Enabled }));
       return;
     }
 

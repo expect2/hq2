@@ -9,16 +9,27 @@
  */
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { getHq2Home } from "../../shared/paths.js";
 import { isLocalViewerUrl } from "./mac-viewer.js";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_FRAME_BYTES = 16 * 1024 * 1024;
 const DEFAULT_OPEN_TIMEOUT_MS = 5_000;
-const DEFAULT_AUTH_TIMEOUT_MS = 3_000;
+const DEFAULT_AUTH_TIMEOUT_MS = 30_000;
+const ITERM_LIBRARY_VERSION = "hq2 1.0";
+const SAFE_ITERM_SESSION_ID_RE = /^[A-Za-z0-9:._-]+$/;
 
 export type ItermViewerResult =
   | { ok: true; windowId?: string; tabId?: string; sessionId?: string }
@@ -32,13 +43,15 @@ export interface ItermAuthCredentials {
 export interface ItermViewerOptions {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
+  hq2Home?: string;
   socketPath?: string;
+  authCachePath?: string;
   cookie?: string;
   key?: string;
   profileName?: string;
   timeoutMs?: number;
   authTimeoutMs?: number;
-  requestAuth?: (timeoutMs: number) => Promise<ItermAuthCredentials>;
+  requestAuth?: (timeoutMs: number, sessionId?: string) => Promise<ItermAuthCredentials>;
   log?: (message: string) => void;
 }
 
@@ -55,6 +68,21 @@ function sanitizeHeaderValue(value: string): string {
   return value.replace(/[\r\n\x00-\x1f\x7f]/g, "").trim();
 }
 
+export function sanitizeItermSessionId(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || !SAFE_ITERM_SESSION_ID_RE.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+export function buildOsascriptAuthScript(sessionId?: string): string {
+  const safeSessionId = sanitizeItermSessionId(sessionId);
+  if (safeSessionId) {
+    return `tell application "iTerm2" to request cookie and key for app named "hq2" reusable true session id "${safeSessionId}"`;
+  }
+  return 'tell application "iTerm2" to request cookie and key for app named "hq2" reusable true';
+}
+
 export function parseOsascriptCookieAndKey(output: string): ItermAuthCredentials | null {
   const parts = output.trim().split(/\s+/).filter(Boolean);
   if (parts.length < 2) return null;
@@ -66,11 +94,13 @@ export function parseOsascriptCookieAndKey(output: string): ItermAuthCredentials
 
 export function requestItermAuthViaOsascript(
   timeoutMs = DEFAULT_AUTH_TIMEOUT_MS,
+  sessionId?: string,
 ): Promise<ItermAuthCredentials> {
+  const script = buildOsascriptAuthScript(sessionId);
   return new Promise((resolvePromise, reject) => {
     execFile(
       "osascript",
-      ["-e", 'tell application "iTerm2" to request cookie and key for app named "hq2"'],
+      ["-e", script],
       { timeout: timeoutMs, encoding: "utf8", maxBuffer: 64 * 1024 },
       (err, stdout, stderr) => {
         if (err) {
@@ -87,6 +117,67 @@ export function requestItermAuthViaOsascript(
       },
     );
   });
+}
+
+function readAuthCache(cachePath: string): ItermAuthCredentials | null {
+  if (!existsSync(cachePath)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(cachePath, "utf8")) as { cookie?: unknown; key?: unknown };
+    if (typeof raw?.cookie !== "string" || typeof raw?.key !== "string") return null;
+    const cookie = sanitizeHeaderValue(raw.cookie);
+    const key = sanitizeHeaderValue(raw.key);
+    if (!cookie || !key) return null;
+    return { cookie, key };
+  } catch {
+    return null;
+  }
+}
+
+function writeAuthCacheAtomic(cachePath: string, creds: ItermAuthCredentials): void {
+  const dir = dirname(cachePath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${cachePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  const payload = `${JSON.stringify({ cookie: creds.cookie, key: creds.key }, null, 2)}\n`;
+  try {
+    writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+    try {
+      chmodSync(tmpPath, 0o600);
+    } catch {
+      // ignore on platforms without chmod
+    }
+    renameSync(tmpPath, cachePath);
+  } catch {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function deleteAuthCache(cachePath: string): void {
+  try {
+    if (existsSync(cachePath)) unlinkSync(cachePath);
+  } catch {
+    // ignore
+  }
+}
+
+function redactSecrets(message: string, creds?: ItermAuthCredentials | null): string {
+  if (!creds) return message;
+  let out = message;
+  if (creds.cookie && creds.cookie.length >= 4) out = out.split(creds.cookie).join("[redacted]");
+  if (creds.key && creds.key.length >= 4) out = out.split(creds.key).join("[redacted]");
+  return out;
+}
+
+class ItermHandshakeError extends Error {
+  readonly statusCode?: number;
+  constructor(message: string, statusCode?: number) {
+    super(message);
+    this.name = "ItermHandshakeError";
+    this.statusCode = statusCode;
+  }
 }
 
 // ── Minimal Protobuf Wire Codec (iTerm2 api.proto subset) ─────────────────────────────────────────
@@ -480,7 +571,8 @@ class ItermUnixWsClient {
           "Origin: ws://localhost/",
           `x-iterm2-cookie: ${cookie}`,
           `x-iterm2-key: ${key}`,
-          "x-iterm2-library-version: hq2",
+          "x-iterm2-disable-auth-ui: true",
+          `x-iterm2-library-version: ${ITERM_LIBRARY_VERSION}`,
           "x-iterm2-advisory-name: hq2",
           "",
           "",
@@ -493,7 +585,7 @@ class ItermUnixWsClient {
         const headerEnd = handshakeBuf.indexOf("\r\n\r\n");
         if (headerEnd === -1) {
           if (handshakeBuf.length > 64 * 1024) {
-            finishErr(new Error("iTerm2 API handshake response too large"));
+            finishErr(new ItermHandshakeError("iTerm2 API handshake response too large"));
           }
           return;
         }
@@ -501,8 +593,15 @@ class ItermUnixWsClient {
         const leftover = handshakeBuf.subarray(headerEnd + 4);
         const lines = rawHeader.split("\r\n");
         const statusLine = lines[0] ?? "";
-        if (!/^HTTP\/1\.1 101\b/i.test(statusLine)) {
-          finishErr(new Error(`iTerm2 API rejected WebSocket upgrade (${statusLine.trim() || "invalid response"})`));
+        const statusMatch = /^HTTP\/1\.\d\s+(\d{3})\b/i.exec(statusLine);
+        const statusCode = statusMatch ? Number.parseInt(statusMatch[1]!, 10) : undefined;
+        if (statusCode !== 101) {
+          finishErr(
+            new ItermHandshakeError(
+              `iTerm2 API rejected WebSocket upgrade (${statusLine.trim() || "invalid response"})`,
+              statusCode,
+            ),
+          );
           return;
         }
         const headers = new Map<string, string>();
@@ -721,8 +820,10 @@ export class ItermViewer {
 
     const env = this.opts.env ?? process.env;
     const timeoutMs = Math.max(50, this.opts.timeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS);
-    const authTimeoutMs = Math.max(50, this.opts.authTimeoutMs ?? Math.min(timeoutMs, DEFAULT_AUTH_TIMEOUT_MS));
+    const authTimeoutMs = Math.max(50, this.opts.authTimeoutMs ?? DEFAULT_AUTH_TIMEOUT_MS);
     const socketPath = this.opts.socketPath ?? getDefaultItermSocketPath(env);
+    const authCachePath = this.resolveAuthCachePath(env);
+    const safeSessionId = sanitizeItermSessionId(env.ITERM_SESSION_ID);
 
     if (!existsSync(socketPath)) {
       return {
@@ -731,28 +832,52 @@ export class ItermViewer {
       };
     }
 
-    const deadline = Date.now() + timeoutMs;
-    const remainingMs = () => Math.max(1, deadline - Date.now());
-
-    let creds: ItermAuthCredentials;
+    let resolvedAuth: { creds: ItermAuthCredentials; source: "opts" | "env" | "cache" | "requested" };
     try {
-      creds = await this.resolveCredentials(env, Math.min(authTimeoutMs, remainingMs()));
+      resolvedAuth = await this.resolveCredentials(env, authCachePath, authTimeoutMs, safeSessionId);
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
 
-    if (Date.now() >= deadline) {
-      return { ok: false, error: `iTerm2 open timed out after ${timeoutMs}ms` };
-    }
-
+    let creds = resolvedAuth.creds;
     let client: ItermUnixWsClient | null = null;
     try {
-      client = await ItermUnixWsClient.connect({
-        socketPath,
-        cookie: creds.cookie,
-        key: creds.key,
-        timeoutMs: remainingMs(),
-      });
+      let deadline = Date.now() + timeoutMs;
+      const remainingMs = () => Math.max(1, deadline - Date.now());
+
+      try {
+        client = await ItermUnixWsClient.connect({
+          socketPath,
+          cookie: creds.cookie,
+          key: creds.key,
+          timeoutMs: remainingMs(),
+        });
+      } catch (connectErr) {
+        if (
+          connectErr instanceof ItermHandshakeError &&
+          connectErr.statusCode === 401 &&
+          resolvedAuth.source === "cache"
+        ) {
+          // Cached cookie expired or was revoked — delete stale cache, request one fresh reusable cookie, and retry once.
+          deleteAuthCache(authCachePath);
+          const fresh = await this.requestFreshCredentials(authTimeoutMs, safeSessionId);
+          creds = fresh;
+          writeAuthCacheAtomic(authCachePath, fresh);
+          deadline = Date.now() + timeoutMs;
+          client = await ItermUnixWsClient.connect({
+            socketPath,
+            cookie: fresh.cookie,
+            key: fresh.key,
+            timeoutMs: remainingMs(),
+          });
+        } else {
+          throw connectErr;
+        }
+      }
+
+      if (resolvedAuth.source === "requested") {
+        writeAuthCacheAtomic(authCachePath, creds);
+      }
 
       const targetWindowId = await this.resolveTargetWindowId(client, env, remainingMs);
 
@@ -774,7 +899,7 @@ export class ItermViewer {
       );
 
       if (createResp.error) {
-        return { ok: false, error: `iTerm2 API error: ${createResp.error}` };
+        return { ok: false, error: redactSecrets(`iTerm2 API error: ${createResp.error}`, creds) };
       }
 
       // If the targeted window closed concurrently (INVALID_WINDOW_ID = 2), retry once without window_id
@@ -790,7 +915,7 @@ export class ItermViewer {
           remainingMs(),
         );
         if (createResp.error) {
-          return { ok: false, error: `iTerm2 API error: ${createResp.error}` };
+          return { ok: false, error: redactSecrets(`iTerm2 API error: ${createResp.error}`, creds) };
         }
       }
 
@@ -809,7 +934,7 @@ export class ItermViewer {
         ...(tabResp.sessionId ? { sessionId: tabResp.sessionId } : {}),
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err), creds);
       this.opts.log?.(`iTerm2 viewer open failed: ${msg}`);
       return { ok: false, error: msg };
     } finally {
@@ -817,20 +942,40 @@ export class ItermViewer {
     }
   }
 
+  private resolveAuthCachePath(env: NodeJS.ProcessEnv): string {
+    if (this.opts.authCachePath) return this.opts.authCachePath;
+    const baseHome = this.opts.hq2Home ?? env.HQ2_HOME?.trim() ?? getHq2Home();
+    return join(baseHome, "iterm2-auth.json");
+  }
+
+  private async requestFreshCredentials(
+    timeoutMs: number,
+    sessionId?: string,
+  ): Promise<ItermAuthCredentials> {
+    const requester = this.opts.requestAuth ?? requestItermAuthViaOsascript;
+    return requester(timeoutMs, sessionId);
+  }
+
   private async resolveCredentials(
     env: NodeJS.ProcessEnv,
+    authCachePath: string,
     timeoutMs: number,
-  ): Promise<ItermAuthCredentials> {
+    sessionId?: string,
+  ): Promise<{ creds: ItermAuthCredentials; source: "opts" | "env" | "cache" | "requested" }> {
     if (this.opts.cookie && this.opts.key) {
-      return { cookie: this.opts.cookie, key: this.opts.key };
+      return { creds: { cookie: this.opts.cookie, key: this.opts.key }, source: "opts" };
     }
     const envCookie = env.ITERM2_COOKIE?.trim();
     const envKey = env.ITERM2_KEY?.trim();
     if (envCookie && envKey) {
-      return { cookie: envCookie, key: envKey };
+      return { creds: { cookie: envCookie, key: envKey }, source: "env" };
     }
-    const requester = this.opts.requestAuth ?? requestItermAuthViaOsascript;
-    return requester(timeoutMs);
+    const cached = readAuthCache(authCachePath);
+    if (cached) {
+      return { creds: cached, source: "cache" };
+    }
+    const fresh = await this.requestFreshCredentials(timeoutMs, sessionId);
+    return { creds: fresh, source: "requested" };
   }
 
   private async resolveTargetWindowId(

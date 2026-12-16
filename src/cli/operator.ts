@@ -14,14 +14,19 @@ const ALWAYS_BLOCKED_IN_ANY_SESSION = new Set([
   "config slack-channels",
   "config plugin-approvals",
   "internal install-boot",
+  "page url",
+  "page open",
   "prompt edit",
   "prompt reset",
 ]);
 
-export function assertNotBlockedInAgentSession(commandLabel: string): void {
+export function assertNotBlockedInAgentSession(
+  commandLabel: string,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
   const agentSessionId =
-    process.env.HQ2_SESSION_ID?.trim() || process.env.HQ2_BOARD_PROFILE?.trim();
-  const sessionKind = process.env.HQ2_SESSION_KIND?.trim().toLowerCase();
+    env.HQ2_SESSION_ID?.trim() || env.HQ2_BOARD_PROFILE?.trim();
+  const sessionKind = env.HQ2_SESSION_KIND?.trim().toLowerCase();
   const isAssistant = sessionKind === "assistant";
   const isWork = sessionKind === "work";
   if (!agentSessionId && !isAssistant && !isWork) return;

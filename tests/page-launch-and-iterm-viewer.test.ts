@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,10 +23,12 @@ import {
 } from "../src/pages/index.js";
 import { formatOsc8Link, supportsOsc8Hyperlinks } from "../src/shared/osc8.js";
 import {
+  buildOsascriptAuthScript,
   decodeVarint,
   encodeVarint,
   ItermViewer,
   parseOsascriptCookieAndKey,
+  sanitizeItermSessionId,
 } from "../src/tui/viewer/iterm-viewer.js";
 import { createReviewUrlOpener } from "../src/tui/viewer/mac-viewer.js";
 
@@ -196,6 +198,9 @@ async function startMockItermServer(
     send: (buf: Buffer) => void,
     reqHeaders: IncomingMessage["headers"],
   ) => void,
+  opts?: {
+    authorizeUpgrade?: (req: IncomingMessage) => boolean | number;
+  },
 ): Promise<{
   socketPath: string;
   handshakes: Array<IncomingMessage["headers"]>;
@@ -208,12 +213,27 @@ async function startMockItermServer(
 
   const httpServer = createHttpServer();
   const wss = new WebSocketServer({
-    server: httpServer,
+    noServer: true,
     handleProtocols: (protocols) => (protocols.has("api.iterm2.com") ? "api.iterm2.com" : false),
   });
 
-  wss.on("connection", (ws, req) => {
+  httpServer.on("upgrade", (req, socket, head) => {
     handshakes.push(req.headers);
+    if (opts?.authorizeUpgrade) {
+      const verdict = opts.authorizeUpgrade(req);
+      if (verdict !== true) {
+        const code = typeof verdict === "number" ? verdict : 401;
+        socket.write(`HTTP/1.1 ${code} Unauthorized\r\nContent-Length: 0\r\n\r\n`);
+        socket.destroy();
+        return;
+      }
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit("connection", ws, req);
+    });
+  });
+
+  wss.on("connection", (ws, req) => {
     ws.on("message", (raw) => {
       const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
       const parsed = parseMockClientMessage(buf);
@@ -628,13 +648,28 @@ describe("iterm viewer-surface preference and opener routing", () => {
 // ── (d) ItermViewer wire protocol against a real local Unix-socket WebSocket mock server ─────────
 
 describe("ItermViewer wire protocol over Unix-socket WebSocket", () => {
-  it("parses AppleScript cookie/key output safely", () => {
+  it("parses AppleScript cookie/key output safely and builds sanitized reusable AppleScript auth requests", () => {
     expect(parseOsascriptCookieAndKey("cookie-abc key-xyz\n")).toEqual({
       cookie: "cookie-abc",
       key: "key-xyz",
     });
     expect(parseOsascriptCookieAndKey("only-one")).toBeNull();
     expect(parseOsascriptCookieAndKey("")).toBeNull();
+
+    expect(sanitizeItermSessionId("w0t0p0:1234-ABCD")).toBe("w0t0p0:1234-ABCD");
+    expect(sanitizeItermSessionId('bad"quote')).toBeUndefined();
+    expect(sanitizeItermSessionId("bad\nnewline")).toBeUndefined();
+    expect(sanitizeItermSessionId("bad\x1bctrl")).toBeUndefined();
+
+    expect(buildOsascriptAuthScript("w0t0p0:1234-ABCD")).toBe(
+      'tell application "iTerm2" to request cookie and key for app named "hq2" reusable true session id "w0t0p0:1234-ABCD"',
+    );
+    expect(buildOsascriptAuthScript(undefined)).toBe(
+      'tell application "iTerm2" to request cookie and key for app named "hq2" reusable true',
+    );
+    expect(buildOsascriptAuthScript('w0t0p0:"inject')).toBe(
+      'tell application "iTerm2" to request cookie and key for app named "hq2" reusable true',
+    );
   });
 
   it("verifies handshake headers, targets window via ITERM_SESSION_ID, and sends Browser CreateTabRequest", async () => {
@@ -659,9 +694,11 @@ describe("ItermViewer wire protocol over Unix-socket WebSocket", () => {
       }
     });
 
+    const authCachePath = join(makeTempDir("hq2-iterm-cache-"), "iterm2-auth.json");
     const viewer = new ItermViewer({
       platform: "darwin",
       socketPath: mock.socketPath,
+      authCachePath,
       env: {
         ITERM2_COOKIE: "test-cookie-1",
         ITERM2_KEY: "test-key-1",
@@ -678,14 +715,15 @@ describe("ItermViewer wire protocol over Unix-socket WebSocket", () => {
       sessionId: "sess-browser-99",
     });
 
-    // Verify exact RFC 6455 handshake headers required by iTerm2 API
+    // Verify exact RFC 6455 handshake headers required by real iTerm2 3.7.7 API
     expect(mock.handshakes).toHaveLength(1);
     const hdrs = mock.handshakes[0]!;
     expect(hdrs["sec-websocket-protocol"]).toBe("api.iterm2.com");
     expect(hdrs["origin"]).toBe("ws://localhost/");
     expect(hdrs["x-iterm2-cookie"]).toBe("test-cookie-1");
     expect(hdrs["x-iterm2-key"]).toBe("test-key-1");
-    expect(hdrs["x-iterm2-library-version"]).toBe("hq2");
+    expect(hdrs["x-iterm2-disable-auth-ui"]).toBe("true");
+    expect(hdrs["x-iterm2-library-version"]).toBe("hq2 1.0");
     expect(hdrs["x-iterm2-advisory-name"]).toBe("hq2");
 
     // Verify Protobuf message sequence: ListSessionsRequest -> CreateTabRequest
@@ -699,8 +737,129 @@ describe("ItermViewer wire protocol over Unix-socket WebSocket", () => {
     ]);
   });
 
+  it("persists reusable cookie at 0o600, reuses it across instances, refreshes once on HTTP 401, and never leaks secrets in errors", async () => {
+    const targetUrl = "http://127.0.0.1:4555/p/page_cache/launch/lnch_0123456789abcdef0123456789abcdef";
+    const cacheDir = makeTempDir("hq2-iterm-authcache-");
+    const authCachePath = join(cacheDir, "nested", "iterm2-auth.json");
+
+    let validCookie = "reusable-cookie-v1";
+    let validKey = "reusable-key-v1";
+
+    const mock = await startMockItermServer(
+      (msg, send) => {
+        if (msg.kind === "list_sessions") {
+          send(encodeMockListSessionsResponse(msg.id, [{ windowId: "win-1", sessionIds: ["SESSION-1"] }]));
+        } else if (msg.kind === "focus") {
+          send(encodeMockFocusResponse(msg.id, [{ windowStatus: 0, windowId: "win-1" }]));
+        } else if (msg.kind === "create_tab") {
+          send(
+            encodeMockCreateTabResponse(msg.id, {
+              status: 0,
+              windowId: "win-1",
+              tabId: "tab-cache",
+              sessionId: "sess-cache",
+            }),
+          );
+        }
+      },
+      {
+        authorizeUpgrade: (req) => {
+          return (
+            req.headers["x-iterm2-cookie"] === validCookie &&
+            req.headers["x-iterm2-key"] === validKey
+          );
+        },
+      },
+    );
+
+    // (a) First instance requests reusable cookie and persists it with 0o600 permissions inside 0o700 dir
+    const requestAuth1 = vi.fn(async () => ({ cookie: validCookie, key: validKey }));
+    const viewer1 = new ItermViewer({
+      platform: "darwin",
+      socketPath: mock.socketPath,
+      authCachePath,
+      env: { ITERM_SESSION_ID: "w0t0p0:SESSION-1" },
+      requestAuth: requestAuth1,
+      timeoutMs: 3000,
+    });
+    const res1 = await viewer1.open(targetUrl);
+    expect(res1).toEqual({ ok: true, windowId: "win-1", tabId: "tab-cache", sessionId: "sess-cache" });
+    expect(requestAuth1).toHaveBeenCalledTimes(1);
+    expect(requestAuth1).toHaveBeenCalledWith(30_000, "w0t0p0:SESSION-1");
+    expect(statSync(join(cacheDir, "nested")).mode & 0o777).toBe(0o700);
+    expect(statSync(authCachePath).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(authCachePath, "utf8"))).toEqual({
+      cookie: "reusable-cookie-v1",
+      key: "reusable-key-v1",
+    });
+
+    // (b) Second ItermViewer instance (simulating close & reopen) reuses cached cookie with ZERO requestAuth calls
+    const requestAuth2 = vi.fn(async () => ({ cookie: "should-not-be-called", key: "nope" }));
+    const viewer2 = new ItermViewer({
+      platform: "darwin",
+      socketPath: mock.socketPath,
+      authCachePath,
+      env: {},
+      requestAuth: requestAuth2,
+      timeoutMs: 3000,
+    });
+    const res2 = await viewer2.open(targetUrl);
+    expect(res2).toEqual({ ok: true, windowId: "win-1", tabId: "tab-cache", sessionId: "sess-cache" });
+    expect(requestAuth2).not.toHaveBeenCalled();
+
+    // (c) Simulate iTerm2 revoking/expiring v1 cookie -> HTTP 401 invalidates stale cache, refreshes once, persists new 0o600 cookie, and succeeds
+    validCookie = "reusable-cookie-v2";
+    validKey = "reusable-key-v2";
+    const requestAuth3 = vi.fn(async () => ({ cookie: validCookie, key: validKey }));
+    const viewer3 = new ItermViewer({
+      platform: "darwin",
+      socketPath: mock.socketPath,
+      authCachePath,
+      env: {},
+      requestAuth: requestAuth3,
+      timeoutMs: 3000,
+    });
+    const res3 = await viewer3.open(targetUrl);
+    expect(res3).toEqual({ ok: true, windowId: "win-1", tabId: "tab-cache", sessionId: "sess-cache" });
+    expect(requestAuth3).toHaveBeenCalledTimes(1);
+    expect(statSync(authCachePath).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(authCachePath, "utf8"))).toEqual({
+      cookie: "reusable-cookie-v2",
+      key: "reusable-key-v2",
+    });
+
+    // (d) Cookie and key NEVER appear in error strings even if the server echoes them in an error
+    const secretCookie = "super-secret-cookie-999";
+    const secretKey = "super-secret-key-888";
+    const leakMock = await startMockItermServer((msg, send) => {
+      if (msg.kind === "focus") send(encodeMockFocusResponse(msg.id, []));
+      else if (msg.kind === "create_tab") {
+        send(encodeMockErrorResponse(msg.id, `auth failed for ${secretCookie} / ${secretKey}`));
+      }
+    });
+    const logs: string[] = [];
+    const leakRes = await new ItermViewer({
+      platform: "darwin",
+      socketPath: leakMock.socketPath,
+      authCachePath: join(cacheDir, "unused.json"),
+      cookie: secretCookie,
+      key: secretKey,
+      env: {},
+      log: (m) => logs.push(m),
+    }).open(targetUrl);
+    expect(leakRes.ok).toBe(false);
+    if (!leakRes.ok) {
+      expect(leakRes.error).not.toContain(secretCookie);
+      expect(leakRes.error).not.toContain(secretKey);
+      expect(leakRes.error).toContain("[redacted]");
+    }
+    expect(logs.join("\n")).not.toContain(secretCookie);
+    expect(logs.join("\n")).not.toContain(secretKey);
+  });
+
   it("falls back to FocusRequest window targeting when ITERM_SESSION_ID is absent and handles error status + retry on INVALID_WINDOW_ID", async () => {
     const targetUrl = "http://localhost:4555/p/page_7/launch/lnch_aaa";
+    const cacheDir = makeTempDir("hq2-iterm-focus-");
     let createCalls = 0;
     const mock = await startMockItermServer((msg, send) => {
       if (msg.kind === "focus") {
@@ -731,6 +890,7 @@ describe("ItermViewer wire protocol over Unix-socket WebSocket", () => {
     const viewer = new ItermViewer({
       platform: "darwin",
       socketPath: mock.socketPath,
+      authCachePath: join(cacheDir, "auth.json"),
       env: {},
       requestAuth: async () => ({ cookie: "osa-cookie", key: "osa-key" }),
       timeoutMs: 3000,
@@ -757,6 +917,7 @@ describe("ItermViewer wire protocol over Unix-socket WebSocket", () => {
     const errViewer = new ItermViewer({
       platform: "darwin",
       socketPath: errMock.socketPath,
+      authCachePath: join(cacheDir, "auth2.json"),
       cookie: "c",
       key: "k",
       env: {},
@@ -772,6 +933,7 @@ describe("ItermViewer wire protocol over Unix-socket WebSocket", () => {
     const apiErrRes = await new ItermViewer({
       platform: "darwin",
       socketPath: apiErrMock.socketPath,
+      authCachePath: join(cacheDir, "auth3.json"),
       cookie: "c",
       key: "k",
       env: {},
@@ -780,6 +942,7 @@ describe("ItermViewer wire protocol over Unix-socket WebSocket", () => {
   });
 
   it("handles server timeouts, non-local URLs, and missing socket cleanly without hanging", async () => {
+    const cacheDir = makeTempDir("hq2-iterm-timeout-");
     // Silent mock server that never responds to any RPC
     const silentMock = await startMockItermServer(() => {
       // intentionally never reply
@@ -788,6 +951,7 @@ describe("ItermViewer wire protocol over Unix-socket WebSocket", () => {
     const timedOut = await new ItermViewer({
       platform: "darwin",
       socketPath: silentMock.socketPath,
+      authCachePath: join(cacheDir, "auth.json"),
       cookie: "c",
       key: "k",
       env: {},
@@ -802,6 +966,7 @@ describe("ItermViewer wire protocol over Unix-socket WebSocket", () => {
     const nonLocal = await new ItermViewer({
       platform: "darwin",
       socketPath: silentMock.socketPath,
+      authCachePath: join(cacheDir, "auth2.json"),
       requestAuth: authSpy,
     }).open("https://example.com/phish");
     expect(nonLocal.ok).toBe(false);
@@ -811,6 +976,7 @@ describe("ItermViewer wire protocol over Unix-socket WebSocket", () => {
     const missing = await new ItermViewer({
       platform: "darwin",
       socketPath: join(makeTempDir("hq2-missing-"), "does-not-exist.sock"),
+      authCachePath: join(cacheDir, "auth3.json"),
       requestAuth: authSpy,
     }).open("http://127.0.0.1:4317/p/page_1/launch/lnch_missing");
     expect(missing.ok).toBe(false);
@@ -858,7 +1024,7 @@ describe("CLI hq2 page url and hq2 page open", () => {
       HQ2_PAGE_TOKEN: adaToken,
     };
 
-    // 1. `hq2 page url <pageId>` on TTY prints OSC 8 clickable link
+    // 1. `hq2 page url <pageId>` on TTY prints OSC 8 clickable link with Page title as visible label (hiding lnch_ token)
     const ttyLines: string[] = [];
     await runPageCli(["url", privPage.pageId], {
       env: remoteEnv,
@@ -867,7 +1033,7 @@ describe("CLI hq2 page url and hq2 page open", () => {
     });
     expect(ttyLines).toHaveLength(1);
     const expectedPrivUrl = server.mintLocalLaunchUrl(ADA, privPage.pageId)!;
-    expect(ttyLines[0]).toBe(`\x1b]8;;${expectedPrivUrl}\x07${expectedPrivUrl}\x1b]8;;\x07`);
+    expect(ttyLines[0]).toBe(`\x1b]8;;${expectedPrivUrl}\x07CLI Launch Page\x1b]8;;\x07`);
 
     // 2. `hq2 page url <pageId> --plain` and piped (stdoutIsTTY=false) print plain URL
     const plainLines: string[] = [];
@@ -903,7 +1069,7 @@ describe("CLI hq2 page url and hq2 page open", () => {
     expect(parsedJson.pageId).toBe(threadPage.pageId);
     expect(parsedJson.url).toMatch(new RegExp(`/p/${threadPage.pageId}/launch/lnch_[0-9a-f]{32}$`));
 
-    // 4. `hq2 page open <threadId> --surface iterm` routes to itermViewer and prints OSC 8 link
+    // 4. `hq2 page open <threadId> --surface iterm` routes to itermViewer and prints OSC 8 link with Page title label
     const itermOpened: string[] = [];
     const browserOpened: string[] = [];
     const openLines: string[] = [];
@@ -925,7 +1091,7 @@ describe("CLI hq2 page url and hq2 page open", () => {
     });
     expect(itermOpened).toEqual([parsedJson.url]);
     expect(browserOpened).toEqual([]);
-    expect(openLines[0]).toBe(`\x1b]8;;${parsedJson.url}\x07${parsedJson.url}\x1b]8;;\x07`);
+    expect(openLines[0]).toBe(`\x1b]8;;${parsedJson.url}\x07Thread Launch Spec\x1b]8;;\x07`);
 
     // 5. `hq2 page open <pageId> --surface browser` routes directly to browser
     await runPageCli(["open", privPage.pageId, "--surface", "browser", "--plain"], {
@@ -951,18 +1117,36 @@ describe("CLI hq2 page url and hq2 page open", () => {
       }),
     ).rejects.toThrow(/Invalid --surface/);
 
-    // 7. Blocked inside managed agent sessions
+    // 7. Blocked via assertNotBlockedInAgentSession in agent, assistant, and board-profile sessions
     await expect(
       runPageCli(["url", privPage.pageId], {
         env: { ...remoteEnv, HQ2_SESSION_ID: "sess-agent-1" },
         stdout: () => {},
       }),
-    ).rejects.toThrow(/reserved for the human operator/);
+    ).rejects.toThrow(/Refused to run `hq2 page url` from inside an agent session/);
     await expect(
       runPageCli(["open", privPage.pageId], {
         env: { ...remoteEnv, HQ2_SESSION_ID: "sess-agent-1" },
         stdout: () => {},
       }),
-    ).rejects.toThrow(/reserved for the human operator/);
+    ).rejects.toThrow(/Refused to run `hq2 page open` from inside an agent session/);
+    await expect(
+      runPageCli(["url", privPage.pageId], {
+        env: { ...remoteEnv, HQ2_SESSION_KIND: "assistant" },
+        stdout: () => {},
+      }),
+    ).rejects.toThrow(/Refused to run `hq2 page url` from inside the hq2 Assistant session/);
+    await expect(
+      runPageCli(["open", privPage.pageId], {
+        env: { ...remoteEnv, HQ2_SESSION_KIND: "assistant" },
+        stdout: () => {},
+      }),
+    ).rejects.toThrow(/Refused to run `hq2 page open` from inside the hq2 Assistant session/);
+    await expect(
+      runPageCli(["url", privPage.pageId], {
+        env: { ...remoteEnv, HQ2_BOARD_PROFILE: "fable" },
+        stdout: () => {},
+      }),
+    ).rejects.toThrow(/Refused to run `hq2 page url` from inside an agent session/);
   });
 });
