@@ -455,6 +455,23 @@ interface RedeemCodeRecord {
   expiresAt: number;
 }
 
+const DEFAULT_LOCAL_LAUNCH_TTL_MS = 24 * 60 * 60 * 1000;
+
+interface LocalLaunchRecord {
+  launchId: string;
+  launchIdBuf: Buffer;
+  actor: PageActor;
+  pageId: string;
+  expiresAt: number;
+  ttlMs: number;
+}
+
+export function isLoopbackRemoteAddress(addr: string | undefined): boolean {
+  if (!addr) return false;
+  const normalized = addr.trim().toLowerCase();
+  return normalized === "127.0.0.1" || normalized === "::1" || normalized === "::ffff:127.0.0.1";
+}
+
 interface RoomClient {
   ws: WebSocket;
   pageId: string;
@@ -625,6 +642,7 @@ export class PageAuthorityServer {
   private operatorSecret: string | null = null;
   private readonly authSessions = new Map<string, AuthSessionRecord>();
   private readonly redeemCodes = new Map<string, RedeemCodeRecord>();
+  private readonly localLaunches = new Map<string, LocalLaunchRecord>();
   private readonly roomClients = new Map<string, Set<RoomClient>>();
   private readonly serviceEventClients = new Set<ServerResponse>();
   private unsubRevoked: (() => void) | null = null;
@@ -730,6 +748,72 @@ export class PageAuthorityServer {
     return `${base}/p/${encodeURIComponent(pageId)}/redeem?code=${encodeURIComponent(code)}`;
   }
 
+  /**
+   * Mints (or reuses) a stable loopback-only local launch URL (`/p/:pageId/launch/lnch_<32 hex>`)
+   * for a human actor with current read access to `pageId`, using a sliding 24h TTL by default.
+   */
+  mintLocalLaunchUrl(actor: PageActor, pageId: string, ttlMs = DEFAULT_LOCAL_LAUNCH_TTL_MS): string | null {
+    if (actor.sessionKind === "work" || actor.kind !== "human") {
+      throw new PageAuthorityError(
+        "forbidden",
+        "Local launch links may only be issued for human actors.",
+        403,
+      );
+    }
+    this.store.pageRead(actor, { pageId, includeBlocks: false });
+    const base = this.getBaseUrl();
+    if (!base) return null;
+    const now = Date.now();
+    const effectiveTtl = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : DEFAULT_LOCAL_LAUNCH_TTL_MS;
+    let existing: LocalLaunchRecord | null = null;
+    for (const [k, rec] of this.localLaunches.entries()) {
+      if (rec.expiresAt <= now) {
+        this.localLaunches.delete(k);
+        continue;
+      }
+      if (rec.actor.actorId === actor.actorId && rec.pageId === pageId) {
+        existing = rec;
+      }
+    }
+    if (existing) {
+      existing.actor = structuredClone(actor);
+      existing.ttlMs = effectiveTtl;
+      existing.expiresAt = now + effectiveTtl;
+      return `${base}/p/${encodeURIComponent(pageId)}/launch/${existing.launchId}`;
+    }
+    const launchId = `lnch_${randomBytes(16).toString("hex")}`;
+    this.localLaunches.set(launchId, {
+      launchId,
+      launchIdBuf: Buffer.from(launchId, "utf8"),
+      actor: structuredClone(actor),
+      pageId,
+      expiresAt: now + effectiveTtl,
+      ttlMs: effectiveTtl,
+    });
+    return `${base}/p/${encodeURIComponent(pageId)}/launch/${launchId}`;
+  }
+
+  private lookupLocalLaunch(launchId: string, expectedPageId: string): LocalLaunchRecord | null {
+    if (!launchId) return null;
+    const buf = Buffer.from(launchId, "utf8");
+    let matched: LocalLaunchRecord | null = null;
+    for (const rec of this.localLaunches.values()) {
+      if (buf.length === rec.launchIdBuf.length && timingSafeEqual(buf, rec.launchIdBuf)) {
+        matched = rec;
+      }
+    }
+    if (!matched) return null;
+    const now = Date.now();
+    if (matched.expiresAt <= now) {
+      this.localLaunches.delete(matched.launchId);
+      return null;
+    }
+    if (matched.pageId !== expectedPageId) {
+      return null;
+    }
+    return matched;
+  }
+
   private consumeRedeemCode(code: string, expectedPageId?: string): { actor: PageActor; pageId: string } | null {
     if (!code) return null;
     const buf = Buffer.from(code, "utf8");
@@ -751,8 +835,8 @@ export class PageAuthorityServer {
     return { actor: matched.actor, pageId: matched.pageId };
   }
 
-  private buildSessionCookie(token: string): string {
-    return `hq2_page_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/${this.tlsEnabled ? "; Secure" : ""}`;
+  private buildSessionCookie(token: string, sameSite: "Lax" | "Strict" = "Lax"): string {
+    return `hq2_page_session=${encodeURIComponent(token)}; HttpOnly; SameSite=${sameSite}; Path=/${this.tlsEnabled ? "; Secure" : ""}`;
   }
 
   private getAllowedOrigins(req: IncomingMessage): Set<string> {
@@ -1305,6 +1389,29 @@ export class PageAuthorityServer {
         }
         return { url: redeemUrl, pageId: targetPageId };
       }
+      case "page.mintLaunchUrl": {
+        if (!actor) throw new PageAuthorityError("unauthorized", "Actor required.", 401);
+        let targetPageId = typeof p.pageId === "string" && p.pageId.trim() ? p.pageId.trim() : "";
+        if (!targetPageId) {
+          const threadId = typeof p.threadId === "string" && p.threadId.trim() ? p.threadId.trim() : "";
+          const workspaceId =
+            typeof p.workspaceId === "string" && p.workspaceId.trim() ? p.workspaceId.trim() : undefined;
+          if (!threadId) {
+            throw new PageAuthorityError("invalid_request", "pageId or threadId is required.", 400);
+          }
+          targetPageId = this.store.findAccessibleThreadPageByThreadId(actor, threadId, workspaceId).pageId;
+        }
+        const page = this.store.pageRead(actor, { pageId: targetPageId, includeBlocks: false });
+        const launchUrl = this.mintLocalLaunchUrl(
+          actor,
+          targetPageId,
+          typeof p.ttlMs === "number" ? p.ttlMs : undefined,
+        );
+        if (!launchUrl) {
+          throw new PageAuthorityError("server_not_started", "Page server URL is unavailable.", 503);
+        }
+        return { url: launchUrl, pageId: targetPageId, title: page.title };
+      }
       case "page.getAskDispatchContext":
         return this.store.getAskDispatchContext(String(p.pageId ?? ""), String(p.askId ?? ""));
       case "page.getTaskState":
@@ -1583,6 +1690,38 @@ export class PageAuthorityServer {
         throw new PageAuthorityError("invalid_request", "Missing code or invite query parameter.", 400);
       }
 
+      // Loopback-only stable local launch link: GET /p/:pageId/launch/:launchId
+      const pageLaunchMatch = /^\/p\/([^/]+)\/launch\/([^/]+)$/.exec(path);
+      if (method === "GET" && pageLaunchMatch) {
+        if (!isLoopbackRemoteAddress(req.socket?.remoteAddress)) {
+          throw new PageAuthorityError(
+            "loopback_required",
+            "Local launch links are only accepted from loopback addresses.",
+            403,
+          );
+        }
+        const pageId = decodeURIComponent(pageLaunchMatch[1]!);
+        const launchId = decodeURIComponent(pageLaunchMatch[2]!);
+        const launchRec = this.lookupLocalLaunch(launchId, pageId);
+        if (!launchRec) {
+          throw new PageAuthorityError("invalid_launch_link", "Launch link is invalid or expired.", 401);
+        }
+        // Re-verify live page read access (returns 403 if actor was revoked)
+        this.store.pageRead(launchRec.actor, { pageId, includeBlocks: false });
+        // Refresh sliding TTL and issue a fresh HttpOnly SameSite=Strict session cookie
+        launchRec.expiresAt = Date.now() + launchRec.ttlMs;
+        const sessionToken = this.issueSessionToken(launchRec.actor);
+        res.writeHead(302, {
+          Location: `/p/${encodeURIComponent(pageId)}`,
+          "Set-Cookie": this.buildSessionCookie(sessionToken, "Strict"),
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+          "X-Content-Type-Options": "nosniff",
+        });
+        res.end();
+        return;
+      }
+
       // POST /api/auth/redeem (programmatic/form exchange of one-time code, invite, or operator secret -> HttpOnly cookie)
       if (method === "POST" && path === "/api/auth/redeem") {
         const { method: authMethod } = extractAuth(req);
@@ -1778,6 +1917,31 @@ export class PageAuthorityServer {
         }
         return {};
       };
+
+      // POST /api/pages/mint-launch-url (authenticated human-only minting of stable local launch URL)
+      if (method === "POST" && path === "/api/pages/mint-launch-url") {
+        const actor = requireActor();
+        const body = await readJsonBody(req);
+        const target = resolveRemoteTarget(actor, body);
+        let targetPageId = target.pageId;
+        if (!targetPageId && target.threadBinding) {
+          const resolved = this.store.resolveThreadPage(actor, target.threadBinding);
+          if (resolved.materialized && resolved.pageId) {
+            targetPageId = resolved.pageId;
+          }
+        }
+        if (!targetPageId) {
+          throw new PageAuthorityError("invalid_request", "pageId or threadId is required.", 400);
+        }
+        const ttlMs = typeof body.ttlMs === "number" ? body.ttlMs : undefined;
+        const launchUrl = this.mintLocalLaunchUrl(actor, targetPageId, ttlMs);
+        if (!launchUrl) {
+          throw new PageAuthorityError("server_not_started", "Page server URL is unavailable.", 503);
+        }
+        const page = this.store.pageRead(actor, { pageId: targetPageId, includeBlocks: false });
+        sendJson(res, 200, { url: launchUrl, pageId: targetPageId, title: page.title });
+        return;
+      }
 
       // POST /api/pages/resolve-thread
       if (method === "POST" && path === "/api/pages/resolve-thread") {

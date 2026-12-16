@@ -11,17 +11,18 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { getEffectiveHomeDir, getHq2Home, isPreviewHq2Home } from "../shared/paths.js";
 
-export type ViewerSurface = "viewer" | "browser";
+export type ViewerSurface = "viewer" | "browser" | "iterm";
 
-export const VIEWER_SURFACES: readonly ViewerSurface[] = ["viewer", "browser"];
+export const VIEWER_SURFACES: readonly ViewerSurface[] = ["viewer", "browser", "iterm"];
 
 export interface OperatorViewerPreference {
   version: 1;
   ide2Bin?: string;
   /**
    * Where the TUI opens local review pages: `"viewer"` (native macOS hq2 viewer window
-   * docked beside the terminal) or `"browser"` (default browser tab). Unset = `"viewer"`
-   * on macOS (falling back to the browser when the viewer can't be built), browser elsewhere.
+   * docked beside the terminal), `"browser"` (default browser tab), or `"iterm"` (iTerm2
+   * Web Browser tab on macOS). Unset = `"viewer"` on macOS (falling back to the browser
+   * when the viewer can't be built), browser elsewhere.
    */
   surface?: ViewerSurface;
 }
@@ -29,7 +30,7 @@ export interface OperatorViewerPreference {
 export function parseViewerSurface(value: unknown): ViewerSurface | undefined {
   if (typeof value !== "string") return undefined;
   const v = value.trim().toLowerCase();
-  return v === "viewer" || v === "browser" ? v : undefined;
+  return v === "viewer" || v === "browser" || v === "iterm" ? v : undefined;
 }
 
 /**

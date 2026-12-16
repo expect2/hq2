@@ -83,7 +83,13 @@ import {
   writeOperatorViewerIde2Bin,
   writeOperatorViewerSurface,
 } from "../daemon/viewer-pref.js";
-import { createReviewUrlOpener, getViewerBinPath, MacViewer } from "../tui/viewer/mac-viewer.js";
+import { ItermViewer } from "../tui/viewer/iterm-viewer.js";
+import {
+  createReviewUrlOpener,
+  getViewerBinPath,
+  MacViewer,
+  openUrlInDefaultBrowser,
+} from "../tui/viewer/mac-viewer.js";
 import { getHarnessInstallHint } from "../daemon/harnesses/probe.js";
 import { parseRawHookStdin } from "../daemon/hooks-receiver.js";
 import {
@@ -1266,6 +1272,8 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
   const readViewerSurface = () => readOperatorViewerSurface({ hq2Home: tuiHome }).surface;
   const macViewer =
     process.platform === "darwin" ? new MacViewer({ hq2Home: tuiHome, log: viewerLog }) : undefined;
+  const itermViewer =
+    process.platform === "darwin" ? new ItermViewer({ log: viewerLog }) : undefined;
   if (macViewer && readViewerSurface() === "viewer") {
     // Build ahead of the first open (no-op when the binary matches the source hash).
     void macViewer.prepare();
@@ -1278,6 +1286,7 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
   const openerNoticeListeners = new Set<(text: string) => void>();
   const openReviewUrl = createReviewUrlOpener({
     viewer: macViewer,
+    itermViewer,
     readSurface: readViewerSurface,
     openInBrowser: openUrlInDefaultBrowser,
     log: viewerLog,
@@ -1616,6 +1625,8 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
     resolveThreadPage: (params) => client.call("page.resolveThread", params),
     createPrivatePage: (params) =>
       client.call<{ pageId: string; title: string }>("page.createPrivate", params),
+    mintPageLaunchUrl: (params) =>
+      client.call<{ url: string; pageId: string; title?: string }>("page.mintLaunchUrl", params),
     mintPageRedeemUrl: (params) =>
       client.call<{ url: string; pageId: string }>("page.mintBrowserRedeemUrl", params),
     onOpenerNotice: (listener) => {
@@ -1638,28 +1649,6 @@ async function launchTui(options?: { legacy?: boolean }): Promise<void> {
   } finally {
     await macViewer?.shutdown();
     client.close();
-  }
-}
-
-function openUrlInDefaultBrowser(url: string): boolean {
-  try {
-    const opener =
-      process.platform === "darwin"
-        ? { cmd: "open", args: [url] }
-        : process.platform === "win32"
-          ? { cmd: "cmd", args: ["/c", "start", "", url] }
-          : { cmd: "xdg-open", args: [url] };
-    const child = spawn(opener.cmd, opener.args, {
-      detached: true,
-      stdio: "ignore",
-    });
-    child.on("error", () => {
-      // opener missing: nothing more we can do from the TUI
-    });
-    child.unref();
-    return true;
-  } catch {
-    return false;
   }
 }
 
@@ -5449,7 +5438,7 @@ Usage:
   hq2 bug-report --title "..." [--summary "..."]       Draft a redacted GitHub bug report for human review
   hq2 diag | doctor [--json]                           Full daemon, harness, Board, and log health summary
   hq2 config [show | ide2-bin [<path> | --clear]]      Inspect or update operator-owned viewer preference (~/.config/hq2/viewer.json)
-  hq2 config viewer-surface [viewer | browser]         Open review pages in the hq2 viewer window (macOS) or the browser
+  hq2 config viewer-surface [viewer | browser | iterm] Open review pages in the hq2 viewer window, browser, or iTerm2 browser tab
   hq2 analytics report|status|on|off|clear [--days N]  Inspect or manage local-only privacy-strict analytics
   hq2 activity-log [--days N] [--json]                 Which Activity rows appeared, what cleared them, how long
   hq2 quota [status [--json] | clear <harness>]        Inspect or clear harness quota limits & auto-resume timers
@@ -5522,9 +5511,10 @@ async function handleConfig(args: string[]): Promise<void> {
         "  hq2 config ide2-bin                                    Show active ide2 viewer path (override or saved preference)",
         "  hq2 config ide2-bin <path>                             Save ide2 path to operator preference file (outside ~/.hq2; restart hq2d to apply)",
         "  hq2 config ide2-bin --clear                            Clear saved ide2 path from operator preference file",
-        "  hq2 config viewer-surface                              Show where review pages open (viewer or browser)",
+        "  hq2 config viewer-surface                              Show where review pages open (viewer, browser, or iterm)",
         "  hq2 config viewer-surface viewer                       Open review pages in the hq2 viewer window beside the terminal (macOS)",
         "  hq2 config viewer-surface browser                      Open review pages in the default browser",
+        "  hq2 config viewer-surface iterm                        Open review pages in an iTerm2 Web Browser tab (macOS)",
         "  hq2 config viewer-surface --clear                      Remove the saved choice (default: viewer on macOS, browser elsewhere)",
       ].join("\n"),
     );
@@ -6015,12 +6005,12 @@ async function handleConfig(args: string[]): Promise<void> {
     }
     const next = shouldClear ? null : parseViewerSurface(rawValue);
     if (!shouldClear && !next) {
-      throw new Error("Usage: hq2 config viewer-surface [viewer | browser | --clear]");
+      throw new Error("Usage: hq2 config viewer-surface [viewer | browser | iterm | --clear]");
     }
     assertNotBlockedInAgentSession("config viewer-surface");
     if (isPreviewHq2Home(paths.home)) {
       throw new Error(
-        "Refused to modify the operator viewer preference from Preview mode (HQ2_PREVIEW=1 or non-default HQ2_HOME). Use HQ2_VIEWER_SURFACE=viewer|browser for a per-launch override.",
+        "Refused to modify the operator viewer preference from Preview mode (HQ2_PREVIEW=1 or non-default HQ2_HOME). Use HQ2_VIEWER_SURFACE=viewer|browser|iterm for a per-launch override.",
       );
     }
     const { prefPath, surface } = writeOperatorViewerSurface(next ?? null);
@@ -6031,6 +6021,8 @@ async function handleConfig(args: string[]): Promise<void> {
     );
     if (surface === "viewer" && process.platform !== "darwin") {
       console.log("Note: the hq2 viewer needs macOS; review pages keep opening in the browser here.");
+    } else if (surface === "iterm" && process.platform !== "darwin") {
+      console.log("Note: the iTerm2 browser tab surface needs macOS; review pages keep opening in the browser here.");
     }
     return;
   }
@@ -6086,7 +6078,7 @@ async function handleConfig(args: string[]): Promise<void> {
   }
 
   throw new Error(
-    "Usage: hq2 config [show [--json] | pair-human <add|remove|list|principal> [id-or-handle] | slack-channels <add|remove|list> [channel] | plugin-approvals <on|off|status> [--teams <id1,id2>] | ide2-bin [<path> | --clear] | viewer-surface [viewer | browser | --clear]]",
+    "Usage: hq2 config [show [--json] | pair-human <add|remove|list|principal> [id-or-handle] | slack-channels <add|remove|list> [channel] | plugin-approvals <on|off|status> [--teams <id1,id2>] | ide2-bin [<path> | --clear] | viewer-surface [viewer | browser | iterm | --clear]]",
   );
 }
 

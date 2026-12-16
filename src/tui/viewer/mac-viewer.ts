@@ -27,6 +27,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ViewerSurface } from "../../daemon/viewer-pref.js";
 import { getHq2Home } from "../../shared/paths.js";
+import type { ItermViewer } from "./iterm-viewer.js";
 
 export const VIEWER_SOURCE_RELATIVE = join("native", "macos", "hq2-viewer", "main.swift");
 
@@ -542,16 +543,41 @@ export interface ReviewUrlOpenerDeps {
   /** Read on every open so `hq2 config viewer-surface` applies without restarting the TUI. */
   readSurface: () => ViewerSurface;
   viewer?: Pick<MacViewer, "open">;
+  itermViewer?: Pick<ItermViewer, "open">;
   platform?: NodeJS.Platform;
   log?: (message: string) => void;
-  /** Short human-facing notice (e.g. a toast) — used when the first build sends an open to the browser. */
+  /** Short human-facing notice (e.g. a toast) — used when fallback opens in the browser. */
   notify?: (message: string) => void;
+}
+
+/** Opens `url` in the platform's default browser without blocking the caller. */
+export function openUrlInDefaultBrowser(url: string): boolean {
+  try {
+    const opener =
+      process.platform === "darwin"
+        ? { cmd: "open", args: [url] }
+        : process.platform === "win32"
+          ? { cmd: "cmd", args: ["/c", "start", "", url] }
+          : { cmd: "xdg-open", args: [url] };
+    const child = spawn(opener.cmd, opener.args, {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.on("error", () => {
+      // opener missing: nothing more we can do
+    });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
  * Returns the TUI's `openUrlInBrowser` replacement: local review URLs go to the hq2 viewer
- * when `surface` is `"viewer"` on macOS; everything else, and every viewer failure, goes to
- * the browser. Returns synchronously (the viewer reply arrives later).
+ * when `surface` is `"viewer"` on macOS, or to an iTerm2 Web Browser tab when `surface` is
+ * `"iterm"` on macOS; everything else, and every viewer failure, falls back to the browser.
+ * Returns synchronously (the viewer reply arrives later).
  */
 export function createReviewUrlOpener(deps: ReviewUrlOpenerDeps): (url: string) => boolean {
   const platform = deps.platform ?? process.platform;
@@ -561,6 +587,22 @@ export function createReviewUrlOpener(deps: ReviewUrlOpenerDeps): (url: string) 
       surface = deps.readSurface();
     } catch {
       surface = "browser";
+    }
+    if (platform === "darwin" && surface === "iterm" && isLocalViewerUrl(url) && deps.itermViewer) {
+      const itermViewer = deps.itermViewer;
+      const fallback = (reason: string) => {
+        deps.log?.(`iTerm2 browser tab could not open ${url}: ${reason}; opening the browser instead`);
+        deps.notify?.(`iTerm2 tab unavailable (${reason}); opened in browser`);
+        deps.openInBrowser(url);
+      };
+      void itermViewer.open(url).then(
+        (res) => {
+          if (res.ok) return;
+          fallback(res.error);
+        },
+        (err: unknown) => fallback(err instanceof Error ? err.message : String(err)),
+      );
+      return true;
     }
     const viewer = deps.viewer;
     if (platform !== "darwin" || !viewer || surface !== "viewer" || !isLocalViewerUrl(url)) {

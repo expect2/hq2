@@ -23373,6 +23373,50 @@ export class Hq2Daemon {
         if (!redeemUrl) throw new Error("Embedded Page server failed to produce redeem URL.");
         return { url: redeemUrl, pageId: targetPageId };
       }
+      case "page.mintLaunchUrl": {
+        if (p.callerSessionId) {
+          throw new Error("page.mintLaunchUrl is reserved for the human operator.");
+        }
+        const actor = this.resolvePageActorFromRpc(p);
+        const rawPageId = typeof p.pageId === "string" && p.pageId.trim() ? p.pageId.trim() : undefined;
+        const rawThreadId =
+          typeof p.threadId === "string" && p.threadId.trim() ? p.threadId.trim() : undefined;
+        const workspaceId =
+          typeof p.workspaceId === "string" && p.workspaceId.trim() ? p.workspaceId.trim() : undefined;
+        const ttlMs = typeof p.ttlMs === "number" ? p.ttlMs : undefined;
+        const liveLock = readLiveAuthorityLock(this.pageStore.dataDir);
+        if (liveLock && (!this.embeddedPageServer || liveLock.pid !== process.pid)) {
+          return this.dispatchPageAuthority(
+            "page.mintLaunchUrl",
+            actor,
+            {
+              ...(rawPageId ? { pageId: rawPageId } : {}),
+              ...(rawThreadId ? { threadId: rawThreadId } : {}),
+              ...(workspaceId ? { workspaceId } : {}),
+              ...(ttlMs !== undefined ? { ttlMs } : {}),
+            },
+            async () => {
+              throw new Error("Live Page Authority unavailable.");
+            },
+          );
+        }
+        let targetPageId = rawPageId ?? "";
+        if (!targetPageId) {
+          if (!rawThreadId) {
+            throw new Error("pageId or threadId is required.");
+          }
+          targetPageId = this.pageStore.findAccessibleThreadPageByThreadId(
+            actor,
+            rawThreadId,
+            workspaceId,
+          ).pageId;
+        }
+        const srv = await this.ensureEmbeddedPageServer();
+        const page = this.pageStore.pageRead(actor, { pageId: targetPageId, includeBlocks: false });
+        const launchUrl = srv.mintLocalLaunchUrl(actor, targetPageId, ttlMs);
+        if (!launchUrl) throw new Error("Embedded Page server failed to produce launch URL.");
+        return { url: launchUrl, pageId: targetPageId, title: page.title };
+      }
       case "page.retryTask": {
         const actor = this.resolvePageActorFromRpc(p);
         const targetPageId = String(p.pageId ?? "");

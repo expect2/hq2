@@ -498,7 +498,7 @@ describe("SettingsModal completeness & Point-person UI parity", () => {
     expect(tui.lastFrame()).toContain("default (viewer)");
     expect(tui.lastFrame()).toContain("ide2 binary");
 
-    // Move down 4 fields -> Review viewer: cycle default -> viewer -> browser -> default
+    // Move down 4 fields -> Review viewer: cycle default -> viewer -> browser -> iterm -> default
     tui.stdin.write("\x1b[B\x1b[B\x1b[B\x1b[B");
     await tui.settle();
     tui.stdin.write("\x1b[C");
@@ -507,6 +507,10 @@ describe("SettingsModal completeness & Point-person UI parity", () => {
     tui.stdin.write("\x1b[C");
     await tui.settle();
     expect(onChangeViewerSurface).toHaveBeenLastCalledWith("browser");
+    tui.stdin.write("\x1b[C");
+    await tui.settle();
+    expect(onChangeViewerSurface).toHaveBeenLastCalledWith("iterm");
+    expect(tui.lastFrame()).toContain("iTerm2 browser tab (viewer.json)");
     tui.stdin.write("\x1b[C");
     await tui.settle();
     expect(onChangeViewerSurface).toHaveBeenLastCalledWith(null);

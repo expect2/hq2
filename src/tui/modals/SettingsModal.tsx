@@ -128,7 +128,7 @@ const CRITERION_LABELS: Record<PointPersonCriterion, string> = {
 const QUOTA_WARNING_STEPS = [50, 60, 70, 75, 80, 85, 90, 95, 100] as const;
 const QUOTA_RESET_BUFFER_STEPS = [0, 10, 15, 30, 60, 120, 300] as const;
 const NOTIFY_MAX_PER_HOUR_STEPS = [1, 2, 3, 5, 10, 15, 20, 30, 50] as const;
-const VIEWER_SURFACE_OPTIONS: Array<ViewerSurface | null> = ["viewer", "browser", null];
+const VIEWER_SURFACE_OPTIONS: Array<ViewerSurface | null> = ["viewer", "browser", "iterm", null];
 const BOARD_POLL_STEPS = [500, 1000, 2000, 3000, 5000, 10000, 15000, 30000] as const;
 const CHATTER_MAX_STEPS = [3, 5, 8, 12, 16, 20, 30, 50] as const;
 const CHATTER_WINDOW_STEPS = [60_000, 120_000, 300_000, 600_000, 900_000, 1_800_000] as const;
@@ -2811,7 +2811,9 @@ export function SettingsModal(props: SettingsModalProps) {
                         ? "docked macOS window (viewer.json)"
                         : viewerSurfaceChoice === "browser"
                           ? "default browser (viewer.json)"
-                          : "platform default (viewer.json)"
+                          : viewerSurfaceChoice === "iterm"
+                            ? "iTerm2 browser tab (viewer.json)"
+                            : "platform default (viewer.json)"
                   }
                   focused={contentFocused && appearanceField === 4}
                   width={valueW}

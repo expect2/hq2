@@ -14,7 +14,19 @@ import {
   type PageApplyOp,
   type PageBackupBundle,
 } from "../pages/index.js";
+import {
+  parseViewerSurface,
+  readOperatorViewerSurface,
+  type ViewerSurface,
+} from "../daemon/viewer-pref.js";
+import { formatOsc8Link, supportsOsc8Hyperlinks } from "../shared/osc8.js";
 import { getHq2Paths } from "../shared/paths.js";
+import { ItermViewer } from "../tui/viewer/iterm-viewer.js";
+import {
+  createReviewUrlOpener,
+  openUrlInDefaultBrowser,
+  type MacViewer,
+} from "../tui/viewer/mac-viewer.js";
 
 const OPERATOR_ONLY_PAGE_SUBCOMMANDS = new Set([
   "serve",
@@ -24,14 +36,22 @@ const OPERATOR_ONLY_PAGE_SUBCOMMANDS = new Set([
   "team-admit",
   "share",
   "invite",
+  "url",
+  "open",
 ]);
 
 export interface PageCliDeps {
   stdinText?: () => Promise<string>;
   stdinIsTTY?: boolean;
+  stdoutIsTTY?: boolean;
   stdout?: (line: string) => void;
   stderr?: (line: string) => void;
   env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  openInBrowser?: (url: string) => boolean;
+  readSurface?: () => ViewerSurface;
+  viewer?: Pick<MacViewer, "open">;
+  itermViewer?: Pick<ItermViewer, "open">;
   client?: {
     call: <T>(method: string, params?: Record<string, unknown>) => Promise<T>;
     close?: () => void;
@@ -90,6 +110,8 @@ function printPageHelp(out: (line: string) => void): void {
       "  hq2 page apply [--thread <threadId>] --json-stdin",
       "  hq2 page run [--thread <threadId>] --json-stdin",
       "  hq2 page list [--workspace <id>]",
+      "  hq2 page url <pageId|threadId> [--plain] [--json] [--workspace <id>]",
+      "  hq2 page open <pageId|threadId> [--surface viewer|browser|iterm] [--plain] [--workspace <id>]",
       "  hq2 page share <pageId> --agent <actorId> --handle <h> --harness <harness> [--isolated-session <id>]",
       "  hq2 page share <pageId> --remove <actorId>",
       "  hq2 page invite <pageId> --user <userId> --handle <handle> [--role editor|viewer] [--ttl-ms <ms>]",
@@ -438,6 +460,138 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
         c.call("page.list", { ...(workspaceId ? { workspaceId } : {}), ...callerMeta }),
       );
       out(JSON.stringify(res, null, 2));
+      return;
+    }
+
+    case "url":
+    case "open": {
+      const target = positionals[0]?.trim() ?? "";
+      const threadFlag = flags.get("thread")?.trim();
+      const workspaceId = flags.get("workspace")?.trim();
+      if (!target && !threadFlag) {
+        throw new Error(
+          sub === "url"
+            ? "Usage: hq2 page url <pageId|threadId> [--plain] [--json]"
+            : "Usage: hq2 page open <pageId|threadId> [--surface viewer|browser|iterm]",
+        );
+      }
+
+      let surfaceOverride: ViewerSurface | undefined;
+      if (sub === "open" && flags.has("surface")) {
+        const rawSurface = flags.get("surface");
+        surfaceOverride = parseViewerSurface(rawSurface);
+        if (!surfaceOverride) {
+          throw new Error(
+            `Invalid --surface "${rawSurface ?? ""}". Expected one of: viewer, browser, iterm.`,
+          );
+        }
+      }
+
+      type MintLaunchResult = { url: string; pageId: string; title?: string };
+      const callMintLaunch = async (payload: Record<string, unknown>): Promise<MintLaunchResult> => {
+        if (remoteUrl && remoteToken) {
+          return callRemotePageServer<MintLaunchResult>(
+            remoteUrl,
+            remoteToken,
+            "POST",
+            "/api/pages/mint-launch-url",
+            payload,
+          );
+        }
+        return withDaemonClient((c) =>
+          c.call<MintLaunchResult>("page.mintLaunchUrl", { ...payload, ...callerMeta }),
+        );
+      };
+
+      let minted: MintLaunchResult;
+      if (threadFlag) {
+        minted = await callMintLaunch({
+          threadId: threadFlag,
+          ...(workspaceId ? { workspaceId } : {}),
+        });
+      } else if (target.startsWith("page_")) {
+        minted = await callMintLaunch({ pageId: target });
+      } else {
+        try {
+          minted = await callMintLaunch({ pageId: target });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/page_not_found|not found|404/i.test(msg)) {
+            minted = await callMintLaunch({
+              threadId: target,
+              ...(workspaceId ? { workspaceId } : {}),
+            });
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      if (sub === "url" && flags.has("json")) {
+        out(
+          JSON.stringify(
+            {
+              ok: true,
+              pageId: minted.pageId,
+              url: minted.url,
+              ...(minted.title ? { title: minted.title } : {}),
+            },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+
+      if (sub === "open") {
+        const platform = deps?.platform ?? process.platform;
+        const readSurface =
+          surfaceOverride !== undefined
+            ? () => surfaceOverride!
+            : (deps?.readSurface ??
+              (() => readOperatorViewerSurface({ hq2Home: env.HQ2_HOME, env, platform }).surface));
+        const rawItermViewer =
+          deps?.itermViewer ?? (platform === "darwin" ? new ItermViewer({ env, platform }) : undefined);
+
+        let pendingAsync: Promise<unknown> | null = null;
+        const trackedViewer = deps?.viewer
+          ? {
+              open: (u: string) => {
+                const p = deps.viewer!.open(u);
+                pendingAsync = p;
+                return p;
+              },
+            }
+          : undefined;
+        const trackedItermViewer = rawItermViewer
+          ? {
+              open: (u: string) => {
+                const p = rawItermViewer.open(u);
+                pendingAsync = p;
+                return p;
+              },
+            }
+          : undefined;
+        const errOut = deps?.stderr ?? ((line: string) => console.error(line));
+        const opener = createReviewUrlOpener({
+          openInBrowser: deps?.openInBrowser ?? openUrlInDefaultBrowser,
+          readSurface,
+          viewer: trackedViewer,
+          itermViewer: trackedItermViewer,
+          platform,
+          notify: (msg) => errOut(msg),
+        });
+        opener(minted.url);
+        if (pendingAsync) {
+          await (pendingAsync as Promise<unknown>).catch(() => {});
+          // Allow createReviewUrlOpener's rejection/fallback microtask to settle before returning.
+          await Promise.resolve();
+        }
+      }
+
+      const isStdoutTty = deps?.stdoutIsTTY ?? Boolean(process.stdout.isTTY);
+      const osc8Enabled = !flags.has("plain") && supportsOsc8Hyperlinks(env, isStdoutTty);
+      out(formatOsc8Link(minted.url, minted.url, { enabled: osc8Enabled }));
       return;
     }
 

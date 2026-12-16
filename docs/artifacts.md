@@ -114,9 +114,10 @@ The built-in viewer runs on `127.0.0.1` while hq2d runs. It renders Markdown (wi
 On a Mac, review pages open in the **hq2 viewer** instead of a new browser tab. This is one plain window with no browser chrome, placed beside your terminal. It works with any terminal app (iTerm2, Terminal, Ghostty, WezTerm, …).
 
 ```bash
-hq2 config viewer-surface            # show where review pages open: viewer or browser
+hq2 config viewer-surface            # show where review pages open: viewer, browser, or iterm
 hq2 config viewer-surface browser    # go back to browser tabs
 hq2 config viewer-surface viewer     # use the viewer window again
+hq2 config viewer-surface iterm      # open local review pages in an iTerm2 Web Browser tab (macOS)
 hq2 config viewer-surface --clear    # back to the default (viewer on macOS)
 ```
 
@@ -129,9 +130,10 @@ The choice applies to the next page you open. You don't need to restart anything
 - **Links:** only local hq2 pages (`http://127.0.0.1` and `http://localhost`) open in the viewer. Links to anything else, such as a PR, open in your default browser.
 - **Lifetime:** each TUI starts at most one viewer and quits it when the TUI exits. The viewer has no Dock icon.
 - **Build:** the first time it's needed, hq2 compiles the viewer from `native/macos/hq2-viewer/main.swift` with `xcrun swiftc` into `~/.hq2/bin/hq2-viewer`. This takes about 20 seconds and needs the Xcode Command Line Tools (`xcode-select --install`), not Xcode. It rebuilds only when that source changes.
-- **Fallback:** if the build fails, the viewer keeps crashing, or you aren't on macOS, review pages open in the browser as before. Details go to `hq2 logs --tui`.
+- **iTerm2 browser tab (`iterm`):** on macOS with iTerm2's Python API enabled (**Settings → General → Magic → Enable Python API**), `hq2 config viewer-surface iterm` opens local review pages and Living Pages in a new iTerm2 Web Browser tab inside your current iTerm2 window, falling back to your default browser if iTerm2 isn't reachable.
+- **Fallback:** if the build fails, the viewer keeps crashing, iTerm2 isn't available, or you aren't on macOS, review pages open in the browser as before. Details go to `hq2 logs --tui`.
 
-`HQ2_VIEWER_SURFACE=viewer|browser` overrides the saved choice for one launch. `hq2 preview` ignores the saved choice and refuses to change it, like `ide2-bin`.
+`HQ2_VIEWER_SURFACE=viewer|browser|iterm` overrides the saved choice for one launch. `hq2 preview` ignores the saved choice and refuses to change it, like `ide2-bin`.
 
 ### Annotating inside an HTML part
 
@@ -159,7 +161,7 @@ hq2 config show                    # see which ide2 hq2d is using and why
 
 Then restart hq2d to apply it. The command prints the restart line.
 
-The path is saved in `~/.config/hq2/viewer.json` (or `$XDG_CONFIG_HOME/hq2/viewer.json`). This file is outside `~/.hq2`, so agents can't change which binary hq2d runs. Agents can't run `hq2 config ide2-bin` either. The same file holds `surface` (`"viewer"` or `"browser"`), set with `hq2 config viewer-surface`.
+The path is saved in `~/.config/hq2/viewer.json` (or `$XDG_CONFIG_HOME/hq2/viewer.json`). This file is outside `~/.hq2`, so agents can't change which binary hq2d runs. Agents can't run `hq2 config ide2-bin` either. The same file holds `surface` (`"viewer"`, `"browser"`, or `"iterm"`), set with `hq2 config viewer-surface`.
 
 hq2d looks for ide2 in this order:
 

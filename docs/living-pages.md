@@ -46,12 +46,16 @@ Living Pages come in two visibilities, both backed by a single-writer Page Autho
 
 Thread Page resolution is strictly lazy: switching to another thread resets the tab to **Chat**, and `hq2` only checks or materializes a thread's page when you open its **Page** tab.
 
-### macOS Docked Viewer & Browser Fallback
+### macOS Docked Viewer, iTerm2 Browser Tab & Browser Fallback
 
-Opening a page from the TUI mints a single-use browser redemption URL (`/p/:pageId/redeem?code=...`) and opens it through the same viewer surface as [Artifacts](./artifacts.md#the-hq2-viewer-window-macos):
+Opening a page from the TUI (or `hq2 page open`) mints a stable loopback-only local launch URL (`/p/:pageId/launch/lnch_<id>`, human-only, sliding 24h TTL, re-checking live page membership on every click) and opens it through the same viewer surface as [Artifacts](./artifacts.md#the-hq2-viewer-window-macos):
 
-- **macOS (`hq2-viewer`):** Opens in the docked native AppKit/WebKit window beside your terminal (`hq2 config viewer-surface` or `HQ2_VIEWER_SURFACE=viewer|browser`).
-- **Browser fallback:** Automatically opens in your default browser on Linux/WSL2, for non-local URLs, if `hq2-viewer` fails to build/launch, or when `surface` is set to `browser`.
+- **macOS (`hq2-viewer`):** Opens in the docked native AppKit/WebKit window beside your terminal (`hq2 config viewer-surface viewer` or `HQ2_VIEWER_SURFACE=viewer`).
+- **macOS iTerm2 Web Browser tab (`iterm`):** Opens directly in a new iTerm2 Web Browser tab in your current iTerm2 window via iTerm2's local Python API socket (`hq2 config viewer-surface iterm` or `HQ2_VIEWER_SURFACE=iterm`). Requires iTerm2 **Settings → General → Magic → Enable Python API**.
+- **Browser fallback:** Automatically opens in your default browser on Linux/WSL2, for non-local URLs, if `hq2-viewer` or iTerm2 cannot open the URL, or when `surface` is set to `browser`.
+- **CLI launch & clickable terminal links:**
+  - `hq2 page url <pageId|threadId> [--plain] [--json]` — prints the stable local launch link as an OSC 8 clickable hyperlink on TTYs (or plain URL when piped / `--plain`).
+  - `hq2 page open <pageId|threadId> [--surface viewer|browser|iterm]` — opens the page using your configured viewer surface (or `--surface` override) and prints the clickable link.
 - **Unsaved-work protection (`window.__hq2Dirty`):** The Living Page app exposes `window.__hq2Dirty()`, which returns `true` whenever local Yjs edits are still unacknowledged, any rail composer (Ask, Comment, Comment reply, or Milestone name) has unsaved text, or the session is in a `quarantined` conflict state. `native/macos/hq2-viewer/main.swift` consults `window.__hq2Dirty()` before navigating or hiding so unconfirmed edits are not silently lost.
 
 ---
@@ -239,7 +243,7 @@ cat script-request.json | hq2 page run --json-stdin
 hq2 page list [--workspace <id>]
 ```
 
-Inside any managed agent session (`HQ2_SESSION_ID` set), `hq2 page` automatically routes through `hq2d` using the session's identity and **blocks** all operator-only subcommands (`serve`, `auth`, `team-admit`, `share`, `invite`, `backup`, `restore-backup`).
+Inside any managed agent session (`HQ2_SESSION_ID` set), `hq2 page` automatically routes through `hq2d` using the session's identity and **blocks** all operator-only subcommands (`serve`, `auth`, `team-admit`, `share`, `invite`, `url`, `open`, `backup`, `restore-backup`).
 
 ---
 

@@ -302,6 +302,10 @@ export interface WorkspaceRedesignBackend extends Hq2TuiBackend {
     workspaceId?: string;
     title: string;
   }): Promise<{ pageId: string; title: string }>;
+  mintPageLaunchUrl?(params: {
+    pageId: string;
+    ttlMs?: number;
+  }): Promise<{ url: string; pageId: string; title?: string }>;
   mintPageRedeemUrl?(params: {
     pageId: string;
     ttlMs?: number;
@@ -3416,12 +3420,26 @@ export function WorkspaceApp({
 
   const handleOpenPageInViewer = useCallback(
     async (pageId: string) => {
-      if (!backend.mintPageRedeemUrl) {
+      if (!backend.mintPageLaunchUrl && !backend.mintPageRedeemUrl) {
         pushToast("warn", "Living Pages viewer requires the updated hq2d daemon.");
         return;
       }
       try {
-        const res = await backend.mintPageRedeemUrl({ pageId });
+        let res: { url: string; pageId: string };
+        if (backend.mintPageLaunchUrl) {
+          try {
+            res = await backend.mintPageLaunchUrl({ pageId });
+          } catch (launchErr) {
+            const msg = launchErr instanceof Error ? launchErr.message : String(launchErr);
+            if (backend.mintPageRedeemUrl && /unknown.*method|not found/i.test(msg)) {
+              res = await backend.mintPageRedeemUrl({ pageId });
+            } else {
+              throw launchErr;
+            }
+          }
+        } else {
+          res = await backend.mintPageRedeemUrl!({ pageId });
+        }
         const opened = backend.openUrlInBrowser ? backend.openUrlInBrowser(res.url) : false;
         if (!opened) {
           pushToast("info", `Living Page URL: ${res.url}`);
