@@ -859,6 +859,10 @@ export function createSlackPluginRuntime(
   let config: SlackPluginConfig = defaultConfig();
   let unsubscribeEvents: (() => void) | null = null;
   let digestTimer: ReturnType<typeof setInterval> | null = null;
+  // Approval events wait until startup approval reconciliation has run, so a live request
+  // or resolution can't race its pending-items snapshot. Board/Slack delivery doesn't wait.
+  let approvalsReady: Promise<void> = Promise.resolve();
+  let releaseApprovals: () => void = () => {};
   let recipientGeneration = 0;
   const inFlightEntries = new Map<string, InFlightPostEntry>();
   const settledBySlackKeys = new Set<string>();
@@ -1315,6 +1319,9 @@ export function createSlackPluginRuntime(
   }
 
   async function handleEvent(event: SlackDaemonEvent): Promise<void> {
+    if (event.type.startsWith("interaction.") || event.type === "plugin.approvals_toggled") {
+      await approvalsReady;
+    }
     if (event.type === "interaction.requested") {
       const approvalCfg = await ctx.getPluginApprovalConfig();
       const item: SlackPendingInteractionItem = {
@@ -3184,7 +3191,11 @@ export function createSlackPluginRuntime(
   }
 
   async function runStartupRecovery(): Promise<void> {
-    await reconcilePendingInteractions();
+    try {
+      await reconcilePendingInteractions();
+    } finally {
+      releaseApprovals();
+    }
     if (config.slackUserId && Object.keys(config.teamLinks ?? {}).length > 0) {
       await bridge.catchUpLinkedChannels();
       return;
@@ -3222,6 +3233,9 @@ export function createSlackPluginRuntime(
       await saveConfig();
     }
 
+    approvalsReady = new Promise<void>((resolve) => {
+      releaseApprovals = resolve;
+    });
     unsubscribeEvents = ctx.onSessionEvent(async (event) => {
       await handleEvent(event);
     });
@@ -3229,8 +3243,13 @@ export function createSlackPluginRuntime(
     ctx.handleCli("slack", async (args) => await handleCli(args));
     registerPluginRpcs();
 
-    await bridge.syncLocalAssignmentsToHost();
-    await syncSocketConnection();
+    try {
+      await bridge.syncLocalAssignmentsToHost();
+      await syncSocketConnection();
+    } catch (err) {
+      releaseApprovals();
+      throw err;
+    }
 
     const recovery = runStartupRecovery();
     if (options?.awaitStartupRecovery === false) {

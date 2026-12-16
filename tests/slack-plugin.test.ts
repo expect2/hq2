@@ -2340,3 +2340,73 @@ describe("Slack Plugin (Part 2 — A35@3)", () => {
     });
   });
 });
+
+describe("Startup approval reconciliation is ordered before live approval events", () => {
+  async function startWithDeferredSnapshot(initialPending: SlackPendingInteractionItem[]) {
+    const slack = createFakeSlackHarness();
+    const host = createFakeHostContext({
+      initialStorage: {
+        "slack:config:v1": {
+          slackUserId: "U_PAIRED_1",
+          channelMappings: [],
+          digestEnabled: false,
+          activeCards: {},
+        },
+      },
+    });
+    let releaseSnapshot!: () => void;
+    const snapshotGate = new Promise<void>((resolve) => {
+      releaseSnapshot = resolve;
+    });
+    let snapshotRequested = false;
+    host.ctx.listPendingInteractions = async () => {
+      snapshotRequested = true;
+      await snapshotGate;
+      return initialPending;
+    };
+    const runtime = createSlackPluginRuntime(host.ctx, {
+      secretStore: new MemorySecretStore({ botToken: "xoxb-test-bot", appToken: "xapp-test-app" }),
+      api: slack.api,
+      webSocketFactory: slack.webSocketFactory,
+      digestCheckIntervalMs: 60_000,
+    });
+    cleanups.push(() => runtime.dispose());
+    await runtime.activate({ awaitStartupRecovery: false });
+    await flushMicrotasks();
+    expect(snapshotRequested).toBe(true);
+    return { slack, host, runtime, releaseSnapshot };
+  }
+
+  it("keeps a card for a request that arrives after the startup snapshot was taken", async () => {
+    const { host, runtime, releaseSnapshot } = await startWithDeferredSnapshot([]);
+    const fresh = makePendingItem({ interaction: { ...makePendingItem().interaction, id: "int-after-snapshot" } });
+    const live = host.emitEvent({ type: "interaction.requested", ...fresh });
+    // Without ordering, the live card is posted here, before the snapshot returns.
+    await flushMicrotasks();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    releaseSnapshot();
+    await live;
+    await flushMicrotasks();
+    expect(runtime.getConfig().activeCards["local:s-nova:int-after-snapshot"]).toBeDefined();
+    expect(runtime.getConfig().activeCards["local:s-nova:int-after-snapshot"]?.pendingTerminalStatus).toBeUndefined();
+  });
+
+  it("settles a card whose request was resolved while the startup snapshot was in flight", async () => {
+    const item = makePendingItem({ interaction: { ...makePendingItem().interaction, id: "int-resolved-early" } });
+    const { slack, host, runtime, releaseSnapshot } = await startWithDeferredSnapshot([item]);
+    const resolved = host.emitEvent({
+      type: "interaction.resolved",
+      sessionId: item.sessionId,
+      interactionId: item.interaction.id,
+      outcome: "allow",
+      source: "activity",
+      host: "local",
+    });
+    releaseSnapshot();
+    await resolved;
+    await flushMicrotasks();
+    expect(runtime.getConfig().activeCards["local:s-nova:int-resolved-early"]).toBeUndefined();
+    const lastEdit = slack.updatedMessages.at(-1);
+    expect(lastEdit?.blocks?.some((b) => b.type === "actions")).toBe(false);
+  });
+});
