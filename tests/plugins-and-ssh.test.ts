@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -208,6 +208,14 @@ describe("Framing-safe stdio RPC & loopback remote host federation", () => {
     cleanups.push(async () => {
       await localDaemon.shutdown({ stopSessions: true });
       await new TmuxController({ socketName: remoteSocket, hq2Home: remoteHome }).killServer();
+      // `--stdio` starts a persistent remote hq2d that outlives the bridge (by design for
+      // SSH hosts). Stop it here, or every run leaves one daemon behind.
+      try {
+        const remotePid = Number.parseInt(readFileSync(join(remoteHome, "hq2d.pid"), "utf8"), 10);
+        if (remotePid > 0) process.kill(remotePid, "SIGKILL");
+      } catch {
+        // never started or already gone
+      }
       rmSync(base, { recursive: true, force: true });
     });
 
