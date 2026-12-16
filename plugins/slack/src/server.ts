@@ -92,7 +92,12 @@ export interface SlackPluginRuntimeDeps {
 }
 
 export interface SlackPluginRuntime {
-  activate(): Promise<void>;
+  /**
+   * Starts the bridge. By default it also waits for startup catch-up; pass
+   * `awaitStartupRecovery: false` (as the hq2 plugin entry does) to run catch-up after
+   * activation returns.
+   */
+  activate(options?: { awaitStartupRecovery?: boolean }): Promise<void>;
   dispose(): Promise<void>;
   handleEvent(event: SlackDaemonEvent): Promise<void>;
   handleInteractive(payload: SlackInteractivePayload): Promise<void>;
@@ -3178,7 +3183,27 @@ export function createSlackPluginRuntime(
     });
   }
 
-  async function activate(): Promise<void> {
+  async function runStartupRecovery(): Promise<void> {
+    await reconcilePendingInteractions();
+    if (config.slackUserId && Object.keys(config.teamLinks ?? {}).length > 0) {
+      await bridge.catchUpLinkedChannels();
+      return;
+    }
+    if (Object.keys(config.inboundDeliveries ?? {}).length > 0) {
+      await bridge.drainInboundInbox({ includeUncertain: true });
+    }
+    if (
+      Object.keys(config.threadBindings ?? {}).length > 0 ||
+      Object.keys(config.pendingThreadMaterializations ?? {}).length > 0
+    ) {
+      await bridge.replayOutboundBoundThreads();
+    }
+    if (Object.keys(config.pendingOutboundVerdicts ?? {}).length > 0) {
+      await bridge.reconcileUncertainVerdicts();
+    }
+  }
+
+  async function activate(options?: { awaitStartupRecovery?: boolean }): Promise<void> {
     const rawStored = await ctx.storage.get(CONFIG_STORAGE_KEY);
     config = normalizeConfig(rawStored);
 
@@ -3207,22 +3232,17 @@ export function createSlackPluginRuntime(
     await bridge.syncLocalAssignmentsToHost();
     await syncSocketConnection();
 
-    await reconcilePendingInteractions();
-    if (config.slackUserId && Object.keys(config.teamLinks ?? {}).length > 0) {
-      await bridge.catchUpLinkedChannels();
+    const recovery = runStartupRecovery();
+    if (options?.awaitStartupRecovery === false) {
+      // hq2 gives a plugin 10 s to activate and stops routing events and host calls to
+      // it when that runs out. Catch-up posts one Slack message per missed reply, so a
+      // backlog can take much longer than that; run it after activation instead.
+      void recovery.catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        ctx.log(`Slack startup catch-up error: ${redactSecretsInText(msg)}`);
+      });
     } else {
-      if (Object.keys(config.inboundDeliveries ?? {}).length > 0) {
-        await bridge.drainInboundInbox({ includeUncertain: true });
-      }
-      if (
-        Object.keys(config.threadBindings ?? {}).length > 0 ||
-        Object.keys(config.pendingThreadMaterializations ?? {}).length > 0
-      ) {
-        await bridge.replayOutboundBoundThreads();
-      }
-      if (Object.keys(config.pendingOutboundVerdicts ?? {}).length > 0) {
-        await bridge.reconcileUncertainVerdicts();
-      }
+      await recovery;
     }
 
     const intervalMs = Math.max(50, deps?.digestCheckIntervalMs ?? 60_000);
@@ -3277,6 +3297,6 @@ export function createSlackPluginRuntime(
 
 export default defineServerPlugin(async (ctx) => {
   const runtime = createSlackPluginRuntime(ctx);
-  await runtime.activate();
+  await runtime.activate({ awaitStartupRecovery: false });
   return () => runtime.dispose();
 });

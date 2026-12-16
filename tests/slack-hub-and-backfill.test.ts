@@ -3698,3 +3698,64 @@ describe("Part 2: On-Demand Pre-Link Thread Materialization & Bounded Backfill",
     }
   });
 });
+
+describe("Startup catch-up never blocks plugin activation", () => {
+  // hq2d marks a plugin failed if activation takes over 10 s, and then stops routing
+  // Board events and host calls to it. A large Slack catch-up backlog used to do exactly
+  // that, leaving the bridge dead between restarts.
+  it("activates while catch-up is still running when awaitStartupRecovery is false, and still runs catch-up", async () => {
+    const host = createFakeHost({
+      initialStorage: {
+        "slack:config:v1": {
+          slackUserId: "U_OP_SLOW",
+          workspaceTeamId: "T_SLOW",
+          hubBotUserId: "U_HUB_SLOW",
+          channelMappings: [],
+          digestEnabled: false,
+          activeCards: {},
+          teamLinks: {
+            "t-slow": {
+              teamId: "t-slow",
+              teamName: "core",
+              boardChannel: "hq/core",
+              slackChannelId: "C_SLOW",
+              slackChannelName: "core",
+              identityMode: "hub_only",
+              linkedAt: "2026-12-10T12:00:00.000Z",
+              transport: "local_socket",
+            },
+          },
+        },
+      },
+    });
+    const api = new SlackApiClient({
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ ok: true, url: "wss://fake.slack/slow", messages: [] }), {
+          status: 200,
+        })) as unknown as typeof fetch,
+    });
+    const runtime = createSlackPluginRuntime(host.ctx, {
+      secretStore: new MemorySecretStore({ botToken: "xoxb-slow", appToken: "xapp-1-slow" }),
+      api,
+      webSocketFactory: (url) => new FakeWebSocket(url),
+    });
+    cleanups.push(() => runtime.dispose());
+
+    let catchUpCalls = 0;
+    let finishCatchUp!: () => void;
+    runtime.bridge.catchUpLinkedChannels = () => {
+      catchUpCalls += 1;
+      return new Promise<void>((resolve) => {
+        finishCatchUp = resolve;
+      });
+    };
+
+    const activated = await Promise.race([
+      runtime.activate({ awaitStartupRecovery: false }).then(() => "activated" as const),
+      new Promise<"blocked">((resolve) => setTimeout(() => resolve("blocked"), 1_000)),
+    ]);
+    expect(activated).toBe("activated");
+    expect(catchUpCalls).toBeGreaterThanOrEqual(1);
+    finishCatchUp();
+  });
+});
