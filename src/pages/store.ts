@@ -71,6 +71,103 @@ const ALLOWED_IMAGE_MIMES: ReadonlySet<string> = new Set<AllowedImageMimeType>([
   "image/gif",
 ]);
 
+export function detectImageMimeType(bytes: Uint8Array | Buffer): AllowedImageMimeType | null {
+  if (!bytes || bytes.byteLength < 3) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes.byteLength >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  // JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  // GIF: GIF87a or GIF89a
+  if (
+    bytes.byteLength >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+  // WebP: RIFF....WEBP
+  if (
+    bytes.byteLength >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
+function decodeAndValidateImageBase64(
+  bytesBase64: string,
+  declaredMimeType: string | undefined,
+  maxAssetBytes: number,
+): { bytes: Buffer; mimeType: AllowedImageMimeType } {
+  if (declaredMimeType !== undefined && !ALLOWED_IMAGE_MIMES.has(declaredMimeType)) {
+    throw new PageAuthorityError(
+      "unsupported_media_type",
+      `Unsupported asset MIME type "${declaredMimeType}". Allowed: PNG, JPEG, WebP, GIF.`,
+      415,
+    );
+  }
+  const cleaned = bytesBase64.replace(/\s+/g, "");
+  if (!cleaned) {
+    throw new PageAuthorityError("empty_asset", "Asset cannot be empty.", 400);
+  }
+  if (cleaned.length % 4 === 1 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
+    throw new PageAuthorityError("invalid_block", "Image bytesBase64 is not valid base64.", 400);
+  }
+  const bytes = Buffer.from(cleaned, "base64");
+  if (bytes.byteLength === 0) {
+    throw new PageAuthorityError("empty_asset", "Asset cannot be empty.", 400);
+  }
+  if (bytes.byteLength > maxAssetBytes) {
+    throw new PageAuthorityError(
+      "asset_too_large",
+      `Asset size ${bytes.byteLength} exceeds maximum ${maxAssetBytes} bytes.`,
+      413,
+    );
+  }
+  const detected = detectImageMimeType(bytes);
+  if (!detected) {
+    throw new PageAuthorityError(
+      "unsupported_media_type",
+      "Asset bytes do not match a supported image format (PNG, JPEG, WebP, GIF).",
+      415,
+    );
+  }
+  if (declaredMimeType !== undefined && declaredMimeType !== detected) {
+    throw new PageAuthorityError(
+      "unsupported_media_type",
+      `Asset bytes (${detected}) do not match declared MIME type "${declaredMimeType}".`,
+      415,
+    );
+  }
+  return { bytes, mimeType: detected };
+}
+
 const ALLOWED_BLOCK_TYPES = new Set<PageBlock["type"]>([
   "paragraph",
   "heading",
@@ -92,7 +189,7 @@ const SINGLE_VALUE_COLUMN_TYPES = new Set<TableColumnType>([
 ]);
 
 const MAX_APPLY_OPS = 100;
-const DEFAULT_MAX_ASSET_BYTES = 10 * 1024 * 1024; // 10 MB
+export const DEFAULT_MAX_ASSET_BYTES = 10 * 1024 * 1024; // 10 MB
 const DEFAULT_INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const MAX_AGENT_TO_AGENT_TURNS = 3;
 const HEARTBEAT_STALE_MS = 30_000;
@@ -637,7 +734,7 @@ function extractBlockText(block: PageBlock): string {
   }
 }
 
-function validateBlockShape(raw: unknown): void {
+function validateBlockShape(raw: unknown, opts?: { allowInlineBytes?: boolean }): void {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new PageAuthorityError("invalid_block", "Block must be an object.", 400);
   }
@@ -662,11 +759,45 @@ function validateBlockShape(raw: unknown): void {
     }
   }
   if (b.type === "image") {
-    if (typeof b.mimeType !== "string" || !ALLOWED_IMAGE_MIMES.has(b.mimeType)) {
-      throw new PageAuthorityError("unsupported_media_type", "Unsupported image MIME type.", 415);
+    if ("filePath" in b && b.filePath !== undefined) {
+      throw new PageAuthorityError(
+        "invalid_block",
+        "Image block must not include filePath when submitted to PageAuthorityStore.",
+        400,
+      );
     }
-    if (typeof b.assetHash !== "string" || !/^[a-f0-9]{64}$/i.test(b.assetHash)) {
-      throw new PageAuthorityError("invalid_asset_hash", "Image block requires a valid SHA-256 assetHash.", 400);
+    if ("bytesBase64" in b && b.bytesBase64 !== undefined) {
+      if (!opts?.allowInlineBytes) {
+        throw new PageAuthorityError(
+          "invalid_block",
+          "Persisted image block must not contain inline bytesBase64.",
+          400,
+        );
+      }
+      if ("assetHash" in b && b.assetHash !== undefined) {
+        throw new PageAuthorityError(
+          "invalid_block",
+          "Image block cannot specify both assetHash and bytesBase64.",
+          400,
+        );
+      }
+      if (typeof b.bytesBase64 !== "string" || !b.bytesBase64.trim()) {
+        throw new PageAuthorityError("empty_asset", "Image bytesBase64 must be a non-empty base64 string.", 400);
+      }
+      if (b.mimeType !== undefined && (typeof b.mimeType !== "string" || !ALLOWED_IMAGE_MIMES.has(b.mimeType))) {
+        throw new PageAuthorityError("unsupported_media_type", "Unsupported image MIME type.", 415);
+      }
+    } else {
+      if (b.mimeType !== undefined) {
+        if (typeof b.mimeType !== "string" || !ALLOWED_IMAGE_MIMES.has(b.mimeType)) {
+          throw new PageAuthorityError("unsupported_media_type", "Unsupported image MIME type.", 415);
+        }
+      } else if (!opts?.allowInlineBytes) {
+        throw new PageAuthorityError("unsupported_media_type", "Unsupported image MIME type.", 415);
+      }
+      if (typeof b.assetHash !== "string" || !/^[a-f0-9]{64}$/i.test(b.assetHash)) {
+        throw new PageAuthorityError("invalid_asset_hash", "Image block requires a valid SHA-256 assetHash.", 400);
+      }
     }
   }
   if (b.type === "table") {
@@ -3962,6 +4093,7 @@ export class PageAuthorityStore {
           .filter((b): b is TableBlock => b.type === "table")
           .map((b) => b.table.tableId.trim()),
       );
+      const pendingAssets = new Map<string, Buffer>();
       for (const add of params.addBlocks ?? []) {
         const explicitBlockId = typeof add.block.blockId === "string" ? add.block.blockId.trim() : "";
         if (explicitBlockId && liveBlockIds.has(explicitBlockId)) {
@@ -3984,7 +4116,11 @@ export class PageAuthorityStore {
             );
           }
         }
-        const blk = normalizeNewBlock(add.block, actor.actorId, now, { humanTouched: isHumanActor });
+        const prepared = this.prepareBlockInputsForPage(draft, actor, [add.block], now, pendingAssets);
+        if (!prepared.ok) {
+          throw new PageAuthorityError("asset_not_found", prepared.reason, 404);
+        }
+        const blk = normalizeNewBlock(prepared.blocks[0]!, actor.actorId, now, { humanTouched: isHumanActor });
         liveBlockIds.add(blk.blockId);
         if (blk.type === "table") {
           liveTableIds.add(blk.table.tableId);
@@ -4080,6 +4216,12 @@ export class PageAuthorityStore {
           response: resp,
           createdAt: now,
         };
+      }
+      for (const [hash, bytes] of pendingAssets.entries()) {
+        const assetPath = join(this.assetsDir, hash);
+        if (!existsSync(assetPath)) {
+          atomicWriteFile(assetPath, bytes);
+        }
       }
       this.commitPageTransaction(draft, draftDoc, {
         ...(isNewBinding ? { newThreadBinding: params.threadBinding } : {}),
@@ -4703,16 +4845,21 @@ export class PageAuthorityStore {
         throw new PageAuthorityError("invalid_comment", "Comment text and quoted text must be strings.", 400);
       }
       if (op.op === "propose_block") {
-        if (op.block) validateBlockShape(op.block);
+        if (op.block) validateBlockShape(op.block, { allowInlineBytes: true });
         if (op.draftBlocks) {
-          for (const db of op.draftBlocks) validateBlockShape(db);
+          for (const db of op.draftBlocks) validateBlockShape(db, { allowInlineBytes: true });
+        }
+      }
+      if (op.op === "delete_block") {
+        if (typeof op.blockId !== "string" || !op.blockId.trim()) {
+          throw new PageAuthorityError("invalid_block", "delete_block requires a non-empty blockId.", 400);
         }
       }
       if (op.op === "update_draft") {
         if (op.blocks) {
-          for (const db of op.blocks) validateBlockShape(db);
+          for (const db of op.blocks) validateBlockShape(db, { allowInlineBytes: true });
         }
-        if (op.appendBlock) validateBlockShape(op.appendBlock);
+        if (op.appendBlock) validateBlockShape(op.appendBlock, { allowInlineBytes: true });
       }
       seenKeys.add(op.key);
     }
@@ -4812,6 +4959,7 @@ export class PageAuthorityStore {
         batchClaimedTableIds: new Set<string>(),
         batchClaimedRowIds: new Map<string, Set<string>>(),
       };
+      const pendingAssets = new Map<string, Buffer>();
 
       for (const op of req.ops) {
         // 1. Check dependsOn prerequisites (supports both "opKey" and cell-scoped "opKey:rowId")
@@ -4875,10 +5023,13 @@ export class PageAuthorityStore {
             itemResult = this.execProposeEditOp(draft, actor, op, now, liveMutationState);
             break;
           case "propose_block":
-            itemResult = this.execProposeBlockOp(draft, actor, op, now, liveMutationState);
+            itemResult = this.execProposeBlockOp(draft, actor, op, now, liveMutationState, pendingAssets);
+            break;
+          case "delete_block":
+            itemResult = this.execDeleteBlockOp(draft, actor, op, now, liveMutationState);
             break;
           case "update_draft":
-            itemResult = this.execUpdateDraftOp(draft, actor, op, now);
+            itemResult = this.execUpdateDraftOp(draft, actor, op, now, pendingAssets);
             break;
           case "comment":
             itemResult = this.execCommentOp(draft, actor, op, resultsByKey, now);
@@ -5015,6 +5166,12 @@ export class PageAuthorityStore {
       }
 
       // Single fail-closed durable disk commit BEFORE publishing in-memory state or emitting events
+      for (const [hash, bytes] of pendingAssets.entries()) {
+        const assetPath = join(this.assetsDir, hash);
+        if (!existsSync(assetPath)) {
+          atomicWriteFile(assetPath, bytes);
+        }
+      }
       this.commitPageTransaction(draft, draftDoc, {
         ...(isNewBinding ? { newThreadBinding: req.threadBinding } : {}),
       });
@@ -5436,6 +5593,94 @@ export class PageAuthorityStore {
     return { key: op.key, op: op.op, status: "delivered", proposalId };
   }
 
+  private prepareBlockInputsForPage(
+    page: PageDocumentState,
+    actor: PageActor,
+    rawBlocks: PageBlockInput[],
+    now: string,
+    pendingAssets: Map<string, Buffer>,
+  ): { ok: true; blocks: PageBlockInput[] } | { ok: false; reason: string } {
+    const stagedAssets = new Map<string, Buffer>();
+    const stagedMeta = new Map<string, PageAssetMeta>();
+    const preparedBlocks: PageBlockInput[] = [];
+
+    for (const rawBlock of rawBlocks) {
+      validateBlockShape(rawBlock, { allowInlineBytes: true });
+      if (rawBlock.type !== "image") {
+        preparedBlocks.push(rawBlock);
+        continue;
+      }
+      if ("bytesBase64" in rawBlock && rawBlock.bytesBase64 !== undefined) {
+        const { bytes, mimeType } = decodeAndValidateImageBase64(
+          rawBlock.bytesBase64,
+          rawBlock.mimeType,
+          this.maxAssetBytes,
+        );
+        const hash = sha256Hex(bytes);
+        stagedAssets.set(hash, bytes);
+        if (!page.assets[hash] && !stagedMeta.has(hash)) {
+          stagedMeta.set(hash, {
+            hash,
+            mimeType,
+            sizeBytes: bytes.byteLength,
+            ...(typeof rawBlock.width === "number" ? { width: rawBlock.width } : {}),
+            ...(typeof rawBlock.height === "number" ? { height: rawBlock.height } : {}),
+            uploadedBy: actor.actorId,
+            uploadedAt: now,
+          });
+        }
+        preparedBlocks.push({
+          type: "image",
+          assetHash: hash,
+          mimeType,
+          altText: typeof rawBlock.altText === "string" ? rawBlock.altText : "",
+          ...(rawBlock.blockId !== undefined ? { blockId: rawBlock.blockId } : {}),
+          ...(rawBlock.humanTouched !== undefined ? { humanTouched: rawBlock.humanTouched } : {}),
+          ...(typeof rawBlock.width === "number" ? { width: rawBlock.width } : {}),
+          ...(typeof rawBlock.height === "number" ? { height: rawBlock.height } : {}),
+          ...(typeof rawBlock.caption === "string" ? { caption: rawBlock.caption } : {}),
+        });
+      } else {
+        const rawHash = (rawBlock as { assetHash: string }).assetHash;
+        const normalizedHash = rawHash.toLowerCase();
+        const existingMeta =
+          stagedMeta.get(normalizedHash) ?? page.assets[normalizedHash] ?? page.assets[rawHash];
+        if (!existingMeta) {
+          return {
+            ok: false,
+            reason: `asset_not_found: Asset "${rawHash}" does not exist on this page.`,
+          };
+        }
+        if (rawBlock.mimeType !== undefined && rawBlock.mimeType !== existingMeta.mimeType) {
+          throw new PageAuthorityError(
+            "unsupported_media_type",
+            `Declared MIME type "${rawBlock.mimeType}" does not match stored asset MIME type "${existingMeta.mimeType}".`,
+            415,
+          );
+        }
+        preparedBlocks.push({
+          type: "image",
+          assetHash: existingMeta.hash,
+          mimeType: existingMeta.mimeType,
+          altText: typeof rawBlock.altText === "string" ? rawBlock.altText : "",
+          ...(rawBlock.blockId !== undefined ? { blockId: rawBlock.blockId } : {}),
+          ...(rawBlock.humanTouched !== undefined ? { humanTouched: rawBlock.humanTouched } : {}),
+          ...(typeof rawBlock.width === "number" ? { width: rawBlock.width } : {}),
+          ...(typeof rawBlock.height === "number" ? { height: rawBlock.height } : {}),
+          ...(typeof rawBlock.caption === "string" ? { caption: rawBlock.caption } : {}),
+        });
+      }
+    }
+
+    for (const [hash, bytes] of stagedAssets.entries()) {
+      pendingAssets.set(hash, bytes);
+    }
+    for (const [hash, meta] of stagedMeta.entries()) {
+      page.assets[hash] = meta;
+    }
+    return { ok: true, blocks: preparedBlocks };
+  }
+
   private execProposeBlockOp(
     page: PageDocumentState,
     actor: PageActor,
@@ -5448,6 +5693,7 @@ export class PageAuthorityStore {
       batchClaimedTableIds: Set<string>;
       batchClaimedRowIds: Map<string, Set<string>>;
     },
+    pendingAssets: Map<string, Buffer>,
   ): PageApplyItemResult {
     const forceProposal = op.forceProposal === true;
     const isHumanActor = actor.kind === "human";
@@ -5654,7 +5900,17 @@ export class PageAuthorityStore {
         }
       }
 
-      const normalized = op.draftBlocks.map((b) =>
+      const preparedDraft = this.prepareBlockInputsForPage(page, actor, op.draftBlocks, now, pendingAssets);
+      if (!preparedDraft.ok) {
+        return {
+          key: op.key,
+          op: op.op,
+          status: "rejected",
+          appliedLive: false,
+          reason: preparedDraft.reason,
+        };
+      }
+      const normalized = preparedDraft.blocks.map((b) =>
         normalizeNewBlock(b, actor.actorId, now, { humanTouched: isHumanActor }),
       );
       const blockIds = normalized.map((b) => b.blockId);
@@ -5787,7 +6043,17 @@ export class PageAuthorityStore {
         };
       }
     }
-    const normalizedBlock = normalizeNewBlock(op.block, actor.actorId, now, {
+    const preparedBlock = this.prepareBlockInputsForPage(page, actor, [op.block], now, pendingAssets);
+    if (!preparedBlock.ok) {
+      return {
+        key: op.key,
+        op: op.op,
+        status: "rejected",
+        appliedLive: false,
+        reason: preparedBlock.reason,
+      };
+    }
+    const normalizedBlock = normalizeNewBlock(preparedBlock.blocks[0]!, actor.actorId, now, {
       humanTouched: isHumanActor,
     });
     liveMutationState.batchClaimedBlockIds.add(normalizedBlock.blockId);
@@ -5866,11 +6132,117 @@ export class PageAuthorityStore {
     return { key: op.key, op: op.op, status: "delivered", proposalId };
   }
 
+  private execDeleteBlockOp(
+    page: PageDocumentState,
+    actor: PageActor,
+    op: Extract<PageApplyOp, { op: "delete_block" }>,
+    now: string,
+    liveMutationState: {
+      mutated: boolean;
+      changedBlockIds: Set<string>;
+      batchClaimedBlockIds: Set<string>;
+      batchClaimedTableIds: Set<string>;
+      batchClaimedRowIds: Map<string, Set<string>>;
+    },
+  ): PageApplyItemResult {
+    const forceProposal = op.forceProposal === true;
+    const isHumanActor = actor.kind === "human";
+    const targetIdx = page.blocks.findIndex((b) => b.blockId === op.blockId);
+    if (targetIdx < 0) {
+      return {
+        key: op.key,
+        op: op.op,
+        status: "missing_target",
+        reason: `Block "${op.blockId}" no longer exists.`,
+      };
+    }
+    const targetBlock = page.blocks[targetIdx]!;
+    const currentText = extractBlockText(targetBlock);
+    if (
+      (typeof op.expectedVersion === "number" && targetBlock.version !== op.expectedVersion) ||
+      (typeof op.expectedText === "string" && !currentText.includes(op.expectedText))
+    ) {
+      return {
+        key: op.key,
+        op: op.op,
+        status: "stale_target",
+        reason: `Target block "${op.blockId}" changed since agent read it.`,
+      };
+    }
+
+    const blockHumanTouched = isBlockHumanTouched(page, targetBlock);
+    const targetSummary = op.expectedText ?? (currentText || `[${targetBlock.type} block]`);
+    if (!forceProposal && (isHumanActor || !blockHumanTouched)) {
+      page.blocks.splice(targetIdx, 1);
+      if (isHumanActor) page.lastHumanEditAt = now;
+      this.markCommentsForDeletedBlock(page, targetBlock.blockId);
+      this.recheckPendingProposalsAgainstBlocks(page, [targetBlock.blockId], now);
+      liveMutationState.mutated = true;
+      liveMutationState.changedBlockIds.add(targetBlock.blockId);
+
+      const rev = this.appendRevision(page, {
+        kind: "agent_edit",
+        summary: op.rationale ?? `${actor.handle} deleted ${targetBlock.type} block`,
+        authors: [actor.handle],
+        reviewers: [],
+        createdBy: actor.actorId,
+      });
+      this.appendChange(page, {
+        kind: isHumanActor ? "human_edit" : "agent_edit",
+        actorId: actor.actorId,
+        actorHandle: actor.handle,
+        blockId: targetBlock.blockId,
+        quotedText: targetSummary,
+        revisionId: rev.revisionId,
+        summary: op.rationale ?? `${actor.handle} deleted ${targetBlock.type} block`,
+      });
+      return {
+        key: op.key,
+        op: op.op,
+        status: "delivered",
+        appliedLive: true,
+        blockIds: [targetBlock.blockId],
+        revisionId: rev.revisionId,
+      };
+    }
+
+    const proposalId = `prop_${randomUUID().slice(0, 12)}`;
+    const proposal: PageProposal = {
+      proposalId,
+      pageId: page.pageId,
+      kind: "block_deletion",
+      status: "pending",
+      authorId: actor.actorId,
+      authorHandle: actor.handle,
+      authorKind: actor.kind,
+      ...(op.requesterId ? { requesterId: op.requesterId } : {}),
+      ...(op.rationale ? { rationale: op.rationale } : {}),
+      ...(op.answerFor ? { answerFor: deepClone(op.answerFor) } : {}),
+      blockId: targetBlock.blockId,
+      expectedVersion: op.expectedVersion ?? targetBlock.version,
+      expectedText: targetSummary,
+      createdAt: now,
+      updatedAt: now,
+    };
+    page.proposals[proposalId] = proposal;
+    this.appendChange(page, {
+      kind: "proposal_created",
+      actorId: actor.actorId,
+      actorHandle: actor.handle,
+      blockId: targetBlock.blockId,
+      quotedText: targetSummary,
+      proposalId,
+      summary: `${actor.handle} proposed deleting a ${targetBlock.type} block`,
+    });
+    return { key: op.key, op: op.op, status: "delivered", proposalId };
+  }
+
   private execUpdateDraftOp(
     page: PageDocumentState,
     actor: PageActor,
     op: Extract<PageApplyOp, { op: "update_draft" }>,
     now: string,
+    pendingAssets: Map<string, Buffer>,
   ): PageApplyItemResult {
     const proposal = page.proposals[op.proposalId];
     if (!proposal || proposal.kind !== "draft_section") {
@@ -5902,13 +6274,33 @@ export class PageAuthorityStore {
     const blocks = deepClone(proposal.draftBlocks ?? []);
     const isHumanActor = actor.kind === "human";
     if (op.blocks) {
+      const prepared = this.prepareBlockInputsForPage(page, actor, op.blocks, now, pendingAssets);
+      if (!prepared.ok) {
+        return {
+          key: op.key,
+          op: op.op,
+          status: "rejected",
+          appliedLive: false,
+          reason: prepared.reason,
+        };
+      }
       blocks.length = 0;
-      for (const b of op.blocks) {
+      for (const b of prepared.blocks) {
         blocks.push(normalizeNewBlock(b, actor.actorId, now, { humanTouched: isHumanActor }));
       }
     }
     if (op.appendBlock) {
-      blocks.push(normalizeNewBlock(op.appendBlock, actor.actorId, now, { humanTouched: isHumanActor }));
+      const prepared = this.prepareBlockInputsForPage(page, actor, [op.appendBlock], now, pendingAssets);
+      if (!prepared.ok) {
+        return {
+          key: op.key,
+          op: op.op,
+          status: "rejected",
+          appliedLive: false,
+          reason: prepared.reason,
+        };
+      }
+      blocks.push(normalizeNewBlock(prepared.blocks[0]!, actor.actorId, now, { humanTouched: isHumanActor }));
     }
     if (op.patchTableCell) {
       const tblBlock = blocks.find(
@@ -6533,6 +6925,68 @@ export class PageAuthorityStore {
           draft.blocks.push(blk);
         }
         appliedAny = true;
+      } else if (proposal.kind === "block_deletion" && proposal.blockId) {
+        if (proposal.status === "stale") {
+          return {
+            ok: false,
+            status: "stale_target",
+            proposalId: proposal.proposalId,
+            decisionOpId: params.decisionOpId,
+            deduplicated: false,
+            message: proposal.staleInfo?.reason ?? "Target block changed since this deletion was proposed.",
+            seq: draft.seq,
+          };
+        }
+        const blkIdx = draft.blocks.findIndex((b) => b.blockId === proposal.blockId);
+        if (blkIdx < 0) {
+          proposal.status = "stale";
+          proposal.staleInfo = {
+            reason: "Target block was already deleted.",
+            originalQuote: proposal.expectedText ?? "",
+            markedAt: now,
+          };
+          this.commitPageTransaction(draft, draftDoc);
+          return {
+            ok: false,
+            status: "missing_target",
+            proposalId: proposal.proposalId,
+            decisionOpId: params.decisionOpId,
+            deduplicated: false,
+            message: "Target block no longer exists.",
+            seq: draft.seq,
+          };
+        }
+        const blk = draft.blocks[blkIdx]!;
+        const liveText = extractBlockText(blk);
+        if (typeof proposal.expectedVersion === "number" && blk.version !== proposal.expectedVersion) {
+          proposal.status = "stale";
+          proposal.staleInfo = {
+            reason: "Target block changed before Keep.",
+            originalQuote: proposal.expectedText ?? "",
+            currentText: liveText,
+            markedAt: now,
+          };
+          this.commitPageTransaction(draft, draftDoc);
+          return {
+            ok: false,
+            status: "stale_target",
+            proposalId: proposal.proposalId,
+            decisionOpId: params.decisionOpId,
+            deduplicated: false,
+            message: "Target block changed before Keep.",
+            seq: draft.seq,
+          };
+        }
+        draft.blocks.splice(blkIdx, 1);
+        this.markCommentsForDeletedBlock(draft, blk.blockId);
+        appliedAny = true;
+
+        staleProposalIds = this.recheckPendingProposalsAgainstBlocks(
+          draft,
+          [blk.blockId],
+          now,
+          proposal.proposalId,
+        );
       } else if (proposal.kind === "draft_section" && proposal.draftBlocks) {
         if (
           typeof params.expectedDraftVersion === "number" &&
@@ -7614,10 +8068,25 @@ export class PageAuthorityStore {
         413,
       );
     }
+    const detectedMime = detectImageMimeType(params.bytes);
+    if (!detectedMime) {
+      throw new PageAuthorityError(
+        "unsupported_media_type",
+        "Asset bytes do not match a supported image format (PNG, JPEG, WebP, GIF).",
+        415,
+      );
+    }
+    if (detectedMime !== params.mimeType) {
+      throw new PageAuthorityError(
+        "unsupported_media_type",
+        `Asset bytes (${detectedMime}) do not match declared MIME type "${params.mimeType}".`,
+        415,
+      );
+    }
 
     return this.withPageLock(pageId, () => {
       const page = this.requirePage(pageId);
-      this.assertAccess(actor, page, "human_edit");
+      this.assertAccess(actor, page, "agent_write");
       this.assertNotArchived(page);
 
       const hash = sha256Hex(params.bytes);
@@ -7711,7 +8180,11 @@ export class PageAuthorityStore {
           break;
         case "image":
           referencedAssetHashes.add(blk.assetHash);
-          lines.push(`![${blk.altText}](assets/${blk.assetHash})`, "");
+          lines.push(`![${blk.altText}](assets/${blk.assetHash})`);
+          if (blk.caption) {
+            lines.push(`*${blk.caption}*`);
+          }
+          lines.push("");
           break;
         case "table": {
           if (blk.table.title) lines.push(`### ${blk.table.title}`, "");
@@ -8110,10 +8583,20 @@ export class PageAuthorityStore {
 
     for (const prop of Object.values(page.proposals)) {
       if (prop.proposalId === excludeProposalId || prop.status !== "pending") continue;
-      if (prop.kind === "wording_suggestion" && prop.blockId && changedSet.has(prop.blockId)) {
+      if (
+        (prop.kind === "wording_suggestion" || prop.kind === "block_deletion") &&
+        prop.blockId &&
+        changedSet.has(prop.blockId)
+      ) {
         const blk = page.blocks.find((b) => b.blockId === prop.blockId);
         const currentText = blk ? extractBlockText(blk) : undefined;
-        if (!blk || (prop.expectedText && !currentText!.includes(prop.expectedText))) {
+        const staleDueToText =
+          prop.kind === "wording_suggestion" && Boolean(prop.expectedText && !currentText?.includes(prop.expectedText));
+        const staleDueToVersion =
+          prop.kind === "block_deletion" &&
+          typeof prop.expectedVersion === "number" &&
+          Boolean(blk && blk.version !== prop.expectedVersion);
+        if (!blk || staleDueToText || staleDueToVersion) {
           prop.status = "stale";
           prop.updatedAt = now;
           prop.staleInfo = {

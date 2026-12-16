@@ -299,7 +299,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: "page_apply",
     description:
-      "Submit a bounded atomic batch of Living Page ops (propose_edit, propose_block, update_draft, comment, ask_peer) under one opId. Pass pageId, plain threadId, or omit both when you have a single unambiguous active thread.",
+      "Submit a bounded atomic batch of Living Page ops (propose_edit, propose_block, delete_block, update_draft, comment, ask_peer) under one opId. Pass pageId, plain threadId, or omit both when you have a single unambiguous active thread.",
     inputSchema: {
       type: "object",
       properties: {
@@ -325,7 +325,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
           type: "array",
           items: { type: "object" },
           description:
-            "Ordered list of typed write ops; each op needs `{ key, op, ... }` where `op` is `propose_block` (`block` or `draftBlocks`), `propose_edit` (`blockId`+`expectedVersion`+`proposedText`, or `tableId`+`cells`), `update_draft` (`proposalId`, `expectedDraftVersion`, `blocks` or `appendBlock`), `comment`, or `ask_peer`. Supported block `type` values: `paragraph` (`{ type:'paragraph', text }`), `heading` (`{ type:'heading', level:1|2|3, text }`), `list` (`{ type:'list', items:string[] }`), `callout` (`{ type:'callout', tone, text }`), `code` (`{ type:'code', language, code }`), `diagram` (`{ type:'diagram', format, source }`), `table` (`{ type:'table', table }`).",
+            "Ordered list of typed write ops; each op needs `{ key, op, ... }` where `op` is `propose_block` (`block`, `draftBlocks`, or `tableRow`), `propose_edit` (`blockId`+`expectedVersion`+`proposedText`, or `tableId`+`cells`), `delete_block` (`blockId`, optional `expectedVersion`, `expectedText`, `rationale`, `forceProposal`), `update_draft` (`proposalId`, `expectedDraftVersion`, `blocks` or `appendBlock`), `comment`, or `ask_peer`. Supported block `type` values: `paragraph` (`{ type:'paragraph', text }`), `heading` (`{ type:'heading', level:1|2|3, text }`), `list` (`{ type:'list', ordered?:boolean, items:string[] }`), `callout` (`{ type:'callout', tone, text }`), `code` (`{ type:'code', language, code }`), `diagram` (`{ type:'diagram', format, source, textEquivalent }`), `image` (`{ type:'image', filePath|bytesBase64|assetHash, altText, caption?, mimeType?, width?, height? }` — PNG/JPEG/WebP/GIF up to 10 MB; `filePath` is resolved locally relative to your session cwd), `table` (`{ type:'table', table }`).",
         },
         requesterId: { type: "string", description: "Optional human requester actorId." },
       },

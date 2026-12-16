@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
+  ImageBlock,
   PageAsk,
   PageAskTask,
   PageCommentThread,
@@ -420,7 +421,12 @@ export function SideRail({
             {proposals.length === 0 ? (
               <div className="lp-muted">No agent proposals yet.</div>
             ) : (
-              proposals.map((prop) => (
+              proposals.map((prop) => {
+                const previewImages: ImageBlock[] = [
+                  ...(prop.proposedBlock?.type === "image" ? [prop.proposedBlock] : []),
+                  ...(prop.draftBlocks ?? []).filter((b): b is ImageBlock => b.type === "image"),
+                ];
+                return (
                 <article key={prop.proposalId} className="lp-card">
                   <div className="lp-card-head">
                     <strong>{prop.authorHandle}</strong>
@@ -436,13 +442,31 @@ export function SideRail({
                       {prop.status}
                     </span>
                   </div>
-                  <div className="lp-muted">{prop.kind.replace(/_/g, " ")}</div>
+                  <div className="lp-muted">
+                    {prop.kind === "block_deletion" ? "Delete block" : prop.kind.replace(/_/g, " ")}
+                  </div>
                   {prop.rationale ? <div>{prop.rationale}</div> : null}
                   {prop.expectedText !== undefined ? (
                     <div className="lp-diff-before">- {prop.expectedText}</div>
                   ) : null}
                   {prop.proposedText !== undefined ? (
                     <div className="lp-diff-after">+ {prop.proposedText}</div>
+                  ) : null}
+                  {previewImages.length > 0 ? (
+                    <div className="lp-proposal-images">
+                      {previewImages.map((img) => (
+                        <figure key={img.blockId} className="lp-proposal-image">
+                          <img
+                            className="lp-proposal-image-preview"
+                            src={`/api/pages/${encodeURIComponent(page.pageId)}/assets/${encodeURIComponent(img.assetHash)}`}
+                            alt={img.altText}
+                          />
+                          {img.caption ? (
+                            <figcaption className="lp-muted lp-image-caption">{img.caption}</figcaption>
+                          ) : null}
+                        </figure>
+                      ))}
+                    </div>
                   ) : null}
                   {prop.tableCellItems && prop.tableCellItems.length > 0 ? (
                     <div className="lp-mono">
@@ -491,7 +515,8 @@ export function SideRail({
                     </div>
                   ) : null}
                 </article>
-              ))
+                );
+              })
             )}
           </>
         ) : null}

@@ -95,8 +95,8 @@ The right-hand collaboration rail exposes five tabs—**Review**, **Asks**, **Co
 
 ### Proposals (**Review** Tab)
 
-- **Kinds:** `wording_suggestion`, `block_proposal`, `draft_section` (iteratively updatable via `update_draft`), `table_cells`, and `table_row`.
-- **Review flow:** Editors see inline before/after diffs (or cell-by-cell transitions) with the agent's rationale and click **Accept** (`keep`), **Reject** (`decline`), or **Accept all pending (N)**. Table-cell proposals also support per-item decisions via `itemIds`.
+- **Kinds:** `wording_suggestion`, `block_proposal`, `block_deletion`, `draft_section` (iteratively updatable via `update_draft`), `table_cells`, and `table_row`.
+- **Review flow:** Editors see inline before/after diffs, image previews for staged image blocks, delete targets for `block_deletion`, or cell-by-cell transitions with the agent's rationale and click **Accept** (`keep`), **Reject** (`decline`), or **Accept all pending (N)**. Table-cell proposals also support per-item decisions via `itemIds`.
 - **Stale protection:** If a block or cell changes before review, proposals are marked `stale` with `staleInfo` preserving the original quote and current text rather than blindly clobbering human edits.
 
 ### Comments (**Comments** Tab)
@@ -151,8 +151,9 @@ Submits an ordered batch of up to **100 operations** under one caller-chosen ide
 | `op` | Purpose |
 | --- | --- |
 | `propose_edit` | Propose a `wording_suggestion` on a text block (`blockId`, `expectedText`, `expectedVersion`, `proposedText`) or a `table_cells` batch (`tableId`, `cells[]` with `expectedValue`, `expectedType`, `expectedVersion?`, `proposedValue`). |
-| `propose_block` | Propose inserting a new block (`block`), appending a complete table row (`tableRow`), or starting a multi-block `draft_section` (`draftBlocks`). |
-| `update_draft` | Update an existing `draft_section` (`proposalId`, `expectedDraftVersion`) by replacing blocks, appending a block, patching a table cell, or adding a table row. |
+| `propose_block` | Insert or propose a new block (`block`), append a complete table row (`tableRow`), or start a multi-block `draft_section` (`draftBlocks`). Image blocks accept `{ type: "image", filePath \| bytesBase64 \| assetHash, altText, caption?, mimeType?, width?, height? }` (PNG, JPEG, WebP, GIF up to 10 MB; `filePath` is resolved locally by `hq2d`/CLI and rejected directly by the HTTP authority). |
+| `delete_block` | Delete a block (`blockId`, optional `expectedVersion`, `expectedText`, `rationale`, `forceProposal`). Applies live on non-human-touched blocks (or for human editors), and stages a `block_deletion` proposal when an agent targets a human-touched block or sets `forceProposal: true`. |
+| `update_draft` | Update an existing `draft_section` (`proposalId`, `expectedDraftVersion`) by replacing blocks, appending a block (including image blocks), patching a table cell, or adding a table row. |
 | `comment` | Create a comment thread, reply to `commentThreadId`, or post a clarifying question (`isClarification: true`, `askId`). |
 | `ask_peer` | Create a targeted Ask for one or more admitted peers (`recipientIds`, `instruction`, optional `blockId`/`tableId`/`targetRowIds`/`proposalId`/`refOpKey`/`parentAskId`). |
 

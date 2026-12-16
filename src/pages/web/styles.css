@@ -423,6 +423,34 @@ html, body {
   display: block;
 }
 
+.lp-image-caption,
+figure.lp-block-card figcaption {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--lp-muted);
+}
+
+.lp-proposal-images {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lp-proposal-image {
+  margin: 0;
+}
+
+.lp-proposal-image-preview {
+  max-width: 100%;
+  max-height: 180px;
+  object-fit: contain;
+  border-radius: 6px;
+  border: 1px solid var(--lp-border);
+  background: var(--lp-paper);
+  display: block;
+}
+
 /* First-class Table */
 .lp-table-controls {
   display: flex;

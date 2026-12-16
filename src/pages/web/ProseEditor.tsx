@@ -115,7 +115,7 @@ function StructuredBlockNodeView(props: NodeViewProps): React.ReactElement {
             src={`/api/pages/${encodeURIComponent(ctx.pageId)}/assets/${encodeURIComponent(blk.assetHash)}`}
             alt={blk.altText}
           />
-          {blk.caption ? <figcaption className="lp-muted">{blk.caption}</figcaption> : null}
+          {blk.caption ? <figcaption className="lp-muted lp-image-caption">{blk.caption}</figcaption> : null}
         </figure>
       </NodeViewWrapper>
     );

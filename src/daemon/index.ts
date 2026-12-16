@@ -1,4 +1,6 @@
 import { findSessionTarget } from "../shared/session-target.js";
+import { resolveLocalImagePathsInPageApplyOps } from "./page-images.js";
+export { resolveLocalImagePathsInPageApplyOps };
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -972,8 +974,10 @@ export class Hq2Daemon {
           threadBinding: params.threadBinding,
           callerSessionId: session.id,
         });
+        const resolvedOps = resolveLocalImagePathsInPageApplyOps(params.ops, session.cwd || process.cwd());
         const resolvedParams: PageApplyRequest = {
           ...params,
+          ops: resolvedOps,
           ...(target.pageId ? { pageId: target.pageId } : {}),
           ...(target.threadBinding ? { threadBinding: target.threadBinding } : {}),
         };
@@ -23224,11 +23228,20 @@ export class Hq2Daemon {
               : undefined,
           callerSessionId,
         });
+        const callerSession = callerSessionId
+          ? this.state.sessions.find((s) => s.id === callerSessionId)
+          : undefined;
+        const imageBaseDir =
+          typeof p.cwd === "string" && p.cwd.trim()
+            ? p.cwd.trim()
+            : callerSession?.cwd || process.cwd();
+        const rawOps = Array.isArray(p.ops) ? (p.ops as PageApplyOp[]) : [];
+        const resolvedOps = resolveLocalImagePathsInPageApplyOps(rawOps, imageBaseDir);
         const applyReq: PageApplyRequest = {
           ...(target.pageId ? { pageId: target.pageId } : {}),
           ...(target.threadBinding ? { threadBinding: target.threadBinding } : {}),
           opId: String(p.opId ?? ""),
-          ops: Array.isArray(p.ops) ? (p.ops as PageApplyOp[]) : [],
+          ops: resolvedOps,
           ...(typeof p.requesterId === "string" ? { requesterId: p.requesterId } : {}),
         };
         const receipt = await this.dispatchPageAuthority<PageApplyReceipt>(

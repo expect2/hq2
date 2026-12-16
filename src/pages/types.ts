@@ -254,12 +254,35 @@ export type PageBlock =
 
 export type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
-export type PageBlockInput = DistributiveOmit<
-  PageBlock,
-  "blockId" | "version" | "updatedAt" | "updatedBy"
-> & {
+export interface ImageBlockInputBase {
+  type: "image";
   blockId?: string;
-};
+  humanTouched?: boolean;
+  altText: string;
+  mimeType?: AllowedImageMimeType;
+  width?: number;
+  height?: number;
+  caption?: string;
+}
+
+export type ImageBlockInput =
+  | (ImageBlockInputBase & { assetHash: string; bytesBase64?: never; filePath?: never })
+  | (ImageBlockInputBase & { bytesBase64: string; assetHash?: never; filePath?: never })
+  | (ImageBlockInputBase & {
+      /** Caller/CLI/MCP-only local file path; resolved to `bytesBase64` by `hq2d`/CLI and rejected by `PageAuthorityStore`. */
+      filePath: string;
+      assetHash?: never;
+      bytesBase64?: never;
+    });
+
+export type PageBlockInput =
+  | (DistributiveOmit<
+      Exclude<PageBlock, ImageBlock>,
+      "blockId" | "version" | "updatedAt" | "updatedBy"
+    > & {
+      blockId?: string;
+    })
+  | ImageBlockInput;
 
 export type AllowedImageMimeType = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
 
@@ -280,6 +303,7 @@ export interface PageAssetMeta {
 export type ProposalKind =
   | "wording_suggestion"
   | "block_proposal"
+  | "block_deletion"
   | "draft_section"
   | "table_cells"
   | "table_row";
@@ -754,6 +778,17 @@ export interface ProposeBlockOp extends PageApplyOpBase {
   requesterId?: string;
 }
 
+export interface DeleteBlockOp extends PageApplyOpBase {
+  op: "delete_block";
+  blockId: string;
+  expectedVersion?: number;
+  expectedText?: string;
+  rationale?: string;
+  /** When true, always stage a `block_deletion` proposal for human review. Defaults to false. */
+  forceProposal?: boolean;
+  requesterId?: string;
+}
+
 export interface UpdateDraftOp extends PageApplyOpBase {
   op: "update_draft";
   proposalId: string;
@@ -812,6 +847,7 @@ export interface AskPeerOp extends PageApplyOpBase {
 export type PageApplyOp =
   | ProposeEditOp
   | ProposeBlockOp
+  | DeleteBlockOp
   | UpdateDraftOp
   | CommentOp
   | AskPeerOp;

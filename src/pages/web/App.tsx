@@ -3,6 +3,7 @@ import type { PageBlock, PageReadResult } from "../types.js";
 import {
   pageApi,
   PageRoomClient,
+  uint8ToBase64,
   type QuarantinedDraftSnapshot,
   type RoomEventMessage,
 } from "./api.js";
@@ -302,24 +303,27 @@ export function LivingPageApp({
 
   const handleUploadImage = useCallback(async (file: File) => {
     if (!canEdit) return;
-    const buf = await file.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    let binary = "";
-    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
-    const meta = await pageApi.uploadAsset(pageId, btoa(binary), file.type || "image/png");
-    await pageApi.mutateBlocks(pageId, {
-      addBlocks: [
-        {
-          block: {
-            type: "image",
-            assetHash: meta.hash,
-            altText: file.name || "Uploaded image",
-            mimeType: meta.mimeType,
+    try {
+      setLoadError(null);
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      const meta = await pageApi.uploadAsset(pageId, uint8ToBase64(bytes), file.type || "image/png");
+      await pageApi.mutateBlocks(pageId, {
+        addBlocks: [
+          {
+            block: {
+              type: "image",
+              assetHash: meta.hash,
+              altText: file.name || "Uploaded image",
+              mimeType: meta.mimeType,
+            },
           },
-        },
-      ],
-    });
-    await refreshPage();
+        ],
+      });
+      await refreshPage();
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Failed to upload image.");
+    }
   }, [canEdit, pageId, refreshPage]);
 
   const handleCopyRecoveryJson = async () => {

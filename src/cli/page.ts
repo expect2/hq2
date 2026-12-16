@@ -2,11 +2,16 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Hq2Client } from "../daemon/client.js";
 import {
+  resolveLocalImagePathsInPageApplyOps,
+  resolveRelativeImagePathsInPageApplyOps,
+} from "../daemon/page-images.js";
+import {
   acquireExclusiveAuthorityClaim,
   PageAuthorityServer,
   PageAuthorityStore,
   readLiveAuthorityLock,
   readOrCreateOperatorSecret,
+  type PageApplyOp,
   type PageBackupBundle,
 } from "../pages/index.js";
 import { getHq2Paths } from "../shared/paths.js";
@@ -364,11 +369,19 @@ export async function runPageCli(rest: string[], deps?: PageCliDeps): Promise<vo
         payload.workspaceId = flags.get("workspace");
       }
       if (remoteUrl && remoteToken) {
+        if (Array.isArray(payload.ops)) {
+          payload.ops = resolveLocalImagePathsInPageApplyOps(payload.ops as PageApplyOp[], process.cwd());
+        }
         const res = await callRemotePageServer(remoteUrl, remoteToken, "POST", "/api/pages/apply", payload);
         out(JSON.stringify(res, null, 2));
         return;
       }
-      const res = await withDaemonClient((c) => c.call("page.apply", { ...payload, ...callerMeta }));
+      if (Array.isArray(payload.ops)) {
+        payload.ops = resolveRelativeImagePathsInPageApplyOps(payload.ops as PageApplyOp[], process.cwd());
+      }
+      const res = await withDaemonClient((c) =>
+        c.call("page.apply", { ...payload, cwd: process.cwd(), ...callerMeta }),
+      );
       out(JSON.stringify(res, null, 2));
       return;
     }
