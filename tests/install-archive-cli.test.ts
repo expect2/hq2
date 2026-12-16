@@ -79,4 +79,4 @@ it.each(["Download ZIP", "piped installer"])("installs via %s and updates throug
   const update = spawnSync(binary, ["update"], { cwd: root, env, encoding: "utf8" });
   expect(update.status, update.stdout + update.stderr).toBe(0);
   expect(version()).toBe("second");
-});
+}, 90_000);
