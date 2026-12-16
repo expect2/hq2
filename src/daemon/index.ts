@@ -23232,9 +23232,8 @@ export class Hq2Daemon {
           ? this.state.sessions.find((s) => s.id === callerSessionId)
           : undefined;
         const imageBaseDir =
-          typeof p.cwd === "string" && p.cwd.trim()
-            ? p.cwd.trim()
-            : callerSession?.cwd || process.cwd();
+          callerSession?.cwd ||
+          (typeof p.cwd === "string" && p.cwd.trim() ? p.cwd.trim() : process.cwd());
         const rawOps = Array.isArray(p.ops) ? (p.ops as PageApplyOp[]) : [];
         const resolvedOps = resolveLocalImagePathsInPageApplyOps(rawOps, imageBaseDir);
         const applyReq: PageApplyRequest = {

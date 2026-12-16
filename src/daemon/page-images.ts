@@ -1,5 +1,5 @@
-import { readFileSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 import { DEFAULT_MAX_ASSET_BYTES, detectImageMimeType } from "../pages/store.js";
 import {
   PageAuthorityError,
@@ -30,9 +30,46 @@ function resolveImageBlockLocalFile(
     );
   }
   const resolvedPath = resolve(baseDir, raw.filePath.trim());
+  let realBase: string;
+  try {
+    realBase = realpathSync(baseDir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    throw new PageAuthorityError(
+      "image_file_not_found",
+      `Cannot resolve workspace directory "${baseDir}"${code ? ` (${code})` : ""}.`,
+      400,
+    );
+  }
+  let realFile: string;
+  try {
+    realFile = realpathSync(resolvedPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    throw new PageAuthorityError(
+      "image_file_not_found",
+      `Cannot read image file "${resolvedPath}"${code ? ` (${code})` : ""}.`,
+      400,
+    );
+  }
+  const rel = relative(realBase, realFile);
+  if (
+    !rel ||
+    rel === "." ||
+    rel === ".." ||
+    rel.startsWith("../") ||
+    rel.startsWith("..\\") ||
+    isAbsolute(rel)
+  ) {
+    throw new PageAuthorityError(
+      "image_path_outside_workspace",
+      `Image filePath "${raw.filePath.trim()}" resolves outside the allowed workspace directory.`,
+      403,
+    );
+  }
   let st;
   try {
-    st = statSync(resolvedPath);
+    st = statSync(realFile);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     throw new PageAuthorityError(
@@ -60,7 +97,7 @@ function resolveImageBlockLocalFile(
   }
   let bytes: Buffer;
   try {
-    bytes = readFileSync(resolvedPath);
+    bytes = readFileSync(realFile);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     throw new PageAuthorityError(

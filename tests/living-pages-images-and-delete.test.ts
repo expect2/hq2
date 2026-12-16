@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
@@ -443,34 +443,98 @@ describe("Living Pages image support & safe delete_block", () => {
     expect(afterUnknown.blocks.some((b) => b.blockId === "blk-broken")).toBe(false);
   });
 
-  it("resolves local filePath (relative to session.cwd and absolute) in daemon & CLI and rejects non-images", async () => {
+  it("resolves local filePath within workspace containment (relative & in-workspace absolute), blocks traversal/symlinks/spoofed cwd, and rejects non-images", async () => {
     const hq2Home = makeTempDir("hq2-img-daemon-home-");
-    const sessionCwd = makeTempDir("hq2-img-session-cwd-");
-    const externalDir = makeTempDir("hq2-img-external-");
+    const parentTmp = makeTempDir("hq2-img-workspace-parent-");
+    const sessionCwd = join(parentTmp, "workspace");
+    const externalDir = join(parentTmp, "external");
 
     mkdirSync(join(sessionCwd, "shots"), { recursive: true });
+    mkdirSync(join(sessionCwd, "nested"), { recursive: true });
+    mkdirSync(externalDir, { recursive: true });
+
     writeFileSync(join(sessionCwd, "shots", "diagram.png"), VALID_PNG_BYTES);
-    const absGifPath = join(externalDir, "demo.gif");
-    writeFileSync(absGifPath, VALID_GIF_BYTES);
+    const inWorkspaceAbsGifPath = join(sessionCwd, "nested", "demo.gif");
+    writeFileSync(inWorkspaceAbsGifPath, VALID_GIF_BYTES);
     const badTextPath = join(sessionCwd, "shots", "not-an-image.png");
     writeFileSync(badTextPath, "not actually a png");
 
-    // Direct helper unit check
-    const resolved = resolveLocalImagePathsInPageApplyOps(
+    // Outside-workspace fixtures for containment checks
+    const outsideSiblingPath = join(parentTmp, "outside-sibling.png");
+    writeFileSync(outsideSiblingPath, VALID_PNG_BYTES);
+    const outsideAbsPath = join(externalDir, "outside.png");
+    writeFileSync(outsideAbsPath, VALID_PNG_BYTES);
+    const escapeSymlinkPath = join(sessionCwd, "shots", "escape-link.png");
+    symlinkSync(outsideAbsPath, escapeSymlinkPath);
+
+    // Direct helper unit checks: valid relative & in-workspace absolute paths succeed
+    const resolvedRel = resolveLocalImagePathsInPageApplyOps(
       [
         {
           key: "img1",
           op: "propose_block",
           block: { type: "image", filePath: "shots/diagram.png", altText: "Rel PNG" },
         },
+        {
+          key: "img2",
+          op: "propose_block",
+          block: { type: "image", filePath: inWorkspaceAbsGifPath, altText: "In-workspace Abs GIF" },
+        },
       ],
       sessionCwd,
     );
-    const resolvedBlk = (resolved[0] as { block?: Record<string, unknown> }).block!;
-    expect(resolvedBlk.filePath).toBeUndefined();
-    expect(resolvedBlk.mimeType).toBe("image/png");
-    expect(resolvedBlk.bytesBase64).toBe(VALID_PNG_BYTES.toString("base64"));
+    const resolvedBlk1 = (resolvedRel[0] as { block?: Record<string, unknown> }).block!;
+    expect(resolvedBlk1.filePath).toBeUndefined();
+    expect(resolvedBlk1.mimeType).toBe("image/png");
+    expect(resolvedBlk1.bytesBase64).toBe(VALID_PNG_BYTES.toString("base64"));
+    const resolvedBlk2 = (resolvedRel[1] as { block?: Record<string, unknown> }).block!;
+    expect(resolvedBlk2.filePath).toBeUndefined();
+    expect(resolvedBlk2.mimeType).toBe("image/gif");
+    expect(resolvedBlk2.bytesBase64).toBe(VALID_GIF_BYTES.toString("base64"));
 
+    // (a) Relative traversal `../outside-sibling.png` rejected 403
+    expect(() =>
+      resolveLocalImagePathsInPageApplyOps(
+        [
+          {
+            key: "esc_rel",
+            op: "propose_block",
+            block: { type: "image", filePath: "../outside-sibling.png", altText: "Traversal" },
+          },
+        ],
+        sessionCwd,
+      ),
+    ).toThrow(expect.objectContaining({ code: "image_path_outside_workspace", statusCode: 403 }));
+
+    // (b) Out-of-workspace absolute path rejected 403
+    expect(() =>
+      resolveLocalImagePathsInPageApplyOps(
+        [
+          {
+            key: "esc_abs",
+            op: "propose_block",
+            block: { type: "image", filePath: outsideAbsPath, altText: "Outside abs" },
+          },
+        ],
+        sessionCwd,
+      ),
+    ).toThrow(expect.objectContaining({ code: "image_path_outside_workspace", statusCode: 403 }));
+
+    // (c) Symlink inside baseDir pointing outside baseDir rejected 403
+    expect(() =>
+      resolveLocalImagePathsInPageApplyOps(
+        [
+          {
+            key: "esc_symlink",
+            op: "propose_block",
+            block: { type: "image", filePath: "shots/escape-link.png", altText: "Symlink escape" },
+          },
+        ],
+        sessionCwd,
+      ),
+    ).toThrow(expect.objectContaining({ code: "image_path_outside_workspace", statusCode: 403 }));
+
+    // Non-image file rejected 415
     expect(() =>
       resolveLocalImagePathsInPageApplyOps(
         [
@@ -482,9 +546,9 @@ describe("Living Pages image support & safe delete_block", () => {
         ],
         sessionCwd,
       ),
-    ).toThrow(/not a supported image/i);
+    ).toThrow(expect.objectContaining({ code: "unsupported_media_type", statusCode: 415 }));
 
-    // End-to-end through Hq2Daemon (RPC page.apply with callerSessionId -> uses session.cwd)
+    // End-to-end through Hq2Daemon (RPC page.apply with callerSessionId -> anchored to session.cwd)
     const daemon = new Hq2Daemon({
       hq2Home,
       registry: makeFakeRegistry(),
@@ -531,8 +595,8 @@ describe("Living Pages image support & safe delete_block", () => {
           block: {
             blockId: "blk-abs-gif",
             type: "image",
-            filePath: absGifPath,
-            altText: "Absolute GIF",
+            filePath: inWorkspaceAbsGifPath,
+            altText: "In-workspace Absolute GIF",
           },
         },
       ],
@@ -547,6 +611,55 @@ describe("Living Pages image support & safe delete_block", () => {
     expect(imgBlocks).toHaveLength(2);
     expect(imgBlocks[0]?.mimeType).toBe("image/png");
     expect(imgBlocks[1]?.mimeType).toBe("image/gif");
+
+    // Agent session CANNOT override imageBaseDir via `p.cwd` to escape `callerSession.cwd`
+    await expect(
+      daemon.handleRpcRequest("page.apply", {
+        callerSessionId: writer.id,
+        cwd: externalDir,
+        pageId: receipt.pageId,
+        opId: "op-daemon-spoof-cwd",
+        ops: [
+          {
+            key: "spoof",
+            op: "propose_block",
+            block: { type: "image", filePath: "outside.png", altText: "Spoofed cwd" },
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: "image_file_not_found", statusCode: 400 });
+
+    await expect(
+      daemon.handleRpcRequest("page.apply", {
+        callerSessionId: writer.id,
+        cwd: externalDir,
+        pageId: receipt.pageId,
+        opId: "op-daemon-spoof-abs",
+        ops: [
+          {
+            key: "spoof_abs",
+            op: "propose_block",
+            block: { type: "image", filePath: outsideAbsPath, altText: "Spoofed abs" },
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: "image_path_outside_workspace", statusCode: 403 });
+
+    // Symlink escape through daemon RPC rejected 403
+    await expect(
+      daemon.handleRpcRequest("page.apply", {
+        callerSessionId: writer.id,
+        pageId: receipt.pageId,
+        opId: "op-daemon-symlink-esc",
+        ops: [
+          {
+            key: "sym",
+            op: "propose_block",
+            block: { type: "image", filePath: "shots/escape-link.png", altText: "Symlink" },
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: "image_path_outside_workspace", statusCode: 403 });
 
     // Non-image file rejected through daemon RPC
     await expect(
@@ -577,7 +690,7 @@ describe("Living Pages image support & safe delete_block", () => {
             {
               key: "cli_gif",
               op: "propose_block",
-              block: { type: "image", filePath: absGifPath, altText: "CLI GIF" },
+              block: { type: "image", filePath: inWorkspaceAbsGifPath, altText: "CLI GIF" },
             },
           ],
         }),
@@ -776,6 +889,210 @@ describe("Living Pages image support & safe delete_block", () => {
       if (child instanceof Y.XmlElement) fragIds2.push(String(child.getAttribute("blockId") ?? ""));
     }
     expect(fragIds2).toEqual(["blk-real-png"]);
+  });
+
+  it("retrying page_apply with the same opId (image bytesBase64 + delete_block) deduplicates cleanly with zero duplicate image blocks", async () => {
+    const dataDir = makeTempDir("hq2-pages-idempotent-img-");
+    const store = new PageAuthorityStore({ dataDir });
+    const { pageId, agentActor } = await setupPrivatePageWithMembers(store);
+
+    await store.pageApply(agentActor, {
+      pageId,
+      opId: "op-seed-ph",
+      ops: [
+        {
+          key: "ph",
+          op: "propose_block",
+          block: { blockId: "blk-ph", type: "paragraph", text: "[Image: latency chart]" },
+        },
+      ],
+    });
+
+    const replaceReq = {
+      pageId,
+      opId: "op-idempotent-replace-1",
+      ops: [
+        {
+          key: "img",
+          op: "propose_block" as const,
+          afterBlockId: "blk-ph",
+          block: {
+            type: "image" as const,
+            bytesBase64: VALID_PNG_BYTES.toString("base64"),
+            altText: "Latency chart",
+            caption: "P95 latency under load",
+          },
+        },
+        {
+          key: "del",
+          op: "delete_block" as const,
+          dependsOn: ["img"],
+          blockId: "blk-ph",
+          expectedVersion: 1,
+          expectedText: "[Image: latency chart]",
+        },
+      ],
+    };
+
+    const first = await store.pageApply(agentActor, replaceReq);
+    expect(first.ok).toBe(true);
+    expect(first.deduplicated).toBe(false);
+
+    const retry = await store.pageApply(agentActor, replaceReq);
+    expect(retry.ok).toBe(true);
+    expect(retry.deduplicated).toBe(true);
+    expect(retry.results).toEqual(first.results);
+
+    const snap = store.pageRead(OWNER, { pageId });
+    expect(snap.blocks.some((b) => b.blockId === "blk-ph")).toBe(false);
+    const imgBlocks = snap.blocks.filter((b): b is ImageBlock => b.type === "image");
+    expect(imgBlocks).toHaveLength(1);
+    expect(imgBlocks[0]?.altText).toBe("Latency chart");
+    expect(imgBlocks[0]?.caption).toBe("P95 latency under load");
+  });
+
+  it("delete_block on a commented non-humanTouched block deletes the block while preserving the open comment thread intact", async () => {
+    const dataDir = makeTempDir("hq2-pages-delete-commented-");
+    const store = new PageAuthorityStore({ dataDir });
+    const { pageId, agentActor } = await setupPrivatePageWithMembers(store);
+
+    const seed = await store.pageApply(agentActor, {
+      pageId,
+      opId: "op-seed-commented",
+      ops: [
+        {
+          key: "draft_p",
+          op: "propose_block",
+          block: { blockId: "blk-commented", type: "paragraph", text: "[Image: old placeholder text]" },
+        },
+        {
+          key: "open_cmt",
+          op: "comment",
+          dependsOn: ["draft_p"],
+          blockId: "blk-commented",
+          quotedText: "[Image: old placeholder text]",
+          text: "Please swap this placeholder for the real screenshot.",
+        },
+      ],
+    });
+    expect(seed.ok).toBe(true);
+    const threadId = seed.results[1]!.commentThreadId!;
+
+    const del = await store.pageApply(agentActor, {
+      pageId,
+      opId: "op-del-commented",
+      ops: [
+        {
+          key: "del_p",
+          op: "delete_block",
+          blockId: "blk-commented",
+          expectedVersion: 1,
+          rationale: "Placeholder replaced",
+        },
+      ],
+    });
+    expect(del.ok).toBe(true);
+    expect(del.results[0]?.appliedLive).toBe(true);
+
+    const snap = store.pageRead(OWNER, { pageId, includeComments: true });
+    expect(snap.blocks.some((b) => b.blockId === "blk-commented")).toBe(false);
+    const thread = snap.commentThreads?.find((t) => t.commentThreadId === threadId);
+    expect(thread).toBeDefined();
+    expect(thread?.blockDeleted).toBe(true);
+    expect(thread?.status).toBe("open");
+    expect(thread?.quotedText).toBe("[Image: old placeholder text]");
+    expect(thread?.comments).toHaveLength(1);
+
+    // Preserved comment thread remains replyable and resolvable
+    const reply = await store.pageApply(OWNER, {
+      pageId,
+      opId: "op-reply-deleted-thread",
+      ops: [{ key: "r1", op: "comment", commentThreadId: threadId, text: "Looks great now." }],
+    });
+    expect(reply.ok).toBe(true);
+    await store.resolveCommentThread(OWNER, pageId, threadId);
+    const afterResolve = store.pageRead(OWNER, { pageId, includeComments: true });
+    const resolvedThread = afterResolve.commentThreads?.find((t) => t.commentThreadId === threadId);
+    expect(resolvedThread?.status).toBe("resolved");
+    expect(resolvedThread?.comments).toHaveLength(2);
+  });
+
+  it("serves tracked multi-frame docs/assets/hq2-demo.gif byte-for-byte after page_apply filePath resolution", async () => {
+    const hq2Home = makeTempDir("hq2-pages-demo-gif-home-");
+    const repoRoot = resolve(import.meta.dirname, "..");
+    const demoGifPath = join(repoRoot, "docs", "assets", "hq2-demo.gif");
+    const expectedGifBytes = readFileSync(demoGifPath);
+    expect(expectedGifBytes.byteLength).toBeGreaterThan(1000);
+    expect(detectImageMimeType(expectedGifBytes)).toBe("image/gif");
+
+    const daemon = new Hq2Daemon({
+      hq2Home,
+      registry: makeFakeRegistry(),
+      enableBoardPolling: false,
+      enablePlugins: false,
+      installGlobalHooks: false,
+    });
+    cleanupClosers.push(() => daemon.shutdown({ stopSessions: true }));
+
+    const { team, sessions } = await daemon.createTeam({
+      name: "demo-gif-team",
+      cwd: repoRoot,
+      slots: [{ name: "writer", role: "driver", harness: "claude" }],
+    });
+    const writer = sessions[0]!;
+
+    const server = new PageAuthorityServer({ store: daemon.pageStore });
+    const bound = await server.start();
+    cleanupClosers.push(() => server.close());
+
+    const threadBinding: ThreadBinding = {
+      workspaceId: "default",
+      source: "board",
+      threadId: "thr-demo-gif",
+      teamId: team.id,
+      threadTitle: "Multi-frame GIF Demo",
+    };
+
+    const receipt = (await daemon.handleRpcRequest("page.apply", {
+      callerSessionId: writer.id,
+      threadBinding,
+      opId: "op-demo-gif-1",
+      ops: [
+        {
+          key: "demo_gif",
+          op: "propose_block",
+          block: {
+            blockId: "blk-demo-gif",
+            type: "image",
+            filePath: "docs/assets/hq2-demo.gif",
+            altText: "hq2 live demo",
+            caption: "Multi-frame hq2 terminal demo",
+          },
+        },
+      ],
+    })) as PageApplyReceipt;
+    expect(receipt.ok).toBe(true);
+
+    const readRes = (await daemon.handleRpcRequest("page.read", {
+      callerSessionId: writer.id,
+      pageId: receipt.pageId,
+    })) as PageReadResult;
+    const imgBlock = readRes.blocks.find((b): b is ImageBlock => b.blockId === "blk-demo-gif");
+    expect(imgBlock?.type).toBe("image");
+    expect(imgBlock?.mimeType).toBe("image/gif");
+    expect(imgBlock?.assetHash).toMatch(/^[a-f0-9]{64}$/);
+
+    const writerActor = daemon.buildPageActorForSession(writer);
+    const token = server.issueSessionToken(writerActor);
+    const resp = await fetch(
+      `${bound.url}/api/pages/${encodeURIComponent(receipt.pageId)}/assets/${imgBlock!.assetHash}`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    expect(resp.status).toBe(200);
+    expect(resp.headers.get("content-type")).toBe("image/gif");
+    const servedBytes = Buffer.from(await resp.arrayBuffer());
+    expect(servedBytes.byteLength).toBe(expectedGifBytes.byteLength);
+    expect(servedBytes.equals(expectedGifBytes)).toBe(true);
   });
 
   it("renders SideRail image proposal previews (block_proposal + draft_section) and Delete block cards", async () => {
