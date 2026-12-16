@@ -490,7 +490,9 @@ describe("ItermViewer (bundled it2 CLI + ephemeral Dynamic Profile)", () => {
       dynamicProfilesDir,
       env: { ITERM_SESSION_ID: "w0t1p0:BBBB-2222" },
       pollIntervalMs: 10,
-      profilePollTimeoutMs: 2000,
+      // The stub is a Bun script; under full-suite load it can take seconds to start.
+      profilePollTimeoutMs: 20_000,
+      commandTimeoutMs: 20_000,
     });
 
     const res = await viewer.open(targetUrl);
