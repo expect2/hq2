@@ -199,6 +199,8 @@ import {
 } from "../tui/redesign/WorkspaceApp.js";
 import { createFileReadStateStore } from "../tui/redesign/read-state.js";
 import { WatchAgentView } from "./watch.js";
+import { assertNotBlockedInAgentSession } from "./operator.js";
+import { runUpdate } from "./update.js";
 import { runPageCli } from "./page.js";
 import {
   runSlackAgentDmEnableWizard,
@@ -276,6 +278,11 @@ export async function runCli(argv: string[]): Promise<void> {
     for (const plugSkill of res.pluginSkillPaths) {
       console.log(`Installed plugin skill at ${plugSkill}`);
     }
+    return;
+  }
+
+  if (cmd === "update") {
+    runUpdate(rest);
     return;
   }
 
@@ -3303,42 +3310,6 @@ async function runInteractiveAttach(snap: DaemonSnapshot, session: AgentSession,
   }
 }
 
-const ALWAYS_BLOCKED_IN_ANY_SESSION = new Set([
-  "tui",
-  "attach",
-  "down",
-  "uninstall",
-  "teleport",
-  "analytics on",
-  "analytics off",
-  "analytics clear",
-  "config ide2-bin",
-  "config viewer-surface",
-  "config pair-human",
-  "config slack-channels",
-  "config plugin-approvals",
-  "internal install-boot",
-  "prompt edit",
-  "prompt reset",
-]);
-
-function assertNotBlockedInAgentSession(commandLabel: string): void {
-  const agentSessionId =
-    process.env.HQ2_SESSION_ID?.trim() || process.env.HQ2_BOARD_PROFILE?.trim();
-  const sessionKind = process.env.HQ2_SESSION_KIND?.trim().toLowerCase();
-  const isAssistant = sessionKind === "assistant";
-  const isWork = sessionKind === "work";
-  if (!agentSessionId && !isAssistant && !isWork) return;
-  if (isAssistant && !ALWAYS_BLOCKED_IN_ANY_SESSION.has(commandLabel)) {
-    return;
-  }
-  throw new Error(
-    isAssistant
-      ? `Refused to run \`hq2 ${commandLabel}\` from inside the hq2 Assistant session.`
-      : `Refused to run \`hq2 ${commandLabel}\` from inside an agent session ($HQ2_SESSION_ID=${agentSessionId || sessionKind}). Lifecycle & host configuration commands are reserved for the human operator.`,
-  );
-}
-
 export function resolveBoardWriteIdentity(
   snap: DaemonSnapshot | undefined,
   explicitAs?: string,
@@ -5512,6 +5483,7 @@ Usage:
   hq2 x <subcommand> [args...]                         Run plugin-contributed agent CLI command
   hq2 logs [--tui | --stream <id>] [--grep <p>] [-n N] Show or filter hq2d, TUI, or session stream logs
   hq2 daemon [--replace] [--stdio] [--ide2-bin <path>] Run the hq2d supervisor daemon
+  hq2 update                                           Fast-forward and rebuild this hq2 installation
   hq2 restart                                          Restart hq2d safely while preserving tmux sessions
   hq2 down                                             Stop local sessions and shut down hq2d
   hq2 uninstall [--purge] [--yes]                      Stop hq2d, remove boot service, symlink & skills (keeps ~/.hq2 unless --purge)`);

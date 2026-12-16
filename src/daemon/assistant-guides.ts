@@ -3,17 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getHq2Paths } from "../shared/paths.js";
 import type { AssistantCodeEditGrant, AssistantCodeEditPolicy, HookEventPayload } from "../shared/protocol.js";
-
-function isHq2SourceDir(dir: string): boolean {
-  const pkgPath = join(dir, "package.json");
-  if (!existsSync(pkgPath) || !existsSync(join(dir, "src"))) return false;
-  try {
-    const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: string };
-    return pkg.name === "hq2";
-  } catch {
-    return false;
-  }
-}
+import { isHq2SourceDir } from "../shared/source-repo.js";
 
 function walkUpForHq2Source(startPath: string): string | undefined {
   let cur = resolve(startPath);

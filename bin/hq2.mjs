@@ -10,7 +10,16 @@ const here = dirname(fileURLToPath(import.meta.url));
 const distEntry = resolve(here, "..", "dist", "cli.mjs");
 const useDist = process.env.HQ2_DEV !== "1" && existsSync(distEntry);
 
-if (useDist) {
+if (process.argv[2] === "update") {
+  // Keep recovery available even when a previous build or dependency install failed.
+  try {
+    const { runUpdate } = await import("../src/cli/update.ts");
+    runUpdate(process.argv.slice(3));
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
+  }
+} else if (useDist) {
   // Default to production React builds unless explicitly overridden (prevents React 19
   // dev-mode _debugStack allocations from leaking native JSC Tag 240 memory over long TUI runs).
   if (!process.env.NODE_ENV) {

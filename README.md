@@ -108,7 +108,9 @@ irm https://raw.githubusercontent.com/expect2/hq2/main/install.ps1 | iex
 
 **macOS note:** `hq2d` runs as a per-user LaunchAgent, so on your first GUI login after installing, macOS shows a standard "Background Items Added — hq2" notification; this is expected. (Over SSH before anyone has logged in at the Mac, `hq2d` starts after that first login.)
 
-**Upgrading:** Re-run the install command above. If an already-open older (pre-Batch-D) TUI window shows a `kill <pid>` build-mismatch banner, that instruction is obsolete — run `hq2 restart` once agents are idle, then relaunch `hq2`.
+**Upgrading.** Run `hq2 update` from any directory (inside your WSL2 distro on Windows). It updates the checkout your `hq2` command points to, either the installer-managed `~/.hq2/app` or your linked local clone. It fast-forwards the current branch from its configured upstream and rebuilds with Bun. A branch without an upstream can fast-forward to the default branch on `origin` when it has no commits of its own. A checkout pinned to a tag or commit stays pinned. If the build fails, fix the error and run `hq2 update` again.
+
+Sessions keep running during the update. Once agents are idle, run `hq2 restart` to load the new build, then reopen the TUI. For older installations that do not recognize `hq2 update`, rerun the installer once (for a local clone, update the clone first).
 
 **Uninstall:** Run `hq2 uninstall` to stop `hq2d` and remove the boot service, `~/.local/bin/hq2` symlink, and agent skill links while keeping `~/.hq2` data (add `--purge` to delete `~/.hq2` as well).
 
