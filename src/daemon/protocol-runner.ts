@@ -266,9 +266,27 @@ class SessionItemStore {
 
   constructor(private readonly filePath: string) {}
 
+  /**
+   * Highest id number handed out, kept beside the stream only when replacing it with native history dropped ids
+   * above everything kept; otherwise the stream itself holds it.
+   */
+  private get seqMarkPath(): string {
+    return `${this.filePath}.seq`;
+  }
+
+  private readSeqMark(): number {
+    try {
+      const n = Number.parseInt(readFileSync(this.seqMarkPath, "utf8"), 10);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    } catch {
+      return 0;
+    }
+  }
+
   private ensureLoaded(): void {
     if (this.loaded) return;
     this.loaded = true;
+    this.seq = this.readSeqMark();
     if (!existsSync(this.filePath)) return;
     try {
       const raw = readFileSync(this.filePath, "utf8");
@@ -286,7 +304,7 @@ class SessionItemStore {
       }
       this.items = loaded.slice(-MAX_MEMORY_ITEMS);
       // Continue after the highest id ever written, not the window size: restarting at 240 reissued `u-241`.
-      this.seq = nextItemSeqAfter(loaded);
+      this.seq = Math.max(this.seq, nextItemSeqAfter(loaded));
       if (dedupeItemIds(this.items, (prefix) => `${prefix}-${++this.seq}`)) this.persist();
       // Restored history cannot answer a request owned by the previous process.
       this.withdrawPendingPermissions();
@@ -316,6 +334,14 @@ class SessionItemStore {
     if (items.length === 0) return;
     this.adopt(items);
     this.persist();
+    // Native history can drop items hq2 numbered; remember their numbers so a restart does not reissue them.
+    if (this.seq > nextItemSeqAfter(this.items)) {
+      try {
+        writeFileSync(this.seqMarkPath, `${this.seq}\n`, "utf8");
+      } catch {
+        // non-fatal: ids then stay unique within this process only
+      }
+    }
   }
 
   /** Takes `items` (read from a harness transcript, numbered from 1) as the window, keeping ids unique. */

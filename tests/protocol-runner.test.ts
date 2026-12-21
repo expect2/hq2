@@ -1896,6 +1896,31 @@ describe("Merged delivery of queued board traffic", () => {
     expect(dedupeItemIds(window, (prefix) => `${prefix}-${++seq}`)).toBe(false);
   });
 
+  it("does not reissue an id after native history replaced the stream and the daemon restarted", () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-stream-native-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const session = makeSession({ harness: "agy", status: "completed", harnessSessionId: "native-1" });
+    const native = Array.from({ length: 240 }, (_, i) => ({ id: `a-${i + 1}`, kind: "assistant" as const, text: `row ${i}` }));
+    const boot = () => {
+      const manager = makeProtocolManager(hq2Home, (() => { throw new Error("no spawn"); }) as unknown as SpawnProcessFn, new AgyHarnessAdapter());
+      (manager as unknown as { diskReader: unknown }).diskReader = { readForSession: () => ({ items: native }) };
+      return manager;
+    };
+    const historyPath = join(hq2Home, "streams", session.id + ".items.jsonl");
+    const lastId = () => readFileSync(historyPath, "utf8").trim().split("\n").map((l) => JSON.parse(l).id as string).at(-1)!;
+    const first = boot();
+    expect(first.syncFromDisk(session)).toBe(true);
+    first.appendNotice(session.id, "one");
+    const issued = lastId();
+    expect(issued).toBe("n-241");
+    // Returning from the native terminal replaces the stream with native rows, dropping n-241.
+    expect(first.syncFromDisk(session)).toBe(true);
+    const second = boot();
+    second.appendNotice(session.id, "two");
+    expect(lastId()).not.toBe(issued);
+    expect(Number(lastId().split("-")[1])).toBeGreaterThan(241);
+  });
+
   it("never reissues a stream item id after restarts of a capped 240-item stream, and repairs legacy duplicates", async () => {
     const hq2Home = mkdtempSync(join(tmpdir(), "hq2-stream-ids-"));
     cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
