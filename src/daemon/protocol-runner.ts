@@ -333,15 +333,17 @@ class SessionItemStore {
     this.ensureLoaded();
     if (items.length === 0) return;
     this.adopt(items);
-    this.persist();
     // Native history can drop items hq2 numbered; remember their numbers so a restart does not reissue them.
+    // The mark goes first: a stream saved without it would let a restart count from the lower ids it kept.
     if (this.seq > nextItemSeqAfter(this.items)) {
       try {
         writeFileSync(this.seqMarkPath, `${this.seq}\n`, "utf8");
       } catch {
-        // non-fatal: ids then stay unique within this process only
+        // Keep the previous stream on disk; the next new item (numbered past every dropped one) saves it all.
+        return;
       }
     }
+    this.persist();
   }
 
   /** Takes `items` (read from a harness transcript, numbered from 1) as the window, keeping ids unique. */

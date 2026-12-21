@@ -1919,6 +1919,16 @@ describe("Merged delivery of queued board traffic", () => {
     second.appendNotice(session.id, "two");
     expect(lastId()).not.toBe(issued);
     expect(Number(lastId().split("-")[1])).toBeGreaterThan(241);
+
+    // If the mark cannot be written, the stream on disk keeps the higher ids instead of being replaced.
+    const markPath = historyPath + ".seq";
+    rmSync(markPath, { force: true });
+    mkdirSync(markPath);
+    const before = readFileSync(historyPath, "utf8");
+    const third = boot();
+    third.getTranscript(session);
+    expect(third.syncFromDisk(session)).toBe(true);
+    expect(readFileSync(historyPath, "utf8")).toBe(before);
   });
 
   it("never reissues a stream item id after restarts of a capped 240-item stream, and repairs legacy duplicates", async () => {
