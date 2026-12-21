@@ -225,6 +225,40 @@ interface ProtocolRuntimeEntry {
 const MAX_MEMORY_ITEMS = 240;
 const MAX_PRIVATE_DISPATCH_RECEIPTS = 2000;
 
+/** The number at the end of a stream item id (`u-241` → 241), or 0. */
+function itemIdNumber(id: string): number {
+  const m = /-(\d+)$/.exec(id);
+  return m ? Number.parseInt(m[1]!, 10) : 0;
+}
+
+/** Highest id number among `items`, or their count if larger, so the next id never repeats one. */
+export function nextItemSeqAfter(items: readonly ConversationItem[]): number {
+  let max = items.length;
+  for (const item of items) max = Math.max(max, itemIdNumber(item.id));
+  return max;
+}
+
+/**
+ * Gives every item an id of its own. Older stores restarted their counter at the window size, so a capped
+ * stream could hold `u-241` several times; the TUI took a new message for an old one and kept its "sending"
+ * copy. The newest item keeps the id; earlier copies get fresh ids from `nextId`. Returns whether any changed.
+ */
+export function dedupeItemIds(items: ConversationItem[], nextId: (prefix: string) => string): boolean {
+  const seen = new Set<string>();
+  let changed = false;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]!;
+    if (seen.has(item.id)) {
+      const prefix = item.id.replace(/-\d+$/, "") || "item";
+      items[i] = { ...item, id: nextId(prefix) } as ConversationItem;
+      changed = true;
+    } else {
+      seen.add(item.id);
+    }
+  }
+  return changed;
+}
+
 class SessionItemStore {
   private items: ConversationItem[] = [];
   private loaded = false;
@@ -251,7 +285,9 @@ class SessionItemStore {
         }
       }
       this.items = loaded.slice(-MAX_MEMORY_ITEMS);
-      this.seq = this.items.length;
+      // Continue after the highest id ever written, not the window size: restarting at 240 reissued `u-241`.
+      this.seq = nextItemSeqAfter(loaded);
+      if (dedupeItemIds(this.items, (prefix) => `${prefix}-${++this.seq}`)) this.persist();
       // Restored history cannot answer a request owned by the previous process.
       this.withdrawPendingPermissions();
     } catch {
@@ -272,16 +308,21 @@ class SessionItemStore {
   seedIfEmpty(items: ConversationItem[]): void {
     this.ensureLoaded();
     if (this.items.length > 0 || items.length === 0) return;
-    this.items = items.slice(-MAX_MEMORY_ITEMS).map((item) => ({ ...item }));
-    this.seq = Math.max(this.seq, this.items.length);
+    this.adopt(items);
   }
 
   replaceFromDisk(items: ConversationItem[]): void {
     this.ensureLoaded();
     if (items.length === 0) return;
-    this.items = items.slice(-MAX_MEMORY_ITEMS).map((item) => ({ ...item }));
-    this.seq = Math.max(this.seq, this.items.length);
+    this.adopt(items);
     this.persist();
+  }
+
+  /** Takes `items` (read from a harness transcript, numbered from 1) as the window, keeping ids unique. */
+  private adopt(items: ConversationItem[]): void {
+    this.items = items.slice(-MAX_MEMORY_ITEMS).map((item) => ({ ...item }));
+    this.seq = Math.max(this.seq, nextItemSeqAfter(items));
+    dedupeItemIds(this.items, (prefix) => `${prefix}-${++this.seq}`);
   }
 
   push(item: ConversationItem): ConversationItem {

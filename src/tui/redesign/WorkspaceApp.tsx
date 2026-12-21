@@ -408,6 +408,14 @@ export interface PendingSessionSend {
   sentAt: number;
 }
 
+/**
+ * Identity of a transcript user message for matching a send to its echo. Older daemons reused ids such as `u-241`
+ * after a restart, so the id alone can name an earlier message; the timestamp tells the copies apart.
+ */
+export function userItemKey(item: { id: string; timestamp?: string }): string {
+  return item.timestamp ? `${item.id}@${item.timestamp}` : item.id;
+}
+
 /** How long a message may show "sending…" without the daemon queuing or running it (e.g. typed into a tmux pane). */
 export const SESSION_SEND_TIMEOUT_MS = 30_000;
 
@@ -426,10 +434,14 @@ export function classifySessionSends(
   for (const q of tr?.queuedMessages ?? []) queuedLeft.set(q.trim(), (queuedLeft.get(q.trim()) ?? 0) + 1);
   for (const send of sends) {
     const ran = tr?.items.find(
-      (i) => i.kind === "user" && !send.baselineUserIds.has(i.id) && !claimed.has(i.id) && i.text.trim() === send.text,
+      (i) =>
+        i.kind === "user" &&
+        !send.baselineUserIds.has(userItemKey(i)) &&
+        !claimed.has(userItemKey(i)) &&
+        i.text.trim() === send.text,
     );
     if (ran) {
-      claimed.add(ran.id);
+      claimed.add(userItemKey(ran));
       out.set(send.id, "ran");
       continue;
     }
@@ -480,7 +492,7 @@ const ASSISTANT_CONV_ID = "assistant";
 function assistantServerLite(tr: SessionTranscriptSnapshot | undefined): ServerMessageLite[] {
   return (tr?.items ?? [])
     .filter((i) => i.kind === "user")
-    .map((i) => ({ id: `asst-u:${i.id}`, text: (i as { text: string }).text, isHuman: true }));
+    .map((i) => ({ id: `asst-u:${userItemKey(i)}`, text: (i as { text: string }).text, isHuman: true }));
 }
 /** A deferred read-mark save is retried this long after, at most this many times in a row. */
 const READ_SAVE_RETRY_MS = 1_000;
@@ -4176,7 +4188,7 @@ export function WorkspaceApp({
               id: pendingId,
               sessionId: currentTarget.sessionId,
               text: sentText,
-              baselineUserIds: new Set((sessionTr?.items ?? []).filter((i) => i.kind === "user").map((i) => i.id)),
+              baselineUserIds: new Set((sessionTr?.items ?? []).filter((i) => i.kind === "user").map(userItemKey)),
               sentAt: Date.now(),
             },
           ]);
@@ -4214,7 +4226,7 @@ export function WorkspaceApp({
               convId: ASSISTANT_CONV_ID,
               channel: ASSISTANT_CONV_ID,
               pending: true,
-              baselineServerIds: new Set(asstItems.filter((i) => i.kind === "user").map((i) => `asst-u:${i.id}`)),
+              baselineServerIds: new Set(asstItems.filter((i) => i.kind === "user").map((i) => `asst-u:${userItemKey(i)}`)),
               message: { id: tempId, channel: ASSISTANT_CONV_ID, text: text.trim(), createdAt: new Date().toISOString(), by: { name: "you" } },
             },
           ]);

@@ -22,6 +22,7 @@ import type {
   BoardMessage,
   BoardThreadSummary,
   DaemonSnapshot,
+  SessionTranscriptSnapshot,
 } from "../src/shared/protocol.js";
 import { createEmptyWorkspaceState, teamConversationId } from "../src/shared/workspace.js";
 import {
@@ -1955,6 +1956,70 @@ describe("TUI pre-send wording & post-send delivery status honesty", () => {
       } finally {
         await tui.unmount();
       }
+    }
+  });
+
+  it("clears the assistant's sending copy when the echo reuses an id an older daemon already gave an earlier message", async () => {
+    const assistant = makeAgent("asst", "hq2-assistant", { kind: "assistant", status: "waiting_for_input" });
+    const ws = createEmptyWorkspaceState();
+    ws.lastConversationId = "assistant";
+    const snap: DaemonSnapshot = {
+      daemonPid: 1,
+      hostAlias: "local",
+      sessions: [assistant],
+      teams: [],
+      boardConfigured: false,
+      hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],
+      harnesses: [],
+      pluginViews: [],
+      plugins: [],
+      workspace: ws,
+      artifacts: [],
+      assistant: { config: { enabled: true, harness: "claude" }, session: assistant, bugReportRepo: "" },
+    };
+    // Before the fix, every daemon restart on a full stream numbered the next message u-241 again.
+    const items: SessionTranscriptSnapshot["items"] = [
+      { id: "u-241", kind: "user", text: "status please", timestamp: "2026-12-14T08:00:00.000Z" },
+      { id: "a-242", kind: "assistant", text: "All quiet." },
+    ];
+    const sendAssistantMessage = vi.fn(async (text: string) => {
+      items.push({ id: "u-241", kind: "user", text, timestamp: new Date().toISOString() });
+      return { ...assistant, send: { delivered: true } };
+    });
+    const backend = {
+      subscribe: () => () => {},
+      getSnapshot: async () => snap,
+      capturePane: async () => "",
+      getTranscript: async (sessionId: string) => ({ sessionId, items: [...items], queuedMessages: [] }),
+      sendAssistantMessage,
+      listBoardThreads: async () => [],
+      listTemplates: async () => [],
+      listAllTemplates: async () => ({ team: [], system: [] }),
+      setLastConversation: async () => {},
+      markActivityRead: async () => {},
+    } as unknown as WorkspaceRedesignBackend;
+
+    const tui = await renderTui(
+      createElement(WorkspaceApp, { initialSnapshot: snap, backend, cwd: "/repo" }),
+      { columns: 140, rows: 36 },
+    );
+    try {
+      await tui.settle();
+      await vi.waitFor(() => expect(tui.lastFrame()).toContain("All quiet."), { timeout: 4_000 });
+      tui.stdin.write("deploy the fix\r");
+      await tui.settle();
+      expect(sendAssistantMessage).toHaveBeenCalledWith("deploy the fix");
+      await vi.waitFor(
+        async () => {
+          await tui.settle();
+          const frame = tui.lastFrame();
+          expect(frame.split("deploy the fix").length - 1).toBe(1);
+          expect(frame).not.toContain("sending…");
+        },
+        { timeout: 5_000, interval: 200 },
+      );
+    } finally {
+      await tui.unmount();
     }
   });
 

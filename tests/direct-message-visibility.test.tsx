@@ -3,6 +3,7 @@ import type { AgentSession, SessionTranscriptSnapshot } from "../src/shared/prot
 import { AgentSessionPane } from "../src/tui/redesign/AgentSessionPane.js";
 import {
   classifySessionSends,
+  userItemKey,
   withWaitingMessages,
   type PendingSessionSend,
 } from "../src/tui/redesign/WorkspaceApp.js";
@@ -39,6 +40,15 @@ describe("a direct message to an agent is visible right away", () => {
     expect(classifySessionSends([send()], tr([{ id: "u-old", kind: "user", text: "use staging" }])).get("p1")).toBe("sending");
     expect(classifySessionSends([send()], tr([], ["use staging"])).get("p1")).toBe("queued");
     expect(classifySessionSends([send()], tr([{ id: "u-new", kind: "user", text: "use staging" }])).get("p1")).toBe("ran");
+  });
+
+  it("recognises a message that ran even when an older daemon reused an id the transcript already had", () => {
+    const old = { id: "u-241", kind: "user" as const, text: "use staging", timestamp: "2026-12-14T08:00:00.000Z" };
+    const baseline = send({ baselineUserIds: new Set([userItemKey(old)]) });
+    expect(classifySessionSends([baseline], tr([old])).get("p1")).toBe("sending");
+    const echo = { id: "u-241", kind: "user" as const, text: "use staging", timestamp: "2026-12-21T08:45:00.000Z" };
+    expect(classifySessionSends([baseline], tr([old, echo])).get("p1")).toBe("ran");
+    expect(withWaitingMessages(tr([old, echo]), "fable", [baseline])?.items).toHaveLength(2);
   });
 
   it("keeps the same text sent twice as two messages", () => {

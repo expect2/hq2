@@ -12,7 +12,7 @@ import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
 import { GrokHarnessAdapter } from "../src/daemon/harnesses/grok.js";
 import { Hq2Daemon } from "../src/daemon/index.js";
 import { Hq2Client } from "../src/daemon/client.js";
-import { ProtocolSessionManager, type SpawnProcessFn } from "../src/daemon/protocol-runner.js";
+import { ProtocolSessionManager, dedupeItemIds, nextItemSeqAfter, type SpawnProcessFn } from "../src/daemon/protocol-runner.js";
 import {
   parseAgyDiskTranscript,
   parseClaudeDiskTranscript,
@@ -1878,6 +1878,65 @@ describe("Merged delivery of queued board traffic", () => {
     expect(snap.pendingInteraction).toBeNull();
     expect(snap.items).toMatchObject([{ status: "withdrawn" }]);
     expect(JSON.parse(readFileSync(historyPath, "utf8")).status).toBe("withdrawn");
+  });
+
+  it("numbers adopted harness transcripts past their highest id and keeps the newest copy of a repeated id", () => {
+    // A harness transcript is numbered from 1 over its whole length; the window keeps only its tail.
+    const transcript = Array.from({ length: 500 }, (_, i) => ({ id: `u-${i + 1}`, kind: "user" as const, text: `m${i}` }));
+    expect(nextItemSeqAfter(transcript.slice(-240))).toBe(500);
+    expect(nextItemSeqAfter([])).toBe(0);
+    let seq = 500;
+    const window = [
+      { id: "u-7", kind: "user" as const, text: "old" },
+      { id: "n-8", kind: "notice" as const, text: "n" },
+      { id: "u-7", kind: "user" as const, text: "new" },
+    ];
+    expect(dedupeItemIds(window, (prefix) => `${prefix}-${++seq}`)).toBe(true);
+    expect(window.map((i) => i.id)).toEqual(["u-501", "n-8", "u-7"]);
+    expect(dedupeItemIds(window, (prefix) => `${prefix}-${++seq}`)).toBe(false);
+  });
+
+  it("never reissues a stream item id after restarts of a capped 240-item stream, and repairs legacy duplicates", async () => {
+    const hq2Home = mkdtempSync(join(tmpdir(), "hq2-stream-ids-"));
+    cleanups.push(() => rmSync(hq2Home, { recursive: true, force: true }));
+    const session = makeSession({ harness: "agy", status: "completed" });
+    const historyPath = join(hq2Home, "streams", session.id + ".items.jsonl");
+    // A capped window written by an older daemon: ids up to t-480, then a restart reissued u-241 and t-242.
+    const legacy = [
+      ...Array.from({ length: 236 }, (_, i) => ({ id: `t-${245 + i}`, kind: "notice", text: `old ${i}`, timestamp: `2026-12-10T00:00:${String(i % 60).padStart(2, "0")}Z` })),
+      { id: "u-241", kind: "user", text: "first", timestamp: "2026-12-14T00:00:00Z" },
+      { id: "t-242", kind: "notice", text: "reply", timestamp: "2026-12-14T00:00:01Z" },
+      { id: "u-241", kind: "user", text: "second", timestamp: "2026-12-21T00:00:00Z" },
+      { id: "t-242", kind: "notice", text: "reply 2", timestamp: "2026-12-21T00:00:01Z" },
+    ];
+    expect(legacy).toHaveLength(240);
+    const writeLegacy = (home: string) => {
+      mkdirSync(join(home, "streams"), { recursive: true });
+      writeFileSync(join(home, "streams", session.id + ".items.jsonl"), legacy.map((it) => JSON.stringify(it)).join("\n") + "\n");
+    };
+    const ids = () => readFileSync(historyPath, "utf8").trim().split("\n").map((line) => JSON.parse(line).id as string);
+    const seen = new Set<string>();
+
+    for (let boot = 0; boot < 3; boot++) {
+      const { daemon } = await startDaemon(hq2Home);
+      if (boot === 0) writeLegacy(hq2Home);
+      const snap = daemon.protocolManager.getTranscript(session, 240);
+      const loaded = snap.items.map((i) => i.id);
+      expect(new Set(loaded).size).toBe(loaded.length);
+      if (boot === 0) {
+        // The newest copy keeps its id; the earlier one gets a fresh one past the highest id on disk.
+        expect(snap.items.find((i) => i.kind === "user" && i.text === "second")?.id).toBe("u-241");
+        expect(snap.items.find((i) => i.kind === "user" && i.text === "first")?.id).not.toBe("u-241");
+        expect(new Set(ids()).size).toBe(240);
+      }
+      for (const id of ids()) seen.add(id);
+      daemon.protocolManager.appendNotice(session.id, `boot ${boot}`);
+      const fresh = ids().at(-1)!;
+      expect(seen.has(fresh)).toBe(false);
+      expect(Number(fresh.split("-").at(-1))).toBeGreaterThan(480);
+      seen.add(fresh);
+      await daemon.shutdown({ stopSessions: true });
+    }
   });
 
   it("keeps ACP controls actionable across queue broadcasts and a foreground result until the transport closes", async () => {
