@@ -30,7 +30,7 @@ const send = (over: Partial<PendingSessionSend> = {}): PendingSessionSend => ({
   id: "p1",
   sessionId: fable.id,
   text: "use staging",
-  baselineUserIds: new Set(["u-old"]),
+  baselineUserIds: new Set([userItemKey({ id: "u-old", text: "use staging" })]),
   sentAt: Date.now(),
   ...over,
 });
@@ -49,6 +49,11 @@ describe("a direct message to an agent is visible right away", () => {
     const echo = { id: "u-241", kind: "user" as const, text: "use staging", timestamp: "2026-12-21T08:45:00.000Z" };
     expect(classifySessionSends([baseline], tr([old, echo])).get("p1")).toBe("ran");
     expect(withWaitingMessages(tr([old, echo]), "fable", [baseline])?.items).toHaveLength(2);
+    // Imported transcripts can lack timestamps: the text still tells a new message from an older one.
+    const bare = { id: "u-241", kind: "user" as const, text: "status please" };
+    const bareSend = send({ baselineUserIds: new Set([userItemKey(bare)]) });
+    expect(classifySessionSends([bareSend], tr([bare])).get("p1")).toBe("sending");
+    expect(classifySessionSends([bareSend], tr([bare, { id: "u-241", kind: "user", text: "use staging" }])).get("p1")).toBe("ran");
   });
 
   it("keeps the same text sent twice as two messages", () => {

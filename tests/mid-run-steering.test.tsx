@@ -2023,6 +2023,100 @@ describe("TUI pre-send wording & post-send delivery status honesty", () => {
     }
   });
 
+  it("keeps two identical quick sends as two until each echo lands, on a full window whose tail repeats id and text", async () => {
+    for (const where of ["assistant", "direct"] as const) {
+      const agent =
+        where === "assistant"
+          ? makeAgent("asst", "hq2-assistant", { kind: "assistant", status: "waiting_for_input" })
+          : makeAgent("solo", "ella", { status: "waiting_for_input" });
+      const ws = createEmptyWorkspaceState();
+      ws.lastConversationId = where === "assistant" ? "assistant" : `standalone:${agent.id}`;
+      const snap: DaemonSnapshot = {
+        daemonPid: 1,
+        hostAlias: "local",
+        sessions: [agent],
+        teams: [],
+        boardConfigured: false,
+        hosts: [{ alias: "local", target: "local", status: "connected", rttMs: 0, harnesses: [] }],
+        harnesses: [],
+        pluginViews: [],
+        plugins: [],
+        workspace: ws,
+        artifacts: [],
+        ...(where === "assistant"
+          ? { assistant: { config: { enabled: true, harness: "claude" }, session: agent, bugReportRepo: "" } }
+          : {}),
+      } as DaemonSnapshot;
+      // A full window: each new item pushes the oldest out, so the length never changes.
+      const items: SessionTranscriptSnapshot["items"] = [
+        { id: "a-238", kind: "assistant", text: "Earlier." },
+        { id: "a-239", kind: "assistant", text: "Before that." },
+        { id: "a-240", kind: "assistant", text: "Shipped." },
+        { id: "u-241", kind: "user", text: "redeploy now", timestamp: "2026-12-14T08:00:00.000Z" },
+      ];
+      const land = (item: SessionTranscriptSnapshot["items"][number]) => {
+        items.shift();
+        items.push(item);
+      };
+      const sent = vi.fn(async () => ({ ...agent, delivered: true, send: { delivered: true } }));
+      const backend = {
+        subscribe: () => () => {},
+        getSnapshot: async () => snap,
+        capturePane: async () => "",
+        getTranscript: async (sessionId: string) => ({ sessionId, items: [...items], queuedMessages: [] }),
+        sendAssistantMessage: sent,
+        sendInput: sent,
+        listBoardThreads: async () => [],
+        listTemplates: async () => [],
+        getLocalMessages: async () => [],
+        listAllTemplates: async () => ({ team: [], system: [] }),
+        setLastConversation: async () => {},
+        markActivityRead: async () => {},
+      } as unknown as WorkspaceRedesignBackend;
+      const tui = await renderTui(
+        createElement(WorkspaceApp, { initialSnapshot: snap, backend, cwd: "/repo" }),
+        { columns: 140, rows: 40 },
+      );
+      const count = (needle: string) => tui.lastFrame().split(needle).length - 1;
+      const settled = async (rows: number, sending: number) => {
+        await vi.waitFor(
+          async () => {
+            await tui.settle();
+            expect([where, count("redeploy now"), count("sending…")]).toEqual([where, rows, sending]);
+          },
+          { timeout: 5_000, interval: 150 },
+        );
+        // Still true after another poll, once the matched send has left the list.
+        await new Promise((r) => setTimeout(r, 1_500));
+        await tui.settle();
+        expect([where, count("redeploy now"), count("sending…")]).toEqual([where, rows, sending]);
+      };
+      try {
+        await tui.settle();
+        if (where === "direct") {
+          // Direct messages are typed in the agent's own view (Tier 2), opened from its conversation with /watch.
+          tui.stdin.write("/watch\r");
+          await tui.settle();
+          await tui.settle();
+        }
+        await vi.waitFor(() => expect(tui.lastFrame()).toContain("Shipped."), { timeout: 4_000 });
+        tui.stdin.write("redeploy now\r");
+        await tui.settle();
+        tui.stdin.write("redeploy now\r");
+        await tui.settle();
+        expect(sent).toHaveBeenCalledTimes(2);
+        await settled(3, 2);
+        // The first echo reuses the tail's id and text (an older daemon after a restart); only its time is new.
+        land({ id: "u-241", kind: "user", text: "redeploy now", timestamp: "2026-12-21T08:45:00.000Z" });
+        await settled(3, 1);
+        land({ id: "u-242", kind: "user", text: "redeploy now", timestamp: "2026-12-21T08:45:01.000Z" });
+        await settled(3, 0);
+      } finally {
+        await tui.unmount();
+      }
+    }
+  });
+
   it("shows actual post-send delivery status (read after this step vs when done) in WorkspaceApp", async () => {
     const busy = makeAgent("s1", "fable", {
       teamId: TEAM.id,

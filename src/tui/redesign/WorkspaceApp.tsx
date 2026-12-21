@@ -78,7 +78,7 @@ import { KeyHints } from "../ui/KeyHints.js";
 import { ModePill, type Tone } from "../ui/ModePill.js";
 import { Backdrop, ModalOverlay } from "../ui/ModalOverlay.js";
 import { ActivityPane } from "./ActivityPane.js";
-import { AgentSessionPane } from "./AgentSessionPane.js";
+import { AgentSessionPane, withDistinctIds } from "./AgentSessionPane.js";
 import { ConversationPane, type StreamPostItem } from "./ConversationPane.js";
 import { NewGroupModal, PointPersonRankingModal, RemoveGroupConfirm } from "./GroupModals.js";
 import {
@@ -410,10 +410,11 @@ export interface PendingSessionSend {
 
 /**
  * Identity of a transcript user message for matching a send to its echo. Older daemons reused ids such as `u-241`
- * after a restart, so the id alone can name an earlier message; the timestamp tells the copies apart.
+ * after a restart, so the id alone can name an earlier message; its time and text tell the copies apart
+ * (imported transcripts may lack a timestamp).
  */
-export function userItemKey(item: { id: string; timestamp?: string }): string {
-  return item.timestamp ? `${item.id}@${item.timestamp}` : item.id;
+export function userItemKey(item: { id: string; timestamp?: string; text?: string }): string {
+  return `${item.id}@${item.timestamp ?? ""}@${item.text ?? ""}`;
 }
 
 /** How long a message may show "sending…" without the daemon queuing or running it (e.g. typed into a tmux pane). */
@@ -484,6 +485,13 @@ export function withWaitingMessages(
       })),
     ],
   };
+}
+
+/** `send` with every user message now in `tr` counted as already there before it was sent. */
+function withTranscriptBaseline(send: PendingSessionSend, tr: SessionTranscriptSnapshot | undefined): PendingSessionSend {
+  const keys = new Set(send.baselineUserIds);
+  for (const item of tr?.items ?? []) if (item.kind === "user") keys.add(userItemKey(item));
+  return { ...send, baselineUserIds: keys };
 }
 
 /** Key for optimistic messages in the assistant chat (it has no Board conversation id). */
@@ -604,8 +612,9 @@ function threadsSignature(list: readonly BoardThreadSummary[]): string {
 function transcriptSignature(tr: SessionTranscriptSnapshot | undefined): string {
   if (!tr) return "";
   const last = tr.items[tr.items.length - 1];
+  // The timestamp too: a full window whose new last item repeats the previous id and text is still new.
   const lastSig = last
-    ? `${last.id}|${last.kind}|${"text" in last && typeof last.text === "string" ? `${last.text.length}:${last.text.slice(-24)}` : 0}|${"active" in last ? String(last.active) : ""}`
+    ? `${last.id}|${last.kind}|${"text" in last && typeof last.text === "string" ? `${last.text.length}:${last.text.slice(-24)}` : 0}|${"active" in last ? String(last.active) : ""}|${"timestamp" in last ? (last.timestamp ?? "") : ""}`
     : "";
   return `${tr.items.length}|${lastSig}|${tr.queuedMessages.length}|${tr.pendingInteraction?.id ?? ""}`;
 }
@@ -1681,13 +1690,20 @@ export function WorkspaceApp({
       setPendingSessionSends((prev) => {
         if (prev.length === 0) return prev;
         const now = Date.now();
+        const ranIn = new Set<string>();
         const next = prev.filter((p) => {
           const bySession = prev.filter((q) => q.sessionId === p.sessionId);
           const state = classifySessionSends(bySession, transcripts.get(p.sessionId)).get(p.id);
-          if (state === "ran") return false;
+          if (state === "ran") {
+            ranIn.add(p.sessionId);
+            return false;
+          }
           return !(state === "sending" && now - p.sentAt > SESSION_SEND_TIMEOUT_MS);
         });
-        return next.length === prev.length ? prev : next;
+        if (next.length === prev.length) return prev;
+        // The echo of a send that ran must not be taken by a later identical send once the first leaves the list:
+        // nothing in the transcript now is a later send's echo, or the classifier would have paired it.
+        return next.map((p) => (ranIn.has(p.sessionId) ? withTranscriptBaseline(p, transcripts.get(p.sessionId)) : p));
       });
     prune();
     const timer = setInterval(prune, 5_000);
@@ -1707,11 +1723,17 @@ export function WorkspaceApp({
     setOptimisticPosts((prev) => {
       const mine = prev.filter((p) => p.convId === ASSISTANT_CONV_ID);
       if (mine.length === 0) return prev;
+      const server = assistantServerLite(assistantTranscript);
       const keep = reset
         ? new Set<string>()
-        : new Set(filterUnmatchedOptimisticEntries(mine, assistantServerLite(assistantTranscript)).map((p) => p.tempId));
+        : new Set(filterUnmatchedOptimisticEntries(mine, server).map((p) => p.tempId));
       const next = prev.filter((p) => p.convId !== ASSISTANT_CONV_ID || keep.has(p.tempId));
-      return next.length === prev.length ? prev : next;
+      if (next.length === prev.length) return prev;
+      // As for direct messages: an echo already paired with a send that left must not clear a later identical one.
+      const shown = server.map((m) => m.id);
+      return next.map((p) =>
+        p.convId === ASSISTANT_CONV_ID ? { ...p, baselineServerIds: new Set([...p.baselineServerIds, ...shown]) } : p,
+      );
     });
   }, [assistantTranscript, assistantSessionId]);
 
@@ -2457,12 +2479,14 @@ export function WorkspaceApp({
       const asstSession = snapshot.assistant?.session;
       const tr = asstSession ? transcripts.get(asstSession.id) : undefined;
       if (tr) {
-        for (const it of tr.items) {
+        // Rows need distinct ids even when a stream from an older daemon repeats one (e.g. `u-241` after a restart).
+        for (const it of withDistinctIds(tr.items)) {
           if (it.kind === "user") {
+            const id = `asst-u:${it.id}`;
             items.push({
-              id: `asst-u:${it.id}`,
+              id,
               message: {
-                id: `asst-u:${it.id}`,
+                id,
                 channel: "assistant",
                 text: it.text,
                 createdAt: it.timestamp ?? new Date().toISOString(),
@@ -2474,10 +2498,11 @@ export function WorkspaceApp({
               replyCount: 0,
             });
           } else if (it.kind === "assistant" && it.text.trim()) {
+            const id = `asst-a:${it.id}`;
             items.push({
-              id: `asst-a:${it.id}`,
+              id,
               message: {
-                id: `asst-a:${it.id}`,
+                id,
                 channel: "assistant",
                 text: it.text,
                 createdAt: it.timestamp ?? new Date().toISOString(),

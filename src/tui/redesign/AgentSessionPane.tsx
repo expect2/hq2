@@ -182,6 +182,24 @@ const TranscriptItemRow = memo(function TranscriptItemRow(props: {
   );
 });
 
+/**
+ * The items with distinct ids, so rows and scroll anchors never share one. Streams from an older daemon can
+ * repeat an id (e.g. `u-241` after each restart); later copies become `u-241#2`, `u-241#3`. Returns `items`
+ * itself when nothing repeats.
+ */
+export function withDistinctIds<T extends { id: string }>(items: readonly T[]): T[] {
+  const used = new Map<string, number>();
+  let changed = false;
+  const out = items.map((item) => {
+    const n = used.get(item.id) ?? 0;
+    used.set(item.id, n + 1);
+    if (n === 0) return item;
+    changed = true;
+    return { ...item, id: `${item.id}#${n + 1}` };
+  });
+  return changed ? out : (items as T[]);
+}
+
 const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
   width: number;
   sessionId: string;
@@ -206,7 +224,7 @@ const AgentSessionStreamBody = memo(function AgentSessionStreamBody(props: {
   const codeRenderer = useMemo(() => makeCodeSurfaceRenderer(renderer), [renderer, themeName]);
   const innerW = Math.max(20, width - 5);
 
-  const items = transcript?.items ?? [];
+  const items = useMemo(() => withDistinctIds(transcript?.items ?? []), [transcript?.items]);
   const history = useWindowedHistory({
     totalCount: items.length,
     resetKey: sessionId,
