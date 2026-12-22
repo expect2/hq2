@@ -22237,7 +22237,10 @@ export class Hq2Daemon {
     for (const f of files) {
       const fullPath = resolve(cwd, f.relativePath);
       if (f.relativePath === ".agents/hooks.json") {
-        mergeAgyHooksFile(fullPath, this.hq2Bin);
+        // The project file outlives this daemon (and a preview's temp checkout): name the installed launcher, and
+        // write nothing rather than a path that will be deleted.
+        const hookBin = findInstalledHq2Launcher(this.homeDirOverride) ?? this.hq2Bin;
+        if (!isTemporaryPath(hookBin)) mergeAgyHooksFile(fullPath, hookBin);
       } else {
         mkdirSync(dirname(fullPath), { recursive: true });
         writeFileSync(fullPath, f.content, "utf8");
@@ -24724,9 +24727,11 @@ export function defaultInstallsGlobalHooks(opts: {
 
 /** True for paths under the system temp directories, which are deleted (test checkouts, worktrees). */
 export function isTemporaryPath(path: string): boolean {
-  let real = path;
+  // Both the path as named and where it leads: a temp symlink to an install, or an install link into a temp
+  // checkout, each break once the temp directory goes.
+  const forms = new Set([resolve(path)]);
   try {
-    real = realpathSync(path);
+    forms.add(realpathSync(path));
   } catch {
     // not on disk: judge the path as given
   }
@@ -24739,7 +24744,7 @@ export function isTemporaryPath(path: string): boolean {
       // ignore
     }
   }
-  return [...roots].some((root) => real === root || real.startsWith(`${root}/`));
+  return [...forms].some((form) => [...roots].some((root) => form === root || form.startsWith(`${root}/`)));
 }
 
 /**

@@ -30,32 +30,61 @@ export function buildAgyHq2HookEntry(hq2Bin: string): Record<string, unknown> {
  * (preserving every other named hook the user or plugins have configured).
  */
 export function mergeAgyHooksFile(filePath: string, hq2Bin: string): void {
-  let existing: Record<string, unknown> = {};
-  if (existsSync(filePath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        existing = parsed as Record<string, unknown>;
-      }
-    } catch {
-      existing = {};
-    }
+  const existing = readJsonObjectFile(filePath);
+  if (!existing) return; // unreadable: leave the user's file alone rather than replace it
+
+  // An older hq2 wrote its commands into a set named "hooks": take out only those, keeping the user's.
+  if (existing.hooks !== undefined && JSON.stringify(existing.hooks).includes(HQ2_AGY_HOOK_MARKER)) {
+    const cleaned = withoutHq2Commands(existing.hooks, HQ2_AGY_HOOK_MARKER);
+    if (cleaned === undefined) delete existing.hooks;
+    else existing.hooks = cleaned;
   }
 
-  // Clean up legacy mistaken top-level "hooks" key if it only contained hq2 commands
-  if (existing.hooks && typeof existing.hooks === "object") {
-    const rawStr = JSON.stringify(existing.hooks);
-    if (rawStr.includes("internal hook-event --harness agy")) {
-      delete existing.hooks;
-    }
-  }
-
-  existing.hq2 = buildAgyHq2HookEntry(hq2Bin);
+  // Keep the user's switch on hq2's set (agy documents `enabled: false`), and nothing else of the old set.
+  const previous = existing.hq2 && typeof existing.hq2 === "object" ? (existing.hq2 as Record<string, unknown>) : undefined;
+  existing.hq2 = {
+    ...(previous && "enabled" in previous ? { enabled: previous.enabled } : {}),
+    ...buildAgyHq2HookEntry(hq2Bin),
+  };
   mkdirSync(dirname(filePath), { recursive: true });
   writeFileSync(filePath, `${JSON.stringify(existing, null, 2)}\n`, "utf8");
 }
 
 const HQ2_CODEX_HOOK_MARKER = "internal hook-event --harness codex";
+const HQ2_AGY_HOOK_MARKER = "internal hook-event --harness agy";
+
+/** The JSON object in `filePath`, `{}` when there is no file, or null when it exists but is not a JSON object. */
+function readJsonObjectFile(filePath: string): Record<string, unknown> | null {
+  if (!existsSync(filePath)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `value` without the handlers (`{ command }` objects) whose command contains `marker`, dropping arrays,
+ * groups and events left empty by that; undefined when nothing of the user's remains.
+ */
+function withoutHq2Commands(value: unknown, marker: string): unknown {
+  if (Array.isArray(value)) {
+    const kept = value.map((v) => withoutHq2Commands(v, marker)).filter((v) => v !== undefined);
+    return value.length > 0 && kept.length === 0 ? undefined : kept;
+  }
+  if (!value || typeof value !== "object") return value;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.command === "string") return obj.command.includes(marker) ? undefined : obj;
+  const out: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(obj)) {
+    const next = withoutHq2Commands(child, marker);
+    if (next !== undefined) out[key] = next;
+  }
+  // A group whose handlers all went (only a matcher left), or a set left empty, goes too.
+  if ("hooks" in obj && !("hooks" in out)) return undefined;
+  return Object.keys(obj).length > 0 && Object.keys(out).length === 0 ? undefined : out;
+}
 
 function isHq2CodexHandler(handler: unknown): boolean {
   return JSON.stringify(handler ?? null).includes(HQ2_CODEX_HOOK_MARKER);
@@ -91,17 +120,8 @@ export function mergeCodexHooksFile(filePath: string, hq2Bin: string): void {
     "SessionEnd",
   ];
 
-  let root: Record<string, unknown> = {};
-  if (existsSync(filePath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        root = parsed as Record<string, unknown>;
-      }
-    } catch {
-      root = {};
-    }
-  }
+  const root = readJsonObjectFile(filePath);
+  if (!root) return; // unreadable: leave the user's file alone rather than replace it
 
   const hooksObj: Record<string, unknown[]> =
     root.hooks && typeof root.hooks === "object" && !Array.isArray(root.hooks)
