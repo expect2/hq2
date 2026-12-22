@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mergeAgyHooksFile, mergeCodexHooksFile } from "../src/daemon/harnesses/hooks-install.js";
+import { isHq2HookCommand, mergeAgyHooksFile, mergeCodexHooksFile } from "../src/daemon/harnesses/hooks-install.js";
 import { defaultInstallsGlobalHooks, findInstalledHq2Launcher, Hq2Daemon, isTemporaryPath } from "../src/daemon/index.js";
 import type { TmuxController } from "../src/daemon/tmux.js";
 
@@ -29,8 +29,9 @@ function seedStaleCodexHooks(filePath: string): void {
   for (const event of CODEX_EVENTS) hooks[event] = [{ hooks: [hq2(event)] }];
   hooks.Stop = [
     { hooks: [{ type: "command", command: "/usr/local/bin/cc-status stop" }] },
-    // A user handler in the same group as hq2's must survive.
+    // A user handler in the same group as hq2's must survive, and so must one that only mentions hq2's words.
     { matcher: "*", hooks: [{ type: "command", command: "/usr/local/bin/notify-done" }, hq2("Stop")] },
+    { hooks: [{ type: "command", command: 'printf "internal hook-event --harness codex"', statusMessage: "hq2 internal hook-event" }] },
   ];
   writeFileSync(filePath, `${JSON.stringify({ description: "keep-me", hooks }, null, 2)}\n`);
 }
@@ -72,12 +73,13 @@ describe("Codex hooks merge", () => {
     const once = readFileSync(file, "utf8");
     const parsed = JSON.parse(once);
     expect(parsed.description).toBe("keep-me");
-    const hq2Commands = commandsIn(parsed.hooks).filter((c) => c.includes("internal hook-event"));
+    const hq2Commands = commandsIn(parsed.hooks).filter((c) => isHq2HookCommand(c, "codex"));
     expect(hq2Commands).toHaveLength(CODEX_EVENTS.length);
     expect(hq2Commands.every((c) => c.startsWith("/opt/hq2/bin/hq2 "))).toBe(true);
     expect(commandsIn(parsed.hooks.Stop)).toEqual([
       "/usr/local/bin/cc-status stop",
       "/usr/local/bin/notify-done",
+      'printf "internal hook-event --harness codex"',
       "/opt/hq2/bin/hq2 internal hook-event --harness codex --event Stop",
     ]);
     expect(parsed.hooks.Stop[1].matcher).toBe("*");
@@ -87,6 +89,15 @@ describe("Codex hooks merge", () => {
 });
 
 describe("hook merges leave the user's settings alone", () => {
+  it("recognises only commands hq2 generated", () => {
+    expect(isHq2HookCommand("/Users/x/.local/bin/hq2 internal hook-event --harness codex --event Stop", "codex")).toBe(true);
+    expect(isHq2HookCommand("'/Users/x/my apps/hq/bin/hq2.mjs' internal hook-event --harness agy --event Stop", "agy")).toBe(true);
+    expect(isHq2HookCommand("hq2 internal hook-event --harness codex --event PreToolUse", "codex")).toBe(true);
+    expect(isHq2HookCommand("hq2 internal hook-event --harness codex --event Stop", "agy")).toBe(false);
+    expect(isHq2HookCommand('printf "internal hook-event --harness codex"', "codex")).toBe(false);
+    expect(isHq2HookCommand("/usr/bin/logger internal hook-event --harness codex --event Stop", "codex")).toBe(false);
+  });
+
   it("keeps Antigravity's enabled:false on hq2's set and the user's commands in a legacy set", () => {
     const dir = tempDir("hq2-agy-merge-");
     const file = join(dir, "hooks.json");
@@ -184,7 +195,7 @@ describe("global hooks after a temp checkout was deleted (isolated HOME)", () =>
         const agy = readFileSync(agyFile, "utf8");
         if (previous) expect({ codex, agy }).toEqual(previous);
         previous = { codex, agy };
-        const hq2Codex = commandsIn(JSON.parse(codex).hooks).filter((c) => c.includes("internal hook-event"));
+        const hq2Codex = commandsIn(JSON.parse(codex).hooks).filter((c) => isHq2HookCommand(c, "codex"));
         const hq2Agy = commandsIn(JSON.parse(agy).hq2);
         expect(hq2Codex).toHaveLength(CODEX_EVENTS.length);
         expect(hq2Agy).toHaveLength(AGY_EVENTS.length);
@@ -232,6 +243,10 @@ describe("global hooks after a temp checkout was deleted (isolated HOME)", () =>
     expect(defaultInstallsGlobalHooks({ previewMode: true, hq2Bin: installed, env: {} })).toBe(false);
     expect(defaultInstallsGlobalHooks({ previewMode: false, hq2Bin: installed, env: { VITEST: "true" } })).toBe(false);
     expect(defaultInstallsGlobalHooks({ previewMode: false, hq2Bin: installed, env: { HQ2_NO_GLOBAL_HOOKS: "1" } })).toBe(false);
+    // hq2's own spawn worktrees are removed by `hq2 spawn done`.
+    const worktrees = "/Users/someone/.hq2/worktrees";
+    expect(defaultInstallsGlobalHooks({ previewMode: false, hq2Bin: `${worktrees}/w1/bin/hq2.mjs`, env: {}, disposableRoots: [worktrees] })).toBe(false);
+    expect(defaultInstallsGlobalHooks({ previewMode: false, hq2Bin: "/Users/someone/git/hq/bin/hq2.mjs", env: {}, disposableRoots: [worktrees] })).toBe(true);
   });
 
   it("writes no project .agents/hooks.json naming a temp checkout when no installed launcher exists", async () => {

@@ -716,6 +716,7 @@ export class Hq2Daemon {
       resolveDefaultHq2Bin({
         preferLauncher: !isPreviewHq2Home(this.hq2Home),
         homeDir: options?.homeDir ?? homedir(),
+        disposableRoots: this.disposableRoots(),
       });
     if (options?.ide2Bin?.trim()) {
       const checked = validateIde2BinPath(options.ide2Bin);
@@ -746,7 +747,12 @@ export class Hq2Daemon {
     // NEVER touch global harness hooks (~/.codex/hooks.json, ~/.gemini/config/hooks.json) or shared
     // ~/.agents/skills/hq2 when running in preview mode, non-default HQ2_HOME, or tests!
     this.installGlobalHooks =
-      options?.installGlobalHooks ?? defaultInstallsGlobalHooks({ previewMode: this.previewMode, hq2Bin: this.hq2Bin });
+      options?.installGlobalHooks ??
+      defaultInstallsGlobalHooks({
+        previewMode: this.previewMode,
+        hq2Bin: this.hq2Bin,
+        disposableRoots: this.disposableRoots(),
+      });
     this.spawnRemoteTransport = options?.spawnRemoteTransport;
     this.execGh = options?.execGh;
     this.openBrowser = options?.openBrowser;
@@ -22229,6 +22235,14 @@ export class Hq2Daemon {
     return `${base.slice(0, 28)}-${randomUUID().slice(0, 6)}`;
   }
 
+  /** Directories whose checkouts hq2 deletes itself: this home's and the default home's spawn worktrees. */
+  private disposableRoots(): string[] {
+    return [
+      getHq2Paths(this.hq2Home).worktreesDir,
+      getHq2Paths(join(this.homeDirOverride ?? homedir(), ".hq2")).worktreesDir,
+    ];
+  }
+
   private async writePreLaunchFiles(
     cwd: string,
     files?: Array<{ relativePath: string; content: string; gitExclude?: boolean }>,
@@ -22239,8 +22253,9 @@ export class Hq2Daemon {
       if (f.relativePath === ".agents/hooks.json") {
         // The project file outlives this daemon (and a preview's temp checkout): name the installed launcher, and
         // write nothing rather than a path that will be deleted.
-        const hookBin = findInstalledHq2Launcher(this.homeDirOverride) ?? this.hq2Bin;
-        if (!isTemporaryPath(hookBin)) mergeAgyHooksFile(fullPath, hookBin);
+        const disposable = (p: string) => isTemporaryPath(p, this.disposableRoots());
+        const hookBin = findInstalledHq2Launcher(this.homeDirOverride, undefined, disposable) ?? this.hq2Bin;
+        if (!disposable(hookBin)) mergeAgyHooksFile(fullPath, hookBin);
       } else {
         mkdirSync(dirname(fullPath), { recursive: true });
         writeFileSync(fullPath, f.content, "utf8");
@@ -24720,13 +24735,22 @@ export function defaultInstallsGlobalHooks(opts: {
   previewMode: boolean;
   hq2Bin: string;
   env?: NodeJS.ProcessEnv;
+  disposableRoots?: readonly string[];
 }): boolean {
   const env = opts.env ?? process.env;
-  return !env.VITEST && !opts.previewMode && env.HQ2_NO_GLOBAL_HOOKS !== "1" && !isTemporaryPath(opts.hq2Bin);
+  return (
+    !env.VITEST &&
+    !opts.previewMode &&
+    env.HQ2_NO_GLOBAL_HOOKS !== "1" &&
+    !isTemporaryPath(opts.hq2Bin, opts.disposableRoots)
+  );
 }
 
-/** True for paths under the system temp directories, which are deleted (test checkouts, worktrees). */
-export function isTemporaryPath(path: string): boolean {
+/**
+ * True for paths under the system temp directories or `extraRoots` (e.g. hq2's own `~/.hq2/worktrees`, which
+ * `hq2 spawn done` removes): checkouts there are deleted, so nothing that outlives them may name them.
+ */
+export function isTemporaryPath(path: string, extraRoots: readonly string[] = []): boolean {
   // Both the path as named and where it leads: a temp symlink to an install, or an install link into a temp
   // checkout, each break once the temp directory goes.
   const forms = new Set([resolve(path)]);
@@ -24736,7 +24760,7 @@ export function isTemporaryPath(path: string): boolean {
     // not on disk: judge the path as given
   }
   const roots = new Set<string>();
-  for (const root of [tmpdir(), "/tmp", "/private/tmp", "/var/folders", "/private/var/folders"]) {
+  for (const root of [tmpdir(), "/tmp", "/private/tmp", "/var/folders", "/private/var/folders", ...extraRoots]) {
     roots.add(resolve(root));
     try {
       roots.add(realpathSync(root));
@@ -24772,9 +24796,15 @@ export function findInstalledHq2Launcher(
   return undefined;
 }
 
-function resolveDefaultHq2Bin(options?: { preferLauncher?: boolean; homeDir?: string }): string {
+function resolveDefaultHq2Bin(options?: {
+  preferLauncher?: boolean;
+  homeDir?: string;
+  disposableRoots?: readonly string[];
+}): string {
   if (options?.preferLauncher) {
-    const launcher = findInstalledHq2Launcher(options.homeDir);
+    const launcher = findInstalledHq2Launcher(options.homeDir, undefined, (p) =>
+      isTemporaryPath(p, options.disposableRoots),
+    );
     if (launcher) return launcher;
   }
   const here = dirname(fileURLToPath(import.meta.url));

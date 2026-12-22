@@ -34,8 +34,8 @@ export function mergeAgyHooksFile(filePath: string, hq2Bin: string): void {
   if (!existing) return; // unreadable: leave the user's file alone rather than replace it
 
   // An older hq2 wrote its commands into a set named "hooks": take out only those, keeping the user's.
-  if (existing.hooks !== undefined && JSON.stringify(existing.hooks).includes(HQ2_AGY_HOOK_MARKER)) {
-    const cleaned = withoutHq2Commands(existing.hooks, HQ2_AGY_HOOK_MARKER);
+  if (existing.hooks !== undefined) {
+    const cleaned = withoutHq2Commands(existing.hooks, "agy");
     if (cleaned === undefined) delete existing.hooks;
     else existing.hooks = cleaned;
   }
@@ -50,8 +50,22 @@ export function mergeAgyHooksFile(filePath: string, hq2Bin: string): void {
   writeFileSync(filePath, `${JSON.stringify(existing, null, 2)}\n`, "utf8");
 }
 
-const HQ2_CODEX_HOOK_MARKER = "internal hook-event --harness codex";
-const HQ2_AGY_HOOK_MARKER = "internal hook-event --harness agy";
+/**
+ * Whether `command` is one hq2 generated: an `hq2` / `hq2.mjs` executable (any path, maybe shell-quoted) called
+ * with exactly `internal hook-event --harness <harness> --event <Event>`. A user command that merely mentions
+ * those words (an echo, a status message) is not.
+ */
+export function isHq2HookCommand(command: unknown, harness: string): boolean {
+  if (typeof command !== "string") return false;
+  const m = /^('(?:[^']|'"'"')*'|"[^"]*"|\S+) internal hook-event --harness ([a-z0-9-]+) --event [A-Za-z]+$/.exec(command.trim());
+  if (!m || m[2] !== harness) return false;
+  const bin = m[1]!.startsWith("'") ? m[1]!.slice(1, -1).replace(/'"'"'/g, "'") : m[1]!.replace(/^"|"$/g, "");
+  return /(^|\/)hq2(\.mjs)?$/.test(bin);
+}
+
+function isHq2Handler(handler: unknown, harness: string): boolean {
+  return !!handler && typeof handler === "object" && isHq2HookCommand((handler as { command?: unknown }).command, harness);
+}
 
 /** The JSON object in `filePath`, `{}` when there is no file, or null when it exists but is not a JSON object. */
 function readJsonObjectFile(filePath: string): Record<string, unknown> | null {
@@ -65,20 +79,20 @@ function readJsonObjectFile(filePath: string): Record<string, unknown> | null {
 }
 
 /**
- * `value` without the handlers (`{ command }` objects) whose command contains `marker`, dropping arrays,
+ * `value` without the handlers (`{ command }` objects) that hq2 generated for `harness`, dropping arrays,
  * groups and events left empty by that; undefined when nothing of the user's remains.
  */
-function withoutHq2Commands(value: unknown, marker: string): unknown {
+function withoutHq2Commands(value: unknown, harness: string): unknown {
   if (Array.isArray(value)) {
-    const kept = value.map((v) => withoutHq2Commands(v, marker)).filter((v) => v !== undefined);
+    const kept = value.map((v) => withoutHq2Commands(v, harness)).filter((v) => v !== undefined);
     return value.length > 0 && kept.length === 0 ? undefined : kept;
   }
   if (!value || typeof value !== "object") return value;
   const obj = value as Record<string, unknown>;
-  if (typeof obj.command === "string") return obj.command.includes(marker) ? undefined : obj;
+  if (typeof obj.command === "string") return isHq2HookCommand(obj.command, harness) ? undefined : obj;
   const out: Record<string, unknown> = {};
   for (const [key, child] of Object.entries(obj)) {
-    const next = withoutHq2Commands(child, marker);
+    const next = withoutHq2Commands(child, harness);
     if (next !== undefined) out[key] = next;
   }
   // A group whose handlers all went (only a matcher left), or a set left empty, goes too.
@@ -86,19 +100,16 @@ function withoutHq2Commands(value: unknown, marker: string): unknown {
   return Object.keys(obj).length > 0 && Object.keys(out).length === 0 ? undefined : out;
 }
 
-function isHq2CodexHandler(handler: unknown): boolean {
-  return JSON.stringify(handler ?? null).includes(HQ2_CODEX_HOOK_MARKER);
-}
 
 /** `group` without hq2's handlers: dropped when only hq2's were in it, otherwise kept with the rest in order. */
 function withoutHq2CodexHandlers(group: unknown): unknown[] {
-  if (!isHq2CodexHandler(group)) return [group];
+  if (isHq2Handler(group, "codex")) return [];
   const handlers =
     group && typeof group === "object" && Array.isArray((group as { hooks?: unknown }).hooks)
       ? ((group as { hooks: unknown[] }).hooks)
       : null;
-  if (!handlers) return [];
-  const kept = handlers.filter((handler) => !isHq2CodexHandler(handler));
+  if (!handlers || !handlers.some((handler) => isHq2Handler(handler, "codex"))) return [group];
+  const kept = handlers.filter((handler) => !isHq2Handler(handler, "codex"));
   return kept.length > 0 ? [{ ...(group as Record<string, unknown>), hooks: kept }] : [];
 }
 
