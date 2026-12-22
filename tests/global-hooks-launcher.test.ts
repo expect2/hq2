@@ -1,0 +1,198 @@
+import { spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { mergeCodexHooksFile } from "../src/daemon/harnesses/hooks-install.js";
+import { defaultInstallsGlobalHooks, findInstalledHq2Launcher, Hq2Daemon, isTemporaryPath } from "../src/daemon/index.js";
+import type { TmuxController } from "../src/daemon/tmux.js";
+
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()!();
+});
+
+const CODEX_EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PostToolUse", "Stop", "SessionEnd"];
+const AGY_EVENTS = ["SessionStart", "PreInvocation", "PostToolUse", "Stop"];
+const STALE = "/private/tmp/deleted-checkout/bin/hq2.mjs";
+
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+/** A Codex hooks file as left by a daemon that ran from a since-deleted temp checkout, with user hooks around it. */
+function seedStaleCodexHooks(filePath: string): void {
+  const hq2 = (event: string) => ({ type: "command", command: `${STALE} internal hook-event --harness codex --event ${event}` });
+  const hooks: Record<string, unknown[]> = {};
+  for (const event of CODEX_EVENTS) hooks[event] = [{ hooks: [hq2(event)] }];
+  hooks.Stop = [
+    { hooks: [{ type: "command", command: "/usr/local/bin/cc-status stop" }] },
+    // A user handler in the same group as hq2's must survive.
+    { matcher: "*", hooks: [{ type: "command", command: "/usr/local/bin/notify-done" }, hq2("Stop")] },
+  ];
+  writeFileSync(filePath, `${JSON.stringify({ trusted: ["keep-me"], hooks }, null, 2)}\n`);
+}
+
+function commandsIn(value: unknown): string[] {
+  const out: string[] = [];
+  const walk = (v: unknown) => {
+    if (Array.isArray(v)) v.forEach(walk);
+    else if (v && typeof v === "object") {
+      for (const [k, child] of Object.entries(v)) {
+        if (k === "command" && typeof child === "string") out.push(child);
+        else walk(child);
+      }
+    }
+  };
+  walk(value);
+  return out;
+}
+
+function fakeTmux(): TmuxController {
+  return {
+    listSessions: async () => [],
+    hasSession: async () => false,
+    createSession: async () => {},
+    killSession: async () => {},
+    sendText: async () => {},
+    sendKey: async () => {},
+    capturePane: async () => "",
+    setWaitingBanner: async () => {},
+  } as unknown as TmuxController;
+}
+
+describe("Codex hooks merge", () => {
+  it("repoints every hq2 handler, keeps user handlers in place and order, and is stable on a second run", () => {
+    const dir = tempDir("hq2-codex-merge-");
+    const file = join(dir, "hooks.json");
+    seedStaleCodexHooks(file);
+    mergeCodexHooksFile(file, "/opt/hq2/bin/hq2");
+    const once = readFileSync(file, "utf8");
+    const parsed = JSON.parse(once);
+    expect(parsed.trusted).toEqual(["keep-me"]);
+    const hq2Commands = commandsIn(parsed.hooks).filter((c) => c.includes("internal hook-event"));
+    expect(hq2Commands).toHaveLength(CODEX_EVENTS.length);
+    expect(hq2Commands.every((c) => c.startsWith("/opt/hq2/bin/hq2 "))).toBe(true);
+    expect(commandsIn(parsed.hooks.Stop)).toEqual([
+      "/usr/local/bin/cc-status stop",
+      "/usr/local/bin/notify-done",
+      "/opt/hq2/bin/hq2 internal hook-event --harness codex --event Stop",
+    ]);
+    expect(parsed.hooks.Stop[1].matcher).toBe("*");
+    mergeCodexHooksFile(file, "/opt/hq2/bin/hq2");
+    expect(readFileSync(file, "utf8")).toBe(once);
+  });
+});
+
+describe("installed launcher", () => {
+  it("prefers an hq2 on PATH, falls back to ~/.local/bin/hq2, and never picks one in a temp directory", () => {
+    const home = tempDir("hq2-launcher-home-");
+    const pathDir = tempDir("hq2-launcher-path-");
+    const target = join(home, "target.mjs");
+    writeFileSync(target, "#!/bin/sh\n");
+    chmodSync(target, 0o755);
+    mkdirSync(join(home, ".local", "bin"), { recursive: true });
+    symlinkSync(target, join(home, ".local", "bin", "hq2"));
+    symlinkSync(target, join(pathDir, "hq2"));
+    // Every fixture lives in a temp directory, which is exactly what must be refused.
+    expect(isTemporaryPath(target)).toBe(true);
+    expect(findInstalledHq2Launcher(home, pathDir)).toBeUndefined();
+    // Judged as an installed location, the PATH entry wins, then ~/.local/bin, and a missing one is skipped.
+    const installedAnywhere = () => false;
+    expect(findInstalledHq2Launcher(home, `/nonexistent:${pathDir}`, installedAnywhere)).toBe(join(pathDir, "hq2"));
+    expect(findInstalledHq2Launcher(home, "/nonexistent", installedAnywhere)).toBe(join(home, ".local", "bin", "hq2"));
+    rmSync(target);
+    expect(findInstalledHq2Launcher(home, pathDir, installedAnywhere)).toBeUndefined();
+    expect(isTemporaryPath("/Users/someone/.local/bin/hq2")).toBe(false);
+    expect(isTemporaryPath(resolve(tmpdir(), "x"))).toBe(true);
+  });
+});
+
+describe("global hooks after a temp checkout was deleted (isolated HOME)", () => {
+  it("repoints Codex and Antigravity hooks to the live install, and each event reaches the daemon exactly once", async () => {
+    const fakeHome = tempDir("hq2-hooks-home-");
+    const hq2Home = join(fakeHome, ".hq2");
+    mkdirSync(join(fakeHome, ".codex"), { recursive: true });
+    mkdirSync(join(fakeHome, ".gemini", "config"), { recursive: true });
+    const codexFile = join(fakeHome, ".codex", "hooks.json");
+    const agyFile = join(fakeHome, ".gemini", "config", "hooks.json");
+    seedStaleCodexHooks(codexFile);
+    writeFileSync(agyFile, JSON.stringify({ mine: { Stop: [{ type: "command", command: "/usr/local/bin/mine" }] }, hq2: { Stop: [{ type: "command", command: `${STALE} internal hook-event --harness agy --event Stop` }] } }));
+    // The live install's launcher, standing in for ~/.local/bin/hq2.
+    const liveBin = resolve(process.cwd(), "bin", "hq2.mjs");
+
+    const boot = async () => {
+      const daemon = new Hq2Daemon({
+        hq2Home,
+        homeDir: fakeHome,
+        hq2Bin: liveBin,
+        tmux: fakeTmux(),
+        enableBoardPolling: false,
+        enablePlugins: false,
+        installGlobalHooks: true,
+        watchdogIntervalMs: 60_000,
+      });
+      await daemon.start({ listenSocket: true });
+      return daemon;
+    };
+
+    let previous: { codex: string; agy: string } | undefined;
+    for (let run = 0; run < 2; run++) {
+      const daemon = await boot();
+      try {
+        const codex = readFileSync(codexFile, "utf8");
+        const agy = readFileSync(agyFile, "utf8");
+        if (previous) expect({ codex, agy }).toEqual(previous);
+        previous = { codex, agy };
+        const hq2Codex = commandsIn(JSON.parse(codex).hooks).filter((c) => c.includes("internal hook-event"));
+        const hq2Agy = commandsIn(JSON.parse(agy).hq2);
+        expect(hq2Codex).toHaveLength(CODEX_EVENTS.length);
+        expect(hq2Agy).toHaveLength(AGY_EVENTS.length);
+        expect(JSON.parse(agy).mine).toBeDefined();
+        expect(commandsIn(JSON.parse(codex).hooks.Stop)).toContain("/usr/local/bin/notify-done");
+        for (const command of [...hq2Codex, ...hq2Agy]) {
+          expect(command).not.toContain(STALE);
+          expect(existsSync(command.split(" ")[0]!.replace(/^'|'$/g, ""))).toBe(true);
+        }
+
+        const received = vi.spyOn(daemon, "handleHookEvent");
+        for (const command of hq2Codex) {
+          // Asynchronously: the daemon answering the hook runs in this process.
+          const status = await new Promise<number | null>((done) => {
+            const child = spawn("/bin/sh", ["-c", command], {
+              env: {
+                ...process.env,
+                HOME: fakeHome,
+                HQ2_HOME: hq2Home,
+                HQ2_SOCKET: join(hq2Home, "hq2d.sock"),
+                HQ2_SESSION_ID: "s-hook-check",
+              },
+              stdio: ["pipe", "ignore", "ignore"],
+            });
+            child.stdin.end("{}");
+            child.on("close", done);
+          });
+          expect(status).toBe(0);
+        }
+        const events = received.mock.calls.map((call) => call[0].event);
+        expect(events.sort()).toEqual([...CODEX_EVENTS].sort());
+        received.mockRestore();
+      } finally {
+        await daemon.shutdown({ stopSessions: true });
+      }
+    }
+  }, 120_000);
+
+  it("never writes global hooks by default from a temp checkout, in preview, under tests or when opted out", () => {
+    const installed = "/Users/someone/.local/bin/hq2";
+    const temp = join(tmpdir(), "checkout", "bin", "hq2.mjs");
+    expect(defaultInstallsGlobalHooks({ previewMode: false, hq2Bin: installed, env: {} })).toBe(true);
+    expect(defaultInstallsGlobalHooks({ previewMode: false, hq2Bin: temp, env: {} })).toBe(false);
+    expect(defaultInstallsGlobalHooks({ previewMode: false, hq2Bin: "/private/tmp/x/bin/hq2.mjs", env: {} })).toBe(false);
+    expect(defaultInstallsGlobalHooks({ previewMode: true, hq2Bin: installed, env: {} })).toBe(false);
+    expect(defaultInstallsGlobalHooks({ previewMode: false, hq2Bin: installed, env: { VITEST: "true" } })).toBe(false);
+    expect(defaultInstallsGlobalHooks({ previewMode: false, hq2Bin: installed, env: { HQ2_NO_GLOBAL_HOOKS: "1" } })).toBe(false);
+  });
+});

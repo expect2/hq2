@@ -55,6 +55,24 @@ export function mergeAgyHooksFile(filePath: string, hq2Bin: string): void {
   writeFileSync(filePath, `${JSON.stringify(existing, null, 2)}\n`, "utf8");
 }
 
+const HQ2_CODEX_HOOK_MARKER = "internal hook-event --harness codex";
+
+function isHq2CodexHandler(handler: unknown): boolean {
+  return JSON.stringify(handler ?? null).includes(HQ2_CODEX_HOOK_MARKER);
+}
+
+/** `group` without hq2's handlers: dropped when only hq2's were in it, otherwise kept with the rest in order. */
+function withoutHq2CodexHandlers(group: unknown): unknown[] {
+  if (!isHq2CodexHandler(group)) return [group];
+  const handlers =
+    group && typeof group === "object" && Array.isArray((group as { hooks?: unknown }).hooks)
+      ? ((group as { hooks: unknown[] }).hooks)
+      : null;
+  if (!handlers) return [];
+  const kept = handlers.filter((handler) => !isHq2CodexHandler(handler));
+  return kept.length > 0 ? [{ ...(group as Record<string, unknown>), hooks: kept }] : [];
+}
+
 /**
  * Non-destructively merges `hq2` lifecycle hook entries into `~/.codex/hooks.json`
  * (preserving all existing user hooks such as `iterm2/cc-status`).
@@ -94,8 +112,9 @@ export function mergeCodexHooksFile(filePath: string, hq2Bin: string): void {
     const command = `${bin} internal hook-event --harness codex --event ${event}`;
     const list = Array.isArray(hooksObj[event]) ? [...hooksObj[event]!] : [];
 
-    // Replace any existing hq2 hook entry for this event (idempotent), keeping all user entries intact
-    const filtered = list.filter((group) => !JSON.stringify(group).includes("internal hook-event --harness codex"));
+    // Replace hq2's own handlers for this event (idempotent, whatever path they named), keeping every other
+    // handler where it was, including any the user added to the same group as an hq2 handler.
+    const filtered = list.flatMap((group) => withoutHq2CodexHandlers(group));
     filtered.push({
       hooks: [
         {

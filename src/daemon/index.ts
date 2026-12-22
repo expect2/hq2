@@ -4,18 +4,21 @@ export { resolveLocalImagePathsInPageApplyOps };
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  accessSync,
   chmodSync,
+  constants as fsConstants,
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
-import { homedir } from "node:os";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HQ2_BUILD_ID } from "../shared/build-info.js";
 import {
@@ -706,7 +709,14 @@ export class Hq2Daemon {
     this.buildId = options?.buildId?.trim() || HQ2_BUILD_ID;
     this.distDirOverride = options?.distDir;
     this.pinnedBundles = { dir: join(this.hq2Home, "run", sanitizeBuildId(this.buildId)) };
-    this.hq2Bin = options?.hq2Bin ?? resolveDefaultHq2Bin();
+    // Hook commands outlive this process in harness config files, so they name the installed launcher
+    // (e.g. ~/.local/bin/hq2) rather than whichever checkout this daemon runs from (preview keeps its checkout).
+    this.hq2Bin =
+      options?.hq2Bin ??
+      resolveDefaultHq2Bin({
+        preferLauncher: !isPreviewHq2Home(this.hq2Home),
+        homeDir: options?.homeDir ?? homedir(),
+      });
     if (options?.ide2Bin?.trim()) {
       const checked = validateIde2BinPath(options.ide2Bin);
       if (!checked.ok) {
@@ -736,10 +746,7 @@ export class Hq2Daemon {
     // NEVER touch global harness hooks (~/.codex/hooks.json, ~/.gemini/config/hooks.json) or shared
     // ~/.agents/skills/hq2 when running in preview mode, non-default HQ2_HOME, or tests!
     this.installGlobalHooks =
-      options?.installGlobalHooks ??
-      (!process.env.VITEST &&
-        !this.previewMode &&
-        process.env.HQ2_NO_GLOBAL_HOOKS !== "1");
+      options?.installGlobalHooks ?? defaultInstallsGlobalHooks({ previewMode: this.previewMode, hq2Bin: this.hq2Bin });
     this.spawnRemoteTransport = options?.spawnRemoteTransport;
     this.execGh = options?.execGh;
     this.openBrowser = options?.openBrowser;
@@ -1158,7 +1165,7 @@ export class Hq2Daemon {
         onPluginsChanged: () => {
           if (this.installGlobalHooks) {
             try {
-              ensureHq2AgentSkills({ hq2Home: this.hq2Home });
+              ensureHq2AgentSkills({ hq2Home: this.hq2Home, homeDir: this.homeDirOverride });
             } catch {
               // ignore
             }
@@ -3075,7 +3082,7 @@ export class Hq2Daemon {
     this.log("info", `hq2d started (pid=${process.pid}, host=${this.hostAlias})`);
 
     if (this.installGlobalHooks) {
-      ensureGlobalHarnessHooks(this.hq2Bin);
+      ensureGlobalHarnessHooks(this.hq2Bin, this.homeDirOverride);
       try {
         ensureHq2AgentSkills({ hq2Home: this.hq2Home, homeDir: this.homeDirOverride });
         this.recordLinkedSkillHarnessDirs();
@@ -24700,7 +24707,71 @@ function summarizePromptForNotice(text?: string): string | undefined {
   return single.length > 220 ? `${single.slice(0, 217)}...` : single;
 }
 
-function resolveDefaultHq2Bin(): string {
+/**
+ * Whether a daemon writes the harnesses' global hook files (`~/.codex/hooks.json`, `~/.gemini/config/hooks.json`)
+ * and the shared skill by default: not under tests, in preview or a non-default HQ2_HOME (both preview), when
+ * HQ2_NO_GLOBAL_HOOKS=1, or when the hook command would name a temp checkout, which is deleted later and leaves
+ * every hook of that harness failing.
+ */
+export function defaultInstallsGlobalHooks(opts: {
+  previewMode: boolean;
+  hq2Bin: string;
+  env?: NodeJS.ProcessEnv;
+}): boolean {
+  const env = opts.env ?? process.env;
+  return !env.VITEST && !opts.previewMode && env.HQ2_NO_GLOBAL_HOOKS !== "1" && !isTemporaryPath(opts.hq2Bin);
+}
+
+/** True for paths under the system temp directories, which are deleted (test checkouts, worktrees). */
+export function isTemporaryPath(path: string): boolean {
+  let real = path;
+  try {
+    real = realpathSync(path);
+  } catch {
+    // not on disk: judge the path as given
+  }
+  const roots = new Set<string>();
+  for (const root of [tmpdir(), "/tmp", "/private/tmp", "/var/folders", "/private/var/folders"]) {
+    roots.add(resolve(root));
+    try {
+      roots.add(realpathSync(root));
+    } catch {
+      // ignore
+    }
+  }
+  return [...roots].some((root) => real === root || real.startsWith(`${root}/`));
+}
+
+/**
+ * The installed `hq2` launcher (the first `hq2` on PATH, else `~/.local/bin/hq2`), skipping any that lives in a
+ * temp directory. Unlike a checkout's `bin/hq2.mjs`, it keeps working when checkouts or releases come and go.
+ */
+export function findInstalledHq2Launcher(
+  homeDir = homedir(),
+  pathEnv = process.env.PATH ?? "",
+  isTemporary: (path: string) => boolean = isTemporaryPath,
+): string | undefined {
+  const candidates = [
+    ...pathEnv.split(":").filter((dir) => dir.trim() && isAbsolute(dir)).map((dir) => join(dir, "hq2")),
+    join(homeDir, ".local", "bin", "hq2"),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (!statSync(candidate).isFile()) continue;
+      accessSync(candidate, fsConstants.X_OK);
+    } catch {
+      continue;
+    }
+    if (!isTemporary(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function resolveDefaultHq2Bin(options?: { preferLauncher?: boolean; homeDir?: string }): string {
+  if (options?.preferLauncher) {
+    const launcher = findInstalledHq2Launcher(options.homeDir);
+    if (launcher) return launcher;
+  }
   const here = dirname(fileURLToPath(import.meta.url));
   const candidates = [
     resolve(here, "..", "..", "bin", "hq2.mjs"),
