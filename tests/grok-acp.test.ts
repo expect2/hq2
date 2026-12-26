@@ -14,6 +14,12 @@ import type { TmuxController } from "../src/daemon/tmux.js";
 import { ProtocolSessionManager, type SpawnProcessFn } from "../src/daemon/protocol-runner.js";
 import type { AgentSession, HarnessProbeResult, SessionRuntimeStatus } from "../src/shared/protocol.js";
 
+interface FakeGrokBehaviour {
+  failSessionNew?: boolean;
+  deferExit?: boolean;
+  replayOnResume?: (agent: FakeGrokAgent, sessionId: string) => void;
+}
+
 /**
  * A fake `grok agent stdio`: answers the ACP handshake like grok 1.0.106 does (configOptions for
  * model and `reasoning_effort`, `session/resume`, `_x.ai/session/fork`) and lets each test drive
@@ -49,7 +55,7 @@ class FakeGrokAgent extends EventEmitter {
   constructor(
     argv: string[],
     private readonly newSessionId = "01grok-new",
-    private readonly behaviour: { failSessionNew?: boolean; deferExit?: boolean } = {},
+    private readonly behaviour: FakeGrokBehaviour = {},
   ) {
     super();
     this.argv = argv;
@@ -82,6 +88,7 @@ class FakeGrokAgent extends EventEmitter {
         this.send({ id, result: { sessionId: this.newSessionId, models: { currentModelId: "grok-4.7" }, configOptions: this.configOptions } });
         return;
       case "session/resume":
+        this.behaviour.replayOnResume?.(this, params.sessionId as string);
         this.send({ id, result: { models: { currentModelId: "grok-4.7" }, configOptions: this.configOptions } });
         return;
       case "_x.ai/session/fork":
@@ -162,7 +169,7 @@ function makeSession(overrides: Partial<AgentSession> = {}): AgentSession {
 function setup(
   options: {
     newSessionId?: string;
-    behaviourFor?: (spawnIndex: number) => { failSessionNew?: boolean; deferExit?: boolean };
+    behaviourFor?: (spawnIndex: number) => FakeGrokBehaviour;
   } = {},
 ) {
   const home = mkdtempSync(join(tmpdir(), "hq2-grok-acp-"));
@@ -177,6 +184,7 @@ function setup(
     agents.push(agent);
     return agent as unknown as ChildProcess;
   };
+  const onTurnCompleted = vi.fn();
   const manager = new ProtocolSessionManager(
     {
       buildCommand: async (session, prompt) => ({
@@ -188,7 +196,7 @@ function setup(
       onSessionPersisted: () => {},
       onStatusChange: (_id, status, detail) => statuses.push({ status, detail }),
       onQueueChanged: () => {},
-      onTurnCompleted: () => {},
+      onTurnCompleted,
     },
     { hq2Home: join(home, "hq2"), spawnProcess },
   );
@@ -198,7 +206,7 @@ function setup(
     await vi.waitFor(() => expect(agent().requests("session/prompt").length).toBeGreaterThanOrEqual(n));
     return agent().requests("session/prompt")[n - 1]!;
   };
-  return { home, adapter, manager, agents, agent, statuses, models, harnessIds, promptRequest };
+  return { home, adapter, manager, agents, agent, statuses, models, harnessIds, promptRequest, onTurnCompleted };
 }
 
 const RUN_CMD_TOOL = { "x.ai/tool": { version: 1, name: "run_terminal_command", kind: "execute", label: "Run Command" } };
@@ -620,6 +628,104 @@ describe("Grok on persistent ACP (grok agent stdio)", () => {
     const last = t.statuses[t.statuses.length - 1]!;
     expect(last.status).toBe("waiting_for_input");
     expect(last.detail).toContain("plan mode");
+  });
+});
+
+describe("Grok spontaneous ACP turns", () => {
+  const sid = "01grok-new";
+  const promptId = "subagent-completed-worker";
+  const submit = { sessionUpdate: "hook_execution", event_name: "user_prompt_submit", prompt_id: promptId };
+  const synthetic = {
+    sessionUpdate: "user_message_chunk",
+    _meta: { syntheticPrompt: true },
+    content: { type: "text", text: "Subagent finished" },
+  };
+  const thought = { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Checking the result" } };
+  const completion = {
+    sessionUpdate: "turn_completed",
+    prompt_id: promptId,
+    stop_reason: "end_turn",
+    elapsed_ms: 321,
+    usage: { input_tokens: 40, output_tokens: 7 },
+  };
+
+  async function afterFirstPrompt() {
+    const t = setup();
+    const session = makeSession();
+    await t.manager.sendMessage(session, "start the worker");
+    const first = await t.promptRequest();
+    t.agent().send({ id: first.id, result: { stopReason: "end_turn" } });
+    await vi.waitFor(() => expect(t.manager.isBusy(session.id)).toBe(false));
+    return { ...t, session };
+  }
+
+  it("completes the live subagent follow-up once and drains the queued hq2 prompt", async () => {
+    const t = await afterFirstPrompt();
+    const agent = t.agent();
+    for (const update of [
+      submit, synthetic, thought,
+      { sessionUpdate: "tool_call", toolCallId: "read", title: "Read" },
+      { sessionUpdate: "tool_call_update", toolCallId: "read", status: "completed" },
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "The worker finished." } },
+      { ...submit, event_name: "stop" },
+    ]) agent.update(sid, update);
+    expect(t.manager.isBusy(t.session.id)).toBe(true);
+    expect(await t.manager.sendMessage(t.session, "next")).toMatchObject({ queued: true });
+
+    agent.update("another-session", completion);
+    agent.update(sid, { ...completion, prompt_id: "subagent-completed-older" });
+    expect(t.onTurnCompleted).toHaveBeenCalledTimes(1);
+    expect(t.manager.getQueuedMessages(t.session.id)).toEqual(["next"]);
+
+    agent.update(sid, completion);
+    agent.update(sid, completion);
+    const next = await t.promptRequest(2);
+    expect(next.params).toMatchObject({ prompt: [{ type: "text", text: "next" }] });
+    expect(t.manager.getTranscript(t.session).items.filter(i => i.kind === "turn_meta").at(-1))
+      .toMatchObject({ durationMs: 321, inputTokens: 40, outputTokens: 7 });
+
+    // A delayed terminal (or even a native lifecycle during the RPC) cannot settle this prompt.
+    for (const update of [completion, submit, synthetic, thought, completion]) agent.update(sid, update);
+    expect(t.manager.isBusy(t.session.id)).toBe(true);
+    expect(t.onTurnCompleted).toHaveBeenCalledTimes(2);
+    agent.send({ id: next.id, result: { stopReason: "end_turn" } });
+    await vi.waitFor(() => expect(t.manager.isBusy(t.session.id)).toBe(false));
+    agent.update(sid, completion);
+    expect(t.onTurnCompleted).toHaveBeenCalledTimes(3);
+    expect(agent.requests("session/prompt")).toHaveLength(2);
+  });
+
+  it("ignores resume history, an orphan terminal and a synthetic prompt without live output", async () => {
+    const t = setup({ behaviourFor: () => ({
+      replayOnResume(agent, sessionId) {
+        for (const update of [submit, synthetic, thought, completion]) agent.update(sessionId, update);
+      },
+    }) });
+    const session = makeSession({ harnessSessionId: sid, harnessSessionPersisted: true });
+    await t.manager.sendMessage(session, "resume");
+    const first = await t.promptRequest();
+    expect(t.agent().requests("session/resume")).toHaveLength(1);
+    expect(t.onTurnCompleted).toHaveBeenCalledTimes(0);
+    expect(t.manager.getTranscript(session).items.some(i => i.kind === "thinking")).toBe(false);
+    t.agent().send({ id: first.id, result: { stopReason: "end_turn" } });
+    await vi.waitFor(() => expect(t.manager.isBusy(session.id)).toBe(false));
+    for (const update of [completion, submit, synthetic, completion]) t.agent().update(sid, update);
+    expect(t.onTurnCompleted).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves an outstanding permission and drains only after the human answers", async () => {
+    const t = await afterFirstPrompt();
+    for (const update of [submit, synthetic, thought]) t.agent().update(sid, update);
+    t.agent().send(permissionRequest(85, "date > result.txt"));
+    const [pending] = t.manager.getPendingInteractions(t.session.id);
+    expect(await t.manager.sendMessage(t.session, "continue")).toMatchObject({ queued: true });
+    t.agent().update(sid, completion);
+    await vi.waitFor(() => expect(t.onTurnCompleted).toHaveBeenCalledTimes(2));
+    expect(t.agent().responseTo(85)).toBeUndefined();
+    expect(t.manager.getPendingInteractions(t.session.id)).toEqual([pending]);
+    expect(t.manager.getQueuedMessages(t.session.id)).toEqual(["continue"]);
+    expect(t.manager.respondInteraction(t.session.id, { interactionId: pending!.id, decision: "allow" })).toBe(true);
+    await t.promptRequest(2);
   });
 });
 
