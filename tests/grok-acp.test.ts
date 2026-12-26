@@ -649,6 +649,14 @@ describe("Grok spontaneous ACP turns", () => {
     usage: { inputTokens: 40, outputTokens: 7 },
   };
 
+  // Grok 1.0.116 sends hooks and the terminal frame on its extension method.
+  // Text, thought and tool events in the same turn use the standard ACP method.
+  function sendFrame(agent: FakeGrokAgent, update: Record<string, unknown>, sessionId = sid, agentTimestampMs = 1000) {
+    const method = update.sessionUpdate === "hook_execution" || update.sessionUpdate === "turn_completed"
+      ? "_x.ai/session/update" : "session/update";
+    agent.send({ method, params: { sessionId, _meta: { agentTimestampMs }, update } });
+  }
+
   async function afterFirstPrompt() {
     const t = setup();
     const session = makeSession();
@@ -668,29 +676,29 @@ describe("Grok spontaneous ACP turns", () => {
       { sessionUpdate: "tool_call_update", toolCallId: "read", status: "completed" },
       { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "The worker finished." } },
       { ...submit, event_name: "stop" },
-    ]) agent.update(sid, update);
+    ]) sendFrame(agent, update);
     expect(t.manager.isBusy(t.session.id)).toBe(true);
     expect(await t.manager.sendMessage(t.session, "next")).toMatchObject({ queued: true });
 
-    agent.update("another-session", completion);
-    agent.update(sid, { ...completion, prompt_id: "subagent-completed-older" });
+    sendFrame(agent, completion, "another-session");
+    sendFrame(agent, { ...completion, prompt_id: "subagent-completed-older" });
     expect(t.onTurnCompleted).toHaveBeenCalledTimes(1);
     expect(t.manager.getQueuedMessages(t.session.id)).toEqual(["next"]);
 
-    agent.update(sid, completion);
-    agent.update(sid, completion);
+    sendFrame(agent, completion);
+    sendFrame(agent, completion);
     const next = await t.promptRequest(2);
     expect(next.params).toMatchObject({ prompt: [{ type: "text", text: "next" }] });
     expect(t.manager.getTranscript(t.session).items.filter(i => i.kind === "turn_meta").at(-1))
       .toMatchObject({ durationMs: 321, inputTokens: 40, outputTokens: 7 });
 
     // A delayed terminal (or even a native lifecycle during the RPC) cannot settle this prompt.
-    for (const update of [completion, submit, synthetic, thought, completion]) agent.update(sid, update);
+    for (const update of [completion, submit, synthetic, thought, completion]) sendFrame(agent, update);
     expect(t.manager.isBusy(t.session.id)).toBe(true);
     expect(t.onTurnCompleted).toHaveBeenCalledTimes(2);
     agent.send({ id: next.id, result: { stopReason: "end_turn" } });
     await vi.waitFor(() => expect(t.manager.isBusy(t.session.id)).toBe(false));
-    agent.update(sid, completion);
+    sendFrame(agent, completion);
     expect(t.onTurnCompleted).toHaveBeenCalledTimes(3);
     expect(agent.requests("session/prompt")).toHaveLength(2);
   });
@@ -698,7 +706,7 @@ describe("Grok spontaneous ACP turns", () => {
   it("recognises a timestamped Grok helper turn when no submit hook was reported", async () => {
     const t = await afterFirstPrompt();
     const updateAt = (update: Record<string, unknown>, agentTimestampMs: number) => {
-      t.agent().send({ method: "session/update", params: { sessionId: sid, _meta: { agentTimestampMs }, update } });
+      sendFrame(t.agent(), update, sid, agentTimestampMs);
     };
     updateAt(synthetic, 1000);
     updateAt(thought, 1010);
@@ -714,7 +722,7 @@ describe("Grok spontaneous ACP turns", () => {
   it("ignores resume history, an orphan terminal and a synthetic prompt without live output", async () => {
     const t = setup({ behaviourFor: () => ({
       replayOnResume(agent, sessionId) {
-        for (const update of [submit, synthetic, thought, completion]) agent.update(sessionId, update);
+        for (const update of [submit, synthetic, thought, completion]) sendFrame(agent, update, sessionId);
       },
     }) });
     const session = makeSession({ harnessSessionId: sid, harnessSessionPersisted: true });
@@ -725,17 +733,30 @@ describe("Grok spontaneous ACP turns", () => {
     expect(t.manager.getTranscript(session).items.some(i => i.kind === "thinking")).toBe(false);
     t.agent().send({ id: first.id, result: { stopReason: "end_turn" } });
     await vi.waitFor(() => expect(t.manager.isBusy(session.id)).toBe(false));
-    for (const update of [completion, submit, synthetic, completion]) t.agent().update(sid, update);
+    for (const update of [completion, submit, synthetic, completion]) sendFrame(t.agent(), update);
     expect(t.onTurnCompleted).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["refusal", "max_tokens", "max_turn_requests", "cancelled", "new_vendor_reason"])(
+    "clears busy and records a native %s outcome as needing attention",
+    async stopReason => {
+      const t = await afterFirstPrompt();
+      for (const update of [submit, synthetic, thought, { ...completion, stop_reason: stopReason }]) {
+        sendFrame(t.agent(), update);
+      }
+      expect(t.manager.isBusy(t.session.id)).toBe(false);
+      expect(t.statuses.at(-1)?.status).toBe("waiting_for_input");
+      expect(t.onTurnCompleted).toHaveBeenLastCalledWith(t.session.id, expect.objectContaining({ succeeded: false }));
+    },
+  );
+
   it("preserves an outstanding permission and drains only after the human answers", async () => {
     const t = await afterFirstPrompt();
-    for (const update of [submit, synthetic, thought]) t.agent().update(sid, update);
+    for (const update of [submit, synthetic, thought]) sendFrame(t.agent(), update);
     t.agent().send(permissionRequest(85, "date > result.txt"));
     const [pending] = t.manager.getPendingInteractions(t.session.id);
     expect(await t.manager.sendMessage(t.session, "continue")).toMatchObject({ queued: true });
-    t.agent().update(sid, completion);
+    sendFrame(t.agent(), completion);
     await vi.waitFor(() => expect(t.onTurnCompleted).toHaveBeenCalledTimes(2));
     expect(t.agent().responseTo(85)).toBeUndefined();
     expect(t.manager.getPendingInteractions(t.session.id)).toEqual([pending]);

@@ -627,6 +627,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
   }
 
   private resetTurnActivity(): void {
+    this.cancellingTurn = false;
     this.turnStartedMs = Date.now();
     this.turnAssistantText = "";
     this.turnToolCount = 0;
@@ -651,7 +652,6 @@ export class AcpProtocolDriver implements ProtocolDriver {
 
     this.grokNativeTurn = undefined;
     this.turnActive = true;
-    this.cancellingTurn = false;
     this.hadPriorResolvedInTurn = false;
     this.lastPriorResolvedResult = null;
     this.resetTurnActivity();
@@ -818,7 +818,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
     return `${label} cancelled the turn before it finished${category ? ` (${category})` : ""}${reason}.`;
   }
 
-  private emitPromptCompletion(res: Record<string, unknown>, options?: { fromHandoff?: boolean; durationMs?: number }): void {
+  private emitPromptCompletion(res: Record<string, unknown>, options?: { fromHandoff?: boolean; nativeFollowup?: boolean; durationMs?: number }): void {
     const stopReason = typeof res.stopReason === "string" ? res.stopReason : "";
     const resMeta = res._meta && typeof res._meta === "object" ? (res._meta as Record<string, unknown>) : undefined;
     if (stopReason === "cancelled") this.cancelPendingPermissions();
@@ -848,6 +848,8 @@ export class AcpProtocolDriver implements ProtocolDriver {
       needsAttention = `${this.harnessLabel} stopped at the model's output limit before finishing.`;
     } else if (stopReason === "max_turn_requests") {
       needsAttention = `${this.harnessLabel} stopped after reaching its limit of model requests for one turn.`;
+    } else if (options?.nativeFollowup && stopReason !== "end_turn") {
+      needsAttention = `${this.harnessLabel} ended the background turn with an unrecognized outcome. Review the transcript before continuing.`;
     }
     const inputTokens =
       typeof usage?.inputTokens === "number"
@@ -1060,7 +1062,8 @@ export class AcpProtocolDriver implements ProtocolDriver {
   }
 
   private handleNotification(msg: JsonRpcNotificationMessage): void {
-    if (msg.method !== "session/update") return;
+    const grokExtension = this.harness === "grok" && msg.method === "_x.ai/session/update";
+    if (msg.method !== "session/update" && !grokExtension) return;
     const params = msg.params as Record<string, unknown> | undefined;
     const update = (params?.update as Record<string, unknown> | undefined) ?? params;
     if (!update || typeof update !== "object") return;
@@ -1069,6 +1072,9 @@ export class AcpProtocolDriver implements ProtocolDriver {
       (typeof update.sessionUpdate === "string" && update.sessionUpdate) ||
       (typeof update.type === "string" && update.type) ||
       "";
+
+    // Grok streams ordinary content over ACP and emits lifecycle events on its own method.
+    if (grokExtension && kind !== "hook_execution" && kind !== "turn_completed") return;
 
     if (
       this.replayingHistory &&
@@ -1126,9 +1132,10 @@ export class AcpProtocolDriver implements ProtocolDriver {
         if (!isLaterHelperEnd) return;
       }
       this.grokNativeTurn = undefined;
-      if (nativeTurn.hadOutput && update.stop_reason === "end_turn") {
+      if (nativeTurn.hadOutput) {
         const elapsed = update.elapsed_ms;
-        this.emitPromptCompletion({ stopReason: "end_turn", usage: update.usage }, {
+        this.emitPromptCompletion({ stopReason: update.stop_reason, usage: update.usage, _meta: update._meta }, {
+          nativeFollowup: true,
           durationMs: typeof elapsed === "number" && Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : undefined,
         });
       }
