@@ -159,6 +159,13 @@ const WORKING_PANE_PATTERNS: RegExp[] = [
   /ctrl\+c to cancel/i,
   /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✳✶✻✽✢]\s+\S+.*(?:…|\.\.\.)/,
   /^\s*(?:Thinking|Working|Running|Searching|Reading|Editing|Planning)(?:…|\.\.\.)/i,
+  // Grok CLI: the boxed `❯` prompt stays on screen during a turn, so only the
+  // running chrome tells a live turn apart. The footer gains `Ctrl+c:cancel`
+  // and the activity line ends in `[stop]` until the turn ends; a blocking
+  // wait shows `◎ … send a message to interrupt`.
+  /\bCtrl\+c:cancel\b/i,
+  /\[stop\]\s*$/m,
+  /^◎\s.*send a message to interrupt/m,
 ];
 
 const COMPLETED_IDLE_BAR_PATTERNS: RegExp[] = [
@@ -172,6 +179,9 @@ const COMPLETED_IDLE_BAR_PATTERNS: RegExp[] = [
   // Antigravity (`agy`) idle input / status bar
   /^>\s*(?:Auto mode:.*)?$/i,
   /^\?\s*for shortcuts\b/i,
+  // Grok CLI idle footer: exactly these two keys. A running turn adds
+  // `Ctrl+c:cancel`, and a blocking card shows its own keys instead.
+  /^Shift\+Tab:mode\s*│\s*Ctrl\+x:shortcuts$/i,
   // Generic completed prompts
   /^Type a message|^Ask anything|^Send a message/i,
 ];

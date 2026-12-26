@@ -11,7 +11,11 @@ import {
   mergeCodexHooksFile,
 } from "../src/daemon/harnesses/hooks-install.js";
 import { HarnessRegistry } from "../src/daemon/harnesses/registry.js";
-import { inferModelFromPane, inferSessionStateFromPane } from "../src/daemon/hooks-receiver.js";
+import {
+  detectPermissionPromptFromPane,
+  inferModelFromPane,
+  inferSessionStateFromPane,
+} from "../src/daemon/hooks-receiver.js";
 import {
   discoverAllExternalSessions,
   resolveImportCollisionPolicy,
@@ -515,6 +519,67 @@ describe("Non-Claude hook installers & pane state inference", () => {
       "Enter to confirm · Esc to cancel",
     ].join("\n");
     expect(inferSessionStateFromPane(trustDialog).status).toBe("waiting_for_input");
+  });
+
+  // Grok CLI 1.0.116 full-screen TUI, captured from real panes. The boxed `❯`
+  // prompt and model label show in every state, so only the footer and the
+  // activity line separate a finished turn from a running one.
+  describe("Grok CLI panes", () => {
+    const banner = [
+      "Help improve Grok                                   [Opt out] [Opt in]",
+      "Off by default. Opt-in to allow SpaceXSI to retain coding data, e.g., prompts, traces, & metrics.",
+      "Read Terms and Privacy Policy.",
+    ];
+    const box = (label: string) => [
+      "╭──────────────────────────────────────────────────────╮",
+      "│ ❯                                                    │",
+      `╰─────────────────────────────────────── ${label} ─╯`,
+    ];
+    const idleFooter = "Shift+Tab:mode  │  Ctrl+x:shortcuts";
+    const workingFooter = "Shift+Tab:mode  │  Ctrl+c:cancel  │  Ctrl+x:shortcuts";
+
+    it("treats a finished turn as completed, even when the reply says something is still running", () => {
+      const pane = [
+        "     Worked for 10s",
+        "  ┃  ◆ Recap",
+        "  ┃  We finished every research-agent wave with none still running.",
+        ...banner,
+        ...box("Grok 4.7 (medium) · auto-review"),
+        idleFooter,
+      ].join("\n");
+      expect(inferSessionStateFromPane(pane).status).toBe("completed");
+      expect(detectPermissionPromptFromPane(pane).detected).toBe(false);
+    });
+
+    it.each([
+      { name: "waiting for the model", activity: "   ⠋ Waiting for response… 0.0s          0.0s ⇣1.33k [stop]", footer: workingFooter },
+      { name: "thinking", activity: "   ⠴ Thinking… 0.1s          6.3s ⇣2.28k [stop]", footer: workingFooter },
+      {
+        name: "running a tool",
+        activity: "   ⠸ Sleep 8 seconds then echo done… 2.3s          10s ⇣28.7k [↓][stop]",
+        footer: "Shift+Tab:mode  │  Ctrl+c:cancel  │  Ctrl+b:send to bg  │  Ctrl+x:shortcuts",
+      },
+    ])("keeps a running turn working while $name", ({ activity, footer }) => {
+      const pane = ["   ❯ Run the shell command", activity, ...banner, ...box("Grok 4.7 (medium) · auto-review"), footer].join("\n");
+      expect(inferSessionStateFromPane(pane).status).toBe("working");
+    });
+
+    it("keeps a running turn working from the footer alone when the activity line is off the tail", () => {
+      const pane = [
+        "   ⠴ Thinking… 0.1s          6.3s ⇣2.28k [stop]",
+        ...banner,
+        "An extra notice row",
+        "Another notice row",
+        ...box("Grok 4.7 (medium)"),
+        workingFooter,
+      ].join("\n");
+      expect(inferSessionStateFromPane(pane).status).toBe("working");
+    });
+
+    it("keeps a blocking wait working", () => {
+      const pane = ["◎  1 command still running · send a message to interrupt", ...box("Grok 4.7 (medium)"), idleFooter].join("\n");
+      expect(inferSessionStateFromPane(pane).status).toBe("working");
+    });
   });
 
   // Codex TUI approval_overlay snapshots (command, network, and additional permissions).
