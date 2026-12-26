@@ -570,6 +570,7 @@ describe("Non-Claude hook installers & pane state inference", () => {
         ...banner,
         "An extra notice row",
         "Another notice row",
+        "A third notice row",
         ...box("Grok 4.7 (medium)"),
         workingFooter,
       ].join("\n");
