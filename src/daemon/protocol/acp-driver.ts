@@ -270,6 +270,8 @@ export class AcpProtocolDriver implements ProtocolDriver {
   private pendingSessionResp: Record<string, unknown> | null = null;
   private initPromise: Promise<void> | null = null;
   private turnActive = false;
+  /** Grok may submit a synthetic prompt without an hq2 session/prompt RPC. */
+  private grokNativeTurn?: { promptId?: string; startedAtMs?: number; synthetic: boolean; hadOutput: boolean };
   private cancellingTurn = false;
   private activePromptCount = 0;
   private hadPriorResolvedInTurn = false;
@@ -313,6 +315,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
     if (!bin) throw new Error("ACP driver requires a binary in argv");
 
     this.stopping = false;
+    this.grokNativeTurn = undefined;
     this.acpSessionId = null;
     this.initialized = false;
     this.pendingSessionId = null;
@@ -623,6 +626,17 @@ export class AcpProtocolDriver implements ProtocolDriver {
     return effectiveModel;
   }
 
+  private resetTurnActivity(): void {
+    this.cancellingTurn = false;
+    this.turnStartedMs = Date.now();
+    this.turnAssistantText = "";
+    this.turnToolCount = 0;
+    this.turnPlanHeld = null;
+    this.turnRefusedClientRequest = null;
+    this.turnDenial = null;
+    this.startedTools.clear();
+  }
+
   async startTurn(prompt: string, opts?: StartTurnOptions): Promise<void> {
     let sessionId: string;
     try {
@@ -636,17 +650,11 @@ export class AcpProtocolDriver implements ProtocolDriver {
       throw markPrePromptFailure(new Error("ACP transport closed"));
     }
 
+    this.grokNativeTurn = undefined;
     this.turnActive = true;
-    this.cancellingTurn = false;
     this.hadPriorResolvedInTurn = false;
     this.lastPriorResolvedResult = null;
-    this.turnStartedMs = Date.now();
-    this.turnAssistantText = "";
-    this.turnToolCount = 0;
-    this.turnPlanHeld = null;
-    this.turnRefusedClientRequest = null;
-    this.turnDenial = null;
-    this.startedTools.clear();
+    this.resetTurnActivity();
     this.opts.callbacks.onActiveAction("Thinking");
 
     let text = prompt;
@@ -810,7 +818,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
     return `${label} cancelled the turn before it finished${category ? ` (${category})` : ""}${reason}.`;
   }
 
-  private emitPromptCompletion(res: Record<string, unknown>, options?: { fromHandoff?: boolean }): void {
+  private emitPromptCompletion(res: Record<string, unknown>, options?: { fromHandoff?: boolean; nativeFollowup?: boolean; durationMs?: number }): void {
     const stopReason = typeof res.stopReason === "string" ? res.stopReason : "";
     const resMeta = res._meta && typeof res._meta === "object" ? (res._meta as Record<string, unknown>) : undefined;
     if (stopReason === "cancelled") this.cancelPendingPermissions();
@@ -840,6 +848,8 @@ export class AcpProtocolDriver implements ProtocolDriver {
       needsAttention = `${this.harnessLabel} stopped at the model's output limit before finishing.`;
     } else if (stopReason === "max_turn_requests") {
       needsAttention = `${this.harnessLabel} stopped after reaching its limit of model requests for one turn.`;
+    } else if (options?.nativeFollowup && stopReason !== "end_turn") {
+      needsAttention = `${this.harnessLabel} ended the background turn with an unrecognized outcome. Review the transcript before continuing.`;
     }
     const inputTokens =
       typeof usage?.inputTokens === "number"
@@ -855,7 +865,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
           : undefined;
 
     this.opts.callbacks.onTurnCompleted({
-      durationMs: Math.max(0, Date.now() - this.turnStartedMs),
+      durationMs: options?.durationMs ?? Math.max(0, Date.now() - this.turnStartedMs),
       inputTokens,
       outputTokens,
       ...(model ? { model } : {}),
@@ -1052,7 +1062,8 @@ export class AcpProtocolDriver implements ProtocolDriver {
   }
 
   private handleNotification(msg: JsonRpcNotificationMessage): void {
-    if (msg.method !== "session/update") return;
+    const grokExtension = this.harness === "grok" && msg.method === "_x.ai/session/update";
+    if (msg.method !== "session/update" && !grokExtension) return;
     const params = msg.params as Record<string, unknown> | undefined;
     const update = (params?.update as Record<string, unknown> | undefined) ?? params;
     if (!update || typeof update !== "object") return;
@@ -1061,6 +1072,9 @@ export class AcpProtocolDriver implements ProtocolDriver {
       (typeof update.sessionUpdate === "string" && update.sessionUpdate) ||
       (typeof update.type === "string" && update.type) ||
       "";
+
+    // Grok streams ordinary content over ACP and emits lifecycle events on its own method.
+    if (grokExtension && kind !== "hook_execution" && kind !== "turn_completed") return;
 
     if (
       this.replayingHistory &&
@@ -1075,9 +1089,63 @@ export class AcpProtocolDriver implements ProtocolDriver {
       return;
     }
 
+    // A normal prompt is owned exclusively by its RPC response. Resume/load also emit
+    // session updates, but replay must never settle a live turn or release queued work.
+    const liveGrok =
+      this.harness === "grok" && !this.replayingHistory && !this.stopping &&
+      !this.turnActive && this.acpSessionId !== null && params?.sessionId === this.acpSessionId;
+    if (liveGrok && kind === "hook_execution" && update.event_name === "user_prompt_submit") {
+      this.grokNativeTurn = typeof update.prompt_id === "string" && update.prompt_id.trim()
+        ? { promptId: update.prompt_id, synthetic: false, hadOutput: false }
+        : undefined;
+      return;
+    }
+    const nativeTurn = liveGrok ? this.grokNativeTurn : undefined;
+    const envelope = params?._meta;
+    const emittedAtMs = isPlainRecord(envelope) && typeof envelope.agentTimestampMs === "number"
+      ? envelope.agentTimestampMs : undefined;
+    if (liveGrok && kind === "user_message_chunk") {
+      if (isPlainRecord(update._meta) && update._meta.syntheticPrompt === true) {
+        if (!nativeTurn?.synthetic) {
+          this.resetTurnActivity();
+          this.grokNativeTurn = {
+            promptId: nativeTurn?.promptId,
+            startedAtMs: emittedAtMs,
+            synthetic: true,
+            hadOutput: false,
+          };
+        }
+      } else {
+        this.grokNativeTurn = undefined;
+      }
+      return;
+    }
+    if (nativeTurn && kind === "turn_completed") {
+      if (nativeTurn.promptId !== undefined) {
+        if (nativeTurn.promptId !== update.prompt_id) return;
+      } else {
+        // Without a submit hook, the synthetic message has no prompt ID. Grok stamps
+        // each notification when emitted, so an older helper's late end can be ignored.
+        const isLaterHelperEnd =
+          typeof update.prompt_id === "string" && update.prompt_id.startsWith("subagent-completed-") &&
+          nativeTurn.startedAtMs !== undefined && emittedAtMs !== undefined && emittedAtMs > nativeTurn.startedAtMs;
+        if (!isLaterHelperEnd) return;
+      }
+      this.grokNativeTurn = undefined;
+      if (nativeTurn.hadOutput) {
+        const elapsed = update.elapsed_ms;
+        this.emitPromptCompletion({ stopReason: update.stop_reason, usage: update.usage, _meta: update._meta }, {
+          nativeFollowup: true,
+          durationMs: typeof elapsed === "number" && Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : undefined,
+        });
+      }
+      return;
+    }
+
     if (kind === "agent_message_chunk") {
       const text = extractAcpContentText(update.content ?? update.text);
       if (text) {
+        if (nativeTurn?.synthetic) nativeTurn.hadOutput = true;
         if (this.turnAssistantText.length < 1024) {
           this.turnAssistantText += text;
         }
@@ -1088,7 +1156,10 @@ export class AcpProtocolDriver implements ProtocolDriver {
 
     if (kind === "agent_thought_chunk") {
       const text = extractAcpContentText(update.content ?? update.text);
-      if (text) this.opts.callbacks.onThinkingDelta(text);
+      if (text) {
+        if (nativeTurn?.synthetic) nativeTurn.hadOutput = true;
+        this.opts.callbacks.onThinkingDelta(text);
+      }
       return;
     }
 
@@ -1107,6 +1178,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
       const status = typeof update.status === "string" ? update.status.toLowerCase() : "";
 
       if (callId && !this.startedTools.has(callId)) {
+        if (nativeTurn?.synthetic) nativeTurn.hadOutput = true;
         this.startedTools.add(callId);
         this.turnToolCount += 1;
         const planFromTool = extractPlanFromToolInput(rawTitle, rawInput);
