@@ -646,7 +646,7 @@ describe("Grok spontaneous ACP turns", () => {
     prompt_id: promptId,
     stop_reason: "end_turn",
     elapsed_ms: 321,
-    usage: { input_tokens: 40, output_tokens: 7 },
+    usage: { inputTokens: 40, outputTokens: 7 },
   };
 
   async function afterFirstPrompt() {
@@ -693,6 +693,22 @@ describe("Grok spontaneous ACP turns", () => {
     agent.update(sid, completion);
     expect(t.onTurnCompleted).toHaveBeenCalledTimes(3);
     expect(agent.requests("session/prompt")).toHaveLength(2);
+  });
+
+  it("recognises a timestamped Grok helper turn when no submit hook was reported", async () => {
+    const t = await afterFirstPrompt();
+    const updateAt = (update: Record<string, unknown>, agentTimestampMs: number) => {
+      t.agent().send({ method: "session/update", params: { sessionId: sid, _meta: { agentTimestampMs }, update } });
+    };
+    updateAt(synthetic, 1000);
+    updateAt(thought, 1010);
+    updateAt({ ...completion, prompt_id: "subagent-completed-older" }, 990);
+    updateAt({ ...completion, prompt_id: "prior-normal-rpc" }, 1015);
+    expect(t.onTurnCompleted).toHaveBeenCalledTimes(1);
+    expect(t.manager.isBusy(t.session.id)).toBe(true);
+    updateAt(completion, 1020);
+    expect(t.onTurnCompleted).toHaveBeenCalledTimes(2);
+    expect(t.manager.isBusy(t.session.id)).toBe(false);
   });
 
   it("ignores resume history, an orphan terminal and a synthetic prompt without live output", async () => {

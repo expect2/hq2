@@ -271,7 +271,7 @@ export class AcpProtocolDriver implements ProtocolDriver {
   private initPromise: Promise<void> | null = null;
   private turnActive = false;
   /** Grok may submit a synthetic prompt without an hq2 session/prompt RPC. */
-  private grokNativeTurn?: { promptId: string; synthetic: boolean; hadOutput: boolean };
+  private grokNativeTurn?: { promptId?: string; startedAtMs?: number; synthetic: boolean; hadOutput: boolean };
   private cancellingTurn = false;
   private activePromptCount = 0;
   private hadPriorResolvedInTurn = false;
@@ -1085,7 +1085,8 @@ export class AcpProtocolDriver implements ProtocolDriver {
 
     // A normal prompt is owned exclusively by its RPC response. Resume/load also emit
     // session updates, but replay must never settle a live turn or release queued work.
-    const liveGrok = this.harness === "grok" && !this.replayingHistory && !this.stopping &&
+    const liveGrok =
+      this.harness === "grok" && !this.replayingHistory && !this.stopping &&
       !this.turnActive && this.acpSessionId !== null && params?.sessionId === this.acpSessionId;
     if (liveGrok && kind === "hook_execution" && update.event_name === "user_prompt_submit") {
       this.grokNativeTurn = typeof update.prompt_id === "string" && update.prompt_id.trim()
@@ -1094,16 +1095,36 @@ export class AcpProtocolDriver implements ProtocolDriver {
       return;
     }
     const nativeTurn = liveGrok ? this.grokNativeTurn : undefined;
-    if (nativeTurn && kind === "user_message_chunk") {
+    const envelope = params?._meta;
+    const emittedAtMs = isPlainRecord(envelope) && typeof envelope.agentTimestampMs === "number"
+      ? envelope.agentTimestampMs : undefined;
+    if (liveGrok && kind === "user_message_chunk") {
       if (isPlainRecord(update._meta) && update._meta.syntheticPrompt === true) {
-        if (!nativeTurn.synthetic) this.resetTurnActivity();
-        nativeTurn.synthetic = true;
+        if (!nativeTurn?.synthetic) {
+          this.resetTurnActivity();
+          this.grokNativeTurn = {
+            promptId: nativeTurn?.promptId,
+            startedAtMs: emittedAtMs,
+            synthetic: true,
+            hadOutput: false,
+          };
+        }
       } else {
         this.grokNativeTurn = undefined;
       }
       return;
     }
-    if (nativeTurn && kind === "turn_completed" && update.prompt_id === nativeTurn.promptId) {
+    if (nativeTurn && kind === "turn_completed") {
+      if (nativeTurn.promptId !== undefined) {
+        if (nativeTurn.promptId !== update.prompt_id) return;
+      } else {
+        // Without a submit hook, the synthetic message has no prompt ID. Grok stamps
+        // each notification when emitted, so an older helper's late end can be ignored.
+        const isLaterHelperEnd =
+          typeof update.prompt_id === "string" && update.prompt_id.startsWith("subagent-completed-") &&
+          nativeTurn.startedAtMs !== undefined && emittedAtMs !== undefined && emittedAtMs > nativeTurn.startedAtMs;
+        if (!isLaterHelperEnd) return;
+      }
       this.grokNativeTurn = undefined;
       if (nativeTurn.hadOutput && update.stop_reason === "end_turn") {
         const elapsed = update.elapsed_ms;
